@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-from typing import Any, Coroutine
+from typing import Any
 
 from pyromind_sdk.client.async_sandbox import AsyncSandboxClient
 

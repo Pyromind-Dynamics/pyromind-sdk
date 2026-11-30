@@ -31,7 +31,7 @@ _ENV_API_BASE_URLS = {
 }
 
 
-def normalise_cluster(raw: str) -> str:
+def normalise_cluster_value(raw: str) -> str:
     """把 ``code#prod`` / 空后缀归一化成裸集群名，其它环境原样保留。"""
     value = (raw or "").strip()
     code, sep, env = value.partition("#")

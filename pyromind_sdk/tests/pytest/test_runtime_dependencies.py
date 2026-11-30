@@ -57,6 +57,19 @@ def test_aiohttp_is_a_declared_dependency() -> None:
     assert "aiohttp" in names
 
 
+def test_brotli_excludes_the_broken_1_2_release() -> None:
+    """brotli 1.2.0 is the other half of the broken pair with aiohttp 3.14."""
+    deps = _declared_dependencies()
+    spec = next(
+        (dep for dep in deps if dep.split("<")[0].split(">")[0].lower().startswith("brotli")),
+        "",
+    )
+    assert "<1.2" in spec or "!=1.2.0" in spec, (
+        "aiohttp 3.14's streaming br decoder fails against brotli 1.2.0; keep the "
+        "upper bound (brotli>=1.1.0,<1.2) in pyproject.toml"
+    )
+
+
 def test_brotli_decodes_when_the_environment_has_it() -> None:
     """Environment check (skips where brotli is simply not installed).
 

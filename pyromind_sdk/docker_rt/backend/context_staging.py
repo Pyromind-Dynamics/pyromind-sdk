@@ -1446,6 +1446,12 @@ def _extract_safely(tar: tarfile.TarFile, dest: str) -> int:
             raise StagingError(
                 f"refusing to unpack link {member.name!r} -> {member.linkname!r}"
             )
+        # 与 archive.py 的 _validate_tar 对齐：构建上下文不需要设备节点/FIFO，
+        # 守护进程以 root 运行时它们会被真实创建。
+        if member.ischr() or member.isblk() or member.isfifo():
+            raise StagingError(
+                f"refusing to unpack special file {member.name!r}"
+            )
         tar.extract(member, dest)
         written += 1
     return written

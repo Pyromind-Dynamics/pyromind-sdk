@@ -1469,6 +1469,15 @@ class PyromindSDK:
         with tarfile.open(fileobj=io.BytesIO(bytes(tar)), mode="r") as archive:
             for member in archive.getmembers():
                 name = member.name.lstrip("/")
+                # 恢复旧实现的逃逸校验：normpath 后仍是 ".."/"../x" 或绝对路径
+                # 的成员会在 join 后落到 dest 之外，必须拒绝。
+                normalized = posixpath.normpath(name)
+                if (
+                    normalized == ".."
+                    or normalized.startswith("../")
+                    or posixpath.isabs(normalized)
+                ):
+                    raise ValueError(f"unsafe path in tar archive: {member.name!r}")
                 target = posixpath.join(dest, name)
                 if not dest.endswith("/") and name == posixpath.basename(dest):
                     target = dest
@@ -1546,12 +1555,14 @@ class PyromindSDK:
             parts.append((index, offset + index * _CP_PART_BYTES))
 
         async def send(index: int, start: int) -> None:
-            spool.seek(start)
-            data = spool.read(min(_CP_PART_BYTES, offset + member.size - start))
-            if not data:
-                return
-            frame = _member_tar(f"part-{index:05d}", data)
+            # 读取与打包放进信号量内：否则 gather 会让所有分片先在内存里读好，
+            # 峰值内存≈整文件大小，失去把 body spool 到磁盘的意义。
             async with sem:
+                spool.seek(start)
+                data = spool.read(min(_CP_PART_BYTES, offset + member.size - start))
+                if not data:
+                    return
+                frame = _member_tar(f"part-{index:05d}", data)
                 await self._rift_client.put_archive(staging, frame)
 
         try:
@@ -1560,7 +1571,9 @@ class PyromindSDK:
             await self._remove_staging(staging)
             raise
 
-        target = posixpath.join(dest, member.name)
+        # 校验只做 lstrip 不改写 member.name；若成员名以 "/" 开头，
+        # posixpath.join(dest, "/abs") 会丢弃 dest，必须先去绝对化再拼接。
+        target = posixpath.join(dest, member.name.lstrip("/"))
         parent = posixpath.dirname(target) or "/"
         assemble = (
             f"set -e; cd {shlex.quote(staging)}; "

@@ -23,7 +23,7 @@ from ..common.utils import (
     DEFAULT_API_BASE_URL,
     api_base_url_for_cluster,
     cluster_value,
-    normalise_cluster,
+    normalise_cluster_value,
 )
 from ..log_redaction import mask_secret
 
@@ -218,7 +218,7 @@ def _ask_cluster(
         else "PYROMIND_CLUSTER: "
     )
     while True:
-        candidate = normalise_cluster(
+        candidate = normalise_cluster_value(
             _prompt(prompt, stdin=stdin, stdout=stdout)
         )
         if candidate in entries:
@@ -362,7 +362,12 @@ def load_registry_env() -> dict[str, str]:
         logger.info(
             "registry settings updated from environment (%s)", ", ".join(sorted(provided))
         )
-        return provided
+        # 用户可能只 export 了部分键：文件里其余键仍要补回环境，
+        # 否则 push 时会读到空凭据（与 docstring 的承诺不符）。
+        merged = _read_registry_env(path)
+        for key, value in merged.items():
+            os.environ.setdefault(key, value)
+        return merged
     loaded = _read_registry_env(path)
     for key, value in loaded.items():
         os.environ.setdefault(key, value)
@@ -384,9 +389,9 @@ def prepare_env(
     result = {"api_key": None, "cluster": None}
 
     provided_api = api_key.strip() if api_key is not None else None
-    provided_cluster = normalise_cluster(cluster) if cluster is not None else None
+    provided_cluster = normalise_cluster_value(cluster) if cluster is not None else None
     api_key = provided_api or (os.getenv("PYROMIND_API_KEY") or "").strip()
-    cluster = provided_cluster or normalise_cluster(
+    cluster = provided_cluster or normalise_cluster_value(
         os.getenv("PYROMIND_CLUSTER") or ""
     )
     if provided_api:

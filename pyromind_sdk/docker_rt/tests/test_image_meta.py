@@ -93,3 +93,24 @@ def test_unknown_images_keep_the_legacy_name_hash():
         "busybox:1.36", ""
     )
     assert images_mod.image_id("busybox:1.36").startswith("sha256:")
+
+
+def test_resolve_image_name_matches_the_config_digest_id():
+    """`docker images` 报 config digest，inspect/rmi 必须能按它反查到 tag。"""
+    tag = "docker.io/user/app:dev"
+    digest = "sha256:" + "d" * 64
+    names = {tag, "docker.io/user/other:dev"}
+    digests = {tag: digest}
+
+    assert images_mod.resolve_image_name(digest, names, config_digests=digests) == tag
+    # 裸 hex（无 sha256: 前缀）也要能命中
+    assert (
+        images_mod.resolve_image_name(digest[7:], names, config_digests=digests) == tag
+    )
+    # 12 位短 id 同样支持
+    assert (
+        images_mod.resolve_image_name(digest[7:19], names, config_digests=digests)
+        == tag
+    )
+    # 缺 sha256: 前缀的 config digest 在 image_id 里会被补全
+    assert images_mod.image_id(tag, digest[7:]) == digest

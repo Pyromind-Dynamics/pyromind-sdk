@@ -56,7 +56,14 @@ def _resolve_gateway(platform_gateway: str | None) -> tuple[str, bool, str | Non
     gateway = explicit or (platform_gateway or "").strip()
     if not gateway:
         return "", _bool(tls_raw, False), ca_env
-    tls = _bool(tls_raw, gateway.startswith("https://") or gateway.endswith(":443"))
+    scheme_tls = gateway.startswith("https://")
+    # 平台/环境变量可能下发带 scheme 的地址；统一剥成 host[:port]，否则
+    # _host_url/_ws_host 会拼出 https://https://... 的非法 URL。
+    if "://" in gateway:
+        gateway = gateway.split("://", 1)[1].rstrip("/")
+        if not gateway:
+            return "", _bool(tls_raw, False), ca_env
+    tls = _bool(tls_raw, scheme_tls or gateway.endswith(":443"))
     return gateway, tls, ca_env
 
 

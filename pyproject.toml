@@ -40,7 +40,9 @@ dependencies = [
     # dependency is what makes opting back in with PYROMIND_ACCEPT_ENCODING
     # work, and it covers edges that send br unsolicited.
     # Pinned by tests/pytest/test_runtime_dependencies.py — do not drop it.
-    "brotli>=1.1.0",
+    # 已知坏组合（aiohttp 3.14 streaming br 解码器 + brotli 1.2.0）必须排除，
+    # 否则新解析出的环境又会落回 “Can not decode content-encoding: br”。
+    "brotli>=1.1.0,<1.2",
     "kubernetes>=29.0.0",
     "fastapi>=0.110",
     "uvicorn[standard]>=0.27",

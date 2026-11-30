@@ -2353,6 +2353,15 @@ async def _rift_health_loop(app: web.Application) -> None:
                         delay,
                     )
         await asyncio.sleep(interval)
+        # 容器被删除/退出后不会再来 ping，三个 per-id 字典必须显式剔除，
+        # 否则长期频繁创建/删除沙箱会让它们无界增长。
+        live_ids = {r.id for r in store.list(all_containers=True)}
+        for stale in set(failures) - live_ids:
+            failures.pop(stale, None)
+        for stale in set(ping_misses) - live_ids:
+            ping_misses.pop(stale, None)
+        for stale in set(retry_at) - live_ids:
+            retry_at.pop(stale, None)
 
 
 async def _start_record(
@@ -2448,6 +2457,13 @@ async def _start_record(
                     await _stop_port_forward(record)
                 except Exception:
                     logger.debug("stop port forward after rift failure failed", exc_info=True)
+                # 同上面新起分支：resume 出来的 sandbox 也要清理，避免孤儿 Pod。
+                try:
+                    await call_environment_method(record.kube_env, "cleanup")
+                except Exception:
+                    logger.exception("resume cleanup failed")
+                record.kube_env = None
+                record.pod_name = None
                 record.finished_at = time.time()
                 await store.set_state(record, ContainerState.DEAD)
                 return rift_error
@@ -2620,6 +2636,14 @@ async def _start_record(
                             "stop port forward after rift failure failed",
                             exc_info=True,
                         )
+                    # 刚拉起的 sandbox/Pod 不会因为记录变 DEAD 而消失：
+                    # 必须与其它失败分支一样清理，否则留下孤儿资源。
+                    try:
+                        await call_environment_method(kube_env, "cleanup")
+                    except Exception:
+                        logger.exception("start cleanup failed")
+                    record.kube_env = None
+                    record.pod_name = None
                     record.finished_at = time.time()
                     await store.set_state(record, ContainerState.DEAD)
                     return rift_error
@@ -3334,6 +3358,52 @@ def _image_index_tags() -> set[str]:
     }
 
 
+def _looks_like_image_id(ref: str) -> bool:
+    """Looks like ``sha256:…`` 或 12 位以上十六进制短 id（docker CLI 的写法）。"""
+    bare = ref[7:] if ref.startswith("sha256:") else ref
+    return len(bare) >= 12 and all(c in "0123456789abcdef" for c in bare.lower())
+
+
+def _image_config_digests() -> dict[str, str]:
+    """tag → config digest，来源与 ``docker images`` 列表一致。
+
+    ``docker images`` 报出的 Id 是 config digest，``docker inspect <Id>`` /
+    ``docker rmi <Id>`` 必须能反查到对应 tag；只按 tag 哈希匹配会 404。
+    """
+    out: dict[str, str] = {}
+    try:
+        from .backend import build_sandbox
+
+        cache = build_sandbox.image_cache_dir()
+        for meta_path in cache.glob("*.tar.meta.json"):
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001 - one broken sidecar is not fatal
+                continue
+            digest = str(meta.get("config_digest") or "")
+            if not digest:
+                continue
+            for tag in meta.get("tags") or []:
+                if tag:
+                    out[str(tag)] = digest
+    except Exception:  # noqa: BLE001 - absence of a cache is not an error
+        pass
+    try:
+        from .backend import context_staging
+
+        doc = context_staging.read_image_index() or {}
+        for entry in doc.get("images") or []:
+            if (
+                isinstance(entry, dict)
+                and entry.get("tag")
+                and entry.get("config_digest")
+            ):
+                out.setdefault(str(entry["tag"]), str(entry["config_digest"]))
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
 def _drop_image_files(
     *, cache_names: set[str], archive_keys: set[str]
 ) -> None:
@@ -3487,7 +3557,12 @@ async def inspect_image(request: web.Request) -> web.Response:
     # image id is derived from the name, so answering under the alias would
     # invent a second id for the same image.
     lookup = store.resolve_image(ref) or ref
-    resolved = images_mod.resolve_image_name(lookup, names)
+    digests = (
+        await asyncio.to_thread(_image_config_digests)
+        if _looks_like_image_id(lookup)
+        else None
+    )
+    resolved = images_mod.resolve_image_name(lookup, names, config_digests=digests)
     if resolved is None:
         # The image may only exist as an archive (the daemon restarted since it
         # was built), so `docker images` lists it while the in-memory store no
@@ -3498,7 +3573,9 @@ async def inspect_image(request: web.Request) -> web.Response:
                 names |= set(await asyncio.to_thread(loader))
             except Exception:  # noqa: BLE001 - absence of storage is not a 500
                 pass
-        resolved = images_mod.resolve_image_name(lookup, names)
+        resolved = images_mod.resolve_image_name(
+            lookup, names, config_digests=digests
+        )
     if resolved is None:
         return _err(404, f"No such image: {ref}")
     from .backend import image_meta
@@ -3722,14 +3799,21 @@ async def delete_image(request: web.Request) -> web.Response:
     # Resolve build aliases to the real registry tag first, so rmi removes the
     # archive/index entry instead of a shortcut that owns no bytes.
     lookup = store.resolve_image(ref) or ref
-    resolved = images_mod.resolve_image_name(lookup, names)
+    digests = (
+        await asyncio.to_thread(_image_config_digests)
+        if _looks_like_image_id(lookup)
+        else None
+    )
+    resolved = images_mod.resolve_image_name(lookup, names, config_digests=digests)
     if resolved is None:
         index_names: set[str] = set()
         try:
             index_names = await asyncio.to_thread(_image_index_tags)
         except Exception:  # noqa: BLE001 - absence of storage is not a 500
             pass
-        resolved = images_mod.resolve_image_name(lookup, names | index_names)
+        resolved = images_mod.resolve_image_name(
+            lookup, names | index_names, config_digests=digests
+        )
     if resolved is None:
         # Idempotent: missing image is fine for cleanup (force=True callers).
         force = request.rel_url.query.get("force", "false").lower() in {
@@ -5509,15 +5593,15 @@ def _terminal_close_notice(
     return ""
 
 def _pyromind_terminal_channel(kube_env: Any) -> str:
-    """交互 exec 的通道选择：``native`` / ``legacy`` / ``rift`` / ``unavailable``。
+    """交互 exec 的通道选择：``legacy`` / ``rift`` / ``unavailable``。
 
-    * ``native``：非 PyromindSDK 适配器，沿用其自己的 attach 通道；
     * ``legacy``：老沙箱（未注入 rift-client），走 middleware 终端 WS；
     * ``rift``：平台注入的 rift-client 就绪，走网关 Exec PTY；
     * ``unavailable``：新沙箱但 rift 未就绪（硬失败，不静默回退）。
+
+    调用点都用 ``isinstance(kube_env, PyromindSDK)`` 守卫；非 PyromindSDK
+    适配器走下面的 attach 路径，到不了这里。
     """
-    if not isinstance(kube_env, PyromindSDK):
-        return "native"
     if getattr(kube_env, "rift_enabled", True) is False:
         return "legacy"
     if getattr(kube_env, "rift_ready", False):
@@ -6109,6 +6193,8 @@ async def _hijack_rift_terminal(
             "[RIFT_UNAVAILABLE] rift client is not initialized",
             tty=tty,
         )
+        # 连接已 upgrade：只写错误字节不关闭，aiohttp 会把残留字节当 HTTP 解析。
+        _force_close_hijack(request, resp)
         return resp
     try:
         exec_session = await kube_env._rift_client.open_exec(
@@ -6121,6 +6207,7 @@ async def _hijack_rift_terminal(
     except RiftError as exc:
         session.running = False
         await _write_exec_error(resp, f"[RIFT_UNAVAILABLE] {exc}", tty=tty)
+        _force_close_hijack(request, resp)
         return resp
 
     session_over = asyncio.Event()
@@ -6870,6 +6957,26 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
+def _assert_tcp_available(host: str, port: int) -> None:
+    """写 pid 文件前先探测端口，避免 bind 失败时误删在跑 daemon 的 pid 文件。
+
+    socket 分支有 ``assert_socket_available`` 保护；TCP 分支以前先写 pid 再
+    bind，bind 失败会进 finally 把别人的 pid 文件删掉。
+    """
+    import socket
+
+    probe = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET)
+    try:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind((host, port))
+    except OSError as exc:
+        raise RuntimeError(
+            f"cannot bind {host}:{port} ({exc}); another docker-rt may be running"
+        ) from exc
+    finally:
+        probe.close()
+
+
 def main() -> None:
     import signal
 
@@ -6908,6 +7015,11 @@ def main() -> None:
                 host,
                 port,
             )
+            try:
+                _assert_tcp_available(host, port)
+            except RuntimeError as exc:
+                logger.error("%s", exc)
+                raise SystemExit(1) from None
             pid_file = write_pid_file(sock)
             web.run_app(app, host=host, port=port, print=lambda *a, **k: None)
         else:

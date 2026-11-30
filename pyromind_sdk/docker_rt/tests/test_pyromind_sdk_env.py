@@ -1567,9 +1567,8 @@ async def test_terminal_channel_selection_for_pyromind_sandboxes():
     from ..aio_server import _pyromind_terminal_channel
     from ..backend.pyromind_sdk_env import PyromindSDK
 
-    native = object()
-    assert _pyromind_terminal_channel(native) == "native"
-
+    # 非 PyromindSDK 适配器走 attach 路径，调用点已有 isinstance 守卫，
+    # 这里不再有 native 分支。
     env = PyromindSDK.__new__(PyromindSDK)
     env.rift_enabled = False
     env.rift_ready = False
@@ -1717,3 +1716,23 @@ def test_pyromind_terminal_url_carries_command_and_size() -> None:
     )
     assert "cols=132&rows=43" in url
     assert "command=bash" in url
+
+
+@pytest.mark.asyncio
+async def test_legacy_put_archive_rejects_escaping_members():
+    """老沙箱 cp 上传：tar 里带 ../ 的成员必须在写盘前被拒绝。"""
+    import io
+    import tarfile
+
+    adapter, client = _adapter_with_fake_client()
+
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as tar:
+        data = b"pwned"
+        info = tarfile.TarInfo(name="../etc/cron.d/x")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+
+    with pytest.raises(ValueError, match="unsafe path"):
+        await adapter._put_archive_legacy("/tmp/dest", buffer.getvalue())
+    client.write_file.assert_not_awaited()

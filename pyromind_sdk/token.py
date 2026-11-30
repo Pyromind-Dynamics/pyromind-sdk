@@ -203,7 +203,7 @@ def fetch_token(
     resource_id: Optional[str] = None,
     cluster: Optional[str] = None,
     timeout: int = REQUEST_TIMEOUT_S,
-) -> Tuple[str, int, str]:
+) -> Tuple[str, int, str, str]:
     """Exchange the long-lived key on the portal.
 
     ``resource_type``/``resource_id`` bind a WebSocket token to one object
@@ -280,7 +280,7 @@ async def async_fetch_token(
     resource_id: Optional[str] = None,
     cluster: Optional[str] = None,
     timeout: int = REQUEST_TIMEOUT_S,
-) -> Tuple[str, int, str]:
+) -> Tuple[str, int, str, str]:
     """Async variant of :func:`fetch_token`."""
     if not cluster:
         raise TokenError(

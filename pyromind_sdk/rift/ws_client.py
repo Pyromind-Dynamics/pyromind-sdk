@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 from typing import Any, AsyncIterator, Iterable, Optional, Sequence
 
 import aiohttp
@@ -46,7 +47,15 @@ def _chunked(data: bytes) -> Iterable[bytes]:
 
 
 async def _sync_as_async(iterable: Iterable[bytes]) -> AsyncIterator[bytes]:
-    for item in iterable:
+    # 同步源常见于磁盘上的临时文件（docker cp 的 spool）：直接在事件循环里
+    # next() 会把 GB 级读盘阻塞到整条 daemon 的其它请求上。
+    loop = asyncio.get_running_loop()
+    iterator = iter(iterable)
+    sentinel = object()
+    while True:
+        item = await loop.run_in_executor(None, next, iterator, sentinel)
+        if item is sentinel:
+            return
         yield item
 
 
@@ -188,21 +197,24 @@ class RiftWsExecSession:
                         )
                     # auth_ok / pong / 上游心跳都不需要暴露给上层
                     continue
-                if msg.type == aiohttp.WSMsgType.CLOSE:
-                    raise _close_error(
-                        int(getattr(self._ws, "close_code", 0) or 0),
-                        getattr(self._ws, "close_reason", ""),
-                    )
                 if msg.type == aiohttp.WSMsgType.ERROR:
                     raise RiftUnavailable(
                         f"rift ws transport error: {self._ws.exception()}"
                     )
+            # aiohttp 的 async for 遇到 CLOSE/CLOSING/CLOSED 直接
+            # StopAsyncIteration，循环体看不到关闭帧；走到这里说明没收到
+            # exit 帧，用 close_code 兜底，别让 exec 静默“成功”。
+            raise _close_error(
+                int(getattr(self._ws, "close_code", 0) or 0),
+                getattr(self._ws, "close_reason", ""),
+            )
         finally:
             await self.cancel()
 
     async def cancel(self) -> None:
-        if self._closed:
-            return
+        # 不能因为 _closed 提前返回：_send_control 发送失败也会置位，
+        # 那时 ws 与 owned_session 仍需关闭，否则每条会话都泄漏一个
+        # ClientSession。ws.close()/session.closed 自身幂等。
         self._closed = True
         if self._keepalive is not None:
             self._keepalive.cancel()
@@ -235,11 +247,20 @@ class RiftWsClient:
         self._credential = credential
         self.sandbox_id = sandbox_id
         self._session: Optional[aiohttp.ClientSession] = None
+        # 私有 CA（DOCKER_RT_RIFT_GATEWAY_CA）：共享与专属 session 都要用它，
+        # 否则公司 CA 未装入系统信任库时 TLS 握手必然失败。
+        self._ssl: Optional[ssl.SSLContext] = None
+        if cfg.gateway_tls and cfg.gateway_ca:
+            self._ssl = ssl.create_default_context(cafile=cfg.gateway_ca)
+
+    def _new_session(self) -> aiohttp.ClientSession:
+        # trust_env=False：网关连接不该被 HTTP_PROXY 改道。
+        # CA 走每次请求的 ssl 参数（ClientSession 本身不接受 ssl）。
+        return aiohttp.ClientSession(trust_env=False)
 
     async def _http(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            # trust_env=False：网关连接不该被 HTTP_PROXY 改道。
-            self._session = aiohttp.ClientSession(trust_env=False)
+            self._session = self._new_session()
         return self._session
 
     def _ws_url(self, path: str) -> str:
@@ -254,9 +275,7 @@ class RiftWsClient:
         健康检查重连会关掉共享 session，若 exec 也挂在上面，一次 ping 抖动就会
         把用户正在用的终端掐断（2026-11-23 实测到的 exec -it 退出异常）。
         """
-        session = (
-            aiohttp.ClientSession(trust_env=False) if dedicated else await self._http()
-        )
+        session = self._new_session() if dedicated else await self._http()
         owned = session if dedicated else None
         try:
             try:
@@ -265,6 +284,7 @@ class RiftWsClient:
                         self._ws_url(path),
                         heartbeat=None,
                         max_msg_size=64 * 1024 * 1024,
+                        ssl=self._ssl,
                         headers=_trace_headers(),
                     ),
                     timeout=_HANDSHAKE_TIMEOUT_S,
@@ -332,6 +352,7 @@ class RiftWsClient:
             async with session.get(
                 url,
                 headers=headers,
+                ssl=self._ssl,
                 timeout=aiohttp.ClientTimeout(total=timeout or self.cfg.ping_timeout),
             ) as resp:
                 if resp.status == 404:
@@ -406,26 +427,35 @@ class RiftWsClient:
         stdin: bool = True,
     ) -> RiftWsExecSession:
         ws, owned = await self._open_ws("/v1/exec", dedicated=True)
-        await ws.send_str(
-            json.dumps(
-                {
-                    "type": "open",
-                    "argv": list(argv),
-                    "cwd": cwd or "",
-                    "env": dict(env or {}),
-                    "tty": bool(tty),
-                    "stdin": bool(stdin),
-                    "rows": int(rows),
-                    "cols": int(cols),
-                }
+        try:
+            await ws.send_str(
+                json.dumps(
+                    {
+                        "type": "open",
+                        "argv": list(argv),
+                        "cwd": cwd or "",
+                        "env": dict(env or {}),
+                        "tty": bool(tty),
+                        "stdin": bool(stdin),
+                        "rows": int(rows),
+                        "cols": int(cols),
+                    }
+                )
             )
-        )
+        except BaseException:
+            # 发送失败时 ws/专属 session 都没人回收：exec 会话会持续泄漏
+            # ClientSession（aiohttp 报 Unclosed client session）。
+            await ws.close()
+            if owned is not None and not owned.closed:
+                await owned.close()
+            raise
         return RiftWsExecSession(ws, owned_session=owned)
 
     async def get_archive(self, path: str) -> AsyncIterator[bytes]:
         ws, owned = await self._open_ws("/v1/archive", dedicated=True)
         try:
             await ws.send_str(json.dumps({"type": "get", "path": path}))
+            got_done = False
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.BINARY:
                     if msg.data:
@@ -434,19 +464,22 @@ class RiftWsClient:
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     frame = json.loads(msg.data)
                     if frame.get("type") == "done":
+                        got_done = True
                         return
                     if frame.get("type") == "error":
                         raise RiftUnavailable(
                             str(frame.get("message") or "get archive failed")
                         )
                     continue
-                if msg.type == aiohttp.WSMsgType.CLOSE:
-                    raise _close_error(
-                        int(getattr(ws, "close_code", 0) or 0),
-                        getattr(ws, "close_reason", ""),
-                    )
                 if msg.type == aiohttp.WSMsgType.ERROR:
                     raise RiftUnavailable(f"rift ws transport error: {ws.exception()}")
+            # CLOSE 帧不会以消息形式出现（async for 直接结束）；没收到 done
+            # 就说明 tar 被截断，不能报成功（docker CLI 会打印 Successfully copied）。
+            if not got_done:
+                raise _close_error(
+                    int(getattr(ws, "close_code", 0) or 0),
+                    getattr(ws, "close_reason", ""),
+                )
         finally:
             try:
                 await ws.close()
