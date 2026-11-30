@@ -35,8 +35,10 @@ docker-rt exists so that tools written for Docker keep working unchanged. The on
 | Area | Commands | Notes |
 | --- | --- | --- |
 | System | `version`, `info`, `ps`, `inspect` | `inspect` returns the Docker shape by default; `DOCKER_RT_INSPECT_MODE=sandbox` returns the raw sandbox object. |
-| Lifecycle | `run`, `create`, `start`, `stop`, `kill`, `restart`, `rm`, `rename`, `wait` | `run -d` returns once the sandbox is running; foreground mode attaches and waits for the command to finish. |
+| Lifecycle | `run`, `create`, `start`, `stop`, `kill`, `restart`, `rm`, `rename`, `wait` | `run -d` returns once the sandbox is running; foreground mode attaches a terminal (see the attach note below). |
 | Exec and attach | `exec`, `exec -i`, `exec -it`, `attach`, terminal resize | `exec` uses the command stream and reports an exit code; `-it` uses the terminal channel. |
+
+> **Foreground run / attach semantics**: a foreground `docker run` finishes like Docker when the attach session ends — the exit code is returned to the CLI and the **sandbox is stopped** (resumable with `docker start`); `--rm` removes the container. `docker attach` / `docker start -a` target an already-running container and disconnecting does not stop it. `docker run IMG` without a command keeps the container alive with a `sleep infinity` placeholder (like `-d`; run commands via `docker exec`). True PID1 stdio attach needs a new capability in the rift protocol and is not provided yet.
 | Files | `cp` in both directions | A single transfer is limited by `DOCKER_RT_CP_MAX_BYTES` (1 GiB by default). |
 | Images | `images`, `inspect`, `pull`, `rmi`, `build` | `pull` and `rmi` only touch registry bookkeeping; see below. |
 | Volumes | `volume create`, `ls`, `inspect`, `rm` | Named volume data is persisted in the workspace and survives sandbox removal. |

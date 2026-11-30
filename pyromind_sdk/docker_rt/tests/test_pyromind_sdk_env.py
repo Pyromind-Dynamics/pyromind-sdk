@@ -1419,6 +1419,69 @@ def test_assembly_failure_is_loud_and_cleans_up(monkeypatch):
         raise AssertionError("组装失败必须报错，不能当成功")
     assert any(script.startswith("rm -rf /tmp/.drt-cp-") for script in calls["execs"])
 
+def test_assembly_transport_failure_recovers_when_target_landed(monkeypatch):
+    """通道抖动但 assemble 实际已执行完：按目标文件大小核对，视为成功。"""
+    import asyncio as _asyncio
+
+    from pyromind_sdk.rift.errors import RiftUnavailable
+
+    body = b"z" * (2 * 1024 * 1024)
+    frame = _one_file_tar("big.bin", body)
+    adapter, calls = _parallel_adapter(monkeypatch)
+
+    async def flaky_execute(action, cwd="", **kwargs):
+        command = action["command"]
+        calls["execs"].append(command)
+        if command.startswith("mkdir") or command.startswith("rm -rf"):
+            return {"output": "", "stderr": "", "returncode": 0}
+        if "cat part-*" in command:
+            raise RiftUnavailable("exec ended without an exit frame")
+        # 校验 exec：目标已就位、大小一致
+        return {"output": str(len(body)), "stderr": "", "returncode": 0}
+
+    adapter.execute = flaky_execute  # type: ignore[method-assign]
+
+    async def source():
+        yield frame
+
+    _asyncio.run(adapter.put_archive("/var", source()))
+    assert any("cat part-*" in e for e in calls["execs"])
+    # 已恢复，不需要第二次 assemble
+    assert sum("cat part-*" in e for e in calls["execs"]) == 1
+
+
+def test_assembly_transport_failure_retries_once(monkeypatch):
+    """通道抖动且目标没到位：assemble 是幂等的，重试一次即可成功。"""
+    import asyncio as _asyncio
+
+    from pyromind_sdk.rift.errors import RiftUnavailable
+
+    body = b"w" * (2 * 1024 * 1024)
+    frame = _one_file_tar("big.bin", body)
+    adapter, calls = _parallel_adapter(monkeypatch)
+    attempts = {"assemble": 0}
+
+    async def flaky_execute(action, cwd="", **kwargs):
+        command = action["command"]
+        calls["execs"].append(command)
+        if command.startswith("mkdir") or command.startswith("rm -rf"):
+            return {"output": "", "stderr": "", "returncode": 0}
+        if "cat part-*" in command:
+            attempts["assemble"] += 1
+            if attempts["assemble"] == 1:
+                raise RiftUnavailable("exec ended without an exit frame")
+            return {"output": "", "stderr": "", "returncode": 0}
+        return {"output": "", "stderr": "not there", "returncode": 1}
+
+    adapter.execute = flaky_execute  # type: ignore[method-assign]
+
+    async def source():
+        yield frame
+
+    _asyncio.run(adapter.put_archive("/var", source()))
+    assert attempts["assemble"] == 2
+
+
 @pytest.mark.asyncio
 async def test_legacy_sandbox_exec_stream_uses_middleware_ws():
     """老沙箱（rift_enabled=False）exec 回退 middleware exec-stream WS。"""

@@ -35,8 +35,10 @@ docker-rt 的目标是让为 Docker 编写的工具无需改动即可运行。�
 | 类别 | 命令 | 说明 |
 | --- | --- | --- |
 | 系统信息 | `version`、`info`、`ps`、`inspect` | `inspect` 默认返回 Docker 结构；`DOCKER_RT_INSPECT_MODE=sandbox` 可改为沙箱原始结构。 |
-| 生命周期 | `run`、`create`、`start`、`stop`、`kill`、`restart`、`rm`、`rename`、`wait` | `run -d` 在 Sandbox 运行后返回；前台模式连接并等待命令结束。 |
+| 生命周期 | `run`、`create`、`start`、`stop`、`kill`、`restart`、`rm`、`rename`、`wait` | `run -d` 在 Sandbox 运行后返回；前台模式连接终端（见下条 attach 语义）。 |
 | Exec 与 attach | `exec`、`exec -i`、`exec -it`、`attach`、终端尺寸调整 | `exec` 走命令流并返回退出码；`-it` 走终端通道。 |
+
+> **前台 run / attach 语义**：`docker run`（前台）在 attach 会话结束时按 Docker 语义收尾——退出码回给 CLI、**沙箱被停掉**（可 `docker start` 恢复），`--rm` 会删除容器。`docker attach` / `docker start -a` 连的是已在运行的容器，断开**不会**结束它。`docker run IMG` 未给命令时，容器主进程用 `sleep infinity` 占位（同 `-d` 留在后台，跑命令用 `docker exec`）。真正的 PID1 stdio attach 需要 rift 协议新增能力，暂未提供。
 | 文件 | 双向 `cp` | 单次传输上限由 `DOCKER_RT_CP_MAX_BYTES` 控制（默认 1 GiB）。 |
 | 镜像 | `images`、`inspect`、`pull`、`rmi`、`build` | `pull` / `rmi` 只操作登记记录，见下文。 |
 | 卷 | `volume create`、`ls`、`inspect`、`rm` | 命名卷数据持久化在 workspace 中，Sandbox 删除后仍然保留。 |

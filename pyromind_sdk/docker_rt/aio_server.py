@@ -2479,7 +2479,11 @@ async def _start_record(
                 tmpfs=getattr(record, "tmpfs", None) or {},
                 volume_store=request.app.get("volumes"),
                 hostname=hostname,
-                command=list(record.cmd or []),
+                # docker run IMG（未给命令）若直接跑镜像 CMD，PID1 在无 tty 下会
+                # 立即退出、被 STS 反复拉起（可写层重置 → docker cp 的文件消失）。
+                # 用长驻占位保住容器语义；要跑命令用 docker exec（前台 run 结束会
+                # 停沙箱，见 attach_container）。
+                command=list(record.cmd or []) or ["sleep", "infinity"],
                 entrypoint=getattr(record, "entrypoint", None),
                 tty=bool(getattr(record, "tty", False)),
                 stdin=bool(
@@ -2849,7 +2853,11 @@ async def restart_container(request: web.Request) -> web.Response:
                 tmpfs=getattr(record, "tmpfs", None) or {},
                 volume_store=request.app.get("volumes"),
                 hostname=hostname,
-                command=list(record.cmd or []),
+                # docker run IMG（未给命令）若直接跑镜像 CMD，PID1 在无 tty 下会
+                # 立即退出、被 STS 反复拉起（可写层重置 → docker cp 的文件消失）。
+                # 用长驻占位保住容器语义；要跑命令用 docker exec（前台 run 结束会
+                # 停沙箱，见 attach_container）。
+                command=list(record.cmd or []) or ["sleep", "infinity"],
                 entrypoint=getattr(record, "entrypoint", None),
                 tty=bool(getattr(record, "tty", False)),
                 stdin=bool(
@@ -4660,33 +4668,75 @@ def _session_exit_code(session: Any) -> int:
     return -1 if raw is None else int(raw)
 
 
-def _should_cleanup_foreground_run(
+def _is_foreground_run(
     *,
     foreground_cmd: Any,
     stdin: bool,
     tty: bool,
     record: Any,
-    session: Any,
+    started_before_running: bool,
 ) -> bool:
-    """attach 结束后要不要做"前台 run 收尾"（退出码回写 + ``--rm`` 删除容器）。
+    """attach 结束后要不要按"前台 run"收尾（退出码回写 + 停沙箱）。
 
-    * **非交互**前台 run（`docker run` 不带 -i/-t）⇒ 一直是；
-    * **交互**（`-it`，如 `docker run -it --rm IMG sh`）⇒ 只有
-      "PTY 侧先结束"（用户 `exit`、命令真的退出了）**并且** `--rm` 时才算。
+    Docker 语义：`docker run`（前台）在容器结束时返回；`docker attach` /
+    `docker start -a` 连的是已在跑的容器，断开不应结束它。两者在 Engine API
+    上是同一个 attach 请求——唯一可靠的区分是"attach 打开时容器是否已经
+    Running"：`docker run` 先 open attach 再 start（2026-11-30 现场）。
 
-    为什么交互要加后两个条件（2026-10-18 用户实测）：以前只在
-    ``not stdin and not tty`` 时算前台 run ⇒ `docker run -it --rm` 退出后
-    **容器残留**（`docker ps -a` 还能看到）。反过来，如果无条件对交互会话做删除，
-    `docker attach` 到 `--rm` 容器后 Ctrl-C 断开也会把容器删掉 —— 所以要用
-    ``session.stop_reason`` 区分"PTY 结束了"和"客户端走了"。
+    * 非交互前台 run（``foreground_cmd`` 有值）⇒ 是；
+    * 交互前台 run（``-it``，attach 早于 Running 打开）⇒ 是；
+    * attach 到已运行容器 / 非流式 ⇒ 不是。
     """
     if foreground_cmd is not None:
         return True
     if not (stdin or tty) or not bool(list(getattr(record, "cmd", None) or [])):
         return False
-    if not bool(getattr(record, "auto_remove", False)):
-        return False
-    return str(getattr(session, "stop_reason", "")).startswith("peer-close-frame")
+    return started_before_running
+
+
+async def _stop_foreground_run_sandbox(
+    request: web.Request,
+    store: ContainerStore,
+    record: Any,
+    exit_code: int,
+) -> None:
+    """前台 run 结束：停掉沙箱（优先 pause，可 resume），容器置 EXITED。
+
+    CLI 的 ``/wait`` 轮询 ``foreground_exit_code``；这里同时把宿主机侧状态收
+    干净，避免"容器已退出、沙箱还在跑"的错位（2026-11-30：docker run -it
+    exit 后容器一直 Up、CLI 挂死）。
+    """
+    async with record.lock:
+        if record.state == ContainerState.RUNNING and record.kube_env is not None:
+            try:
+                await _stop_port_forward(record)
+            except Exception:  # noqa: BLE001
+                logger.debug(
+                    "foreground stop: port-forward cleanup failed", exc_info=True
+                )
+            try:
+                stop = getattr(record.kube_env, "stop", None)
+                if callable(stop):
+                    await call_environment_method(record.kube_env, "stop")
+                else:
+                    await call_environment_method(record.kube_env, "cleanup")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "foreground stop failed id=%s: %s", record.id[:12], exc
+                )
+            record.sandbox_status = getattr(
+                record.kube_env, "sandbox_status", "Stopped"
+            )
+        record.pod_name = (
+            getattr(record.kube_env, "sandbox_id", None)
+            if record.kube_env is not None
+            else None
+        )
+        record.exit_code = int(exit_code)
+        record.finished_at = time.time()
+        await store.set_state(record, ContainerState.EXITED)
+    await _release_service(record, request.app)
+    await _emit(request, action="die", record=record)
 
 
 async def attach_container(request: web.Request) -> web.StreamResponse | web.Response:
@@ -4703,6 +4753,8 @@ async def attach_container(request: web.Request) -> web.StreamResponse | web.Res
         return _err(404, f"No such container: {cid}")
 
     await _refresh_record_state(record, store)
+    # docker run 先 open attach 再 start；attach 到已有容器时这里已经 RUNNING。
+    started_before_running = record.state != ContainerState.RUNNING
     q = request.rel_url.query
 
     def _flag(name: str, default: str = "0") -> bool:
@@ -4919,42 +4971,24 @@ async def attach_container(request: web.Request) -> web.StreamResponse | web.Res
             time.monotonic() - attach_started_at,
         )
 
-    # 前台 run 的收尾：exec 的退出码写回 record（/wait 直接回它，CLI 拿到 rc）；
-    # `--rm`（AutoRemove）⇒ 清理并删除容器（与 docker rm 同一清理路径）。
-    # 交互式（`-it`）的判定见 _should_cleanup_foreground_run（2026-10-18：以前会让
-    # `docker run -it --rm` 的容器残留）。
-    if _should_cleanup_foreground_run(
+    # 前台 run 的收尾：退出码写回 record（/wait 直接回它，CLI 立刻返回），
+    # 停掉沙箱（Docker 语义：前台 run 结束 == 容器退出）；`--rm` 的删除由
+    # /wait 的后台任务负责（CLI 自己不发 DELETE）。
+    if _is_foreground_run(
         foreground_cmd=foreground_cmd,
         stdin=stdin,
         tty=tty,
         record=record,
-        session=session,
+        started_before_running=started_before_running,
     ):
         code = _session_exit_code(session)
         record.foreground_exit_code = code
         record.exit_code = code
         record.finished_at = time.time()
-        await store.set_state(record, ContainerState.EXITED)
-        if bool(getattr(record, "auto_remove", False)):
-            try:
-                async with record.lock:
-                    if record.kube_env is not None:
-                        await _stop_port_forward(record)
-                        await call_environment_method(record.kube_env, "cleanup")
-                    record.kube_env = None
-                    record.sandbox_id = None
-                    await store.set_state(record, ContainerState.EXITED)
-                await _release_service(record, request.app)
-                request.app["networks"].disconnect_container(record.id)
-                await store.remove(record)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("foreground --rm cleanup failed: %s", exc)
+        await _stop_foreground_run_sandbox(request, store, record, code)
     elif not stdin and not tty and not foreground_cmd:
-        # `docker run IMG`（没有命令、没有 -i/-t）：容器按 `docker run -d` 的语义
-        # 留在后台，但 CLI 此时正挂在对 `wait?condition=next-exit` 的轮询上
-        # —— ``_hijack_session`` 里那条"容器已在后台运行"的提示没有配套的退出码，
-        # ``wait`` 就会一直等到容器真退出（= 用户 Ctrl-C，2026-10-21 实测卡 3 分钟）。
-        # 这里给 0 让 CLI 立刻结束；容器保持 Running，供后续 ``docker exec``。
+        # docker run IMG（没有命令、也没有 -i/-t）：容器按 -d 语义留在后台，
+        # 但 CLI 挂在 wait?condition=next-exit 上，必须立刻给一个退出码。
         record.foreground_exit_code = 0
     return resp_out
 
@@ -5984,8 +6018,8 @@ async def _hijack_pyromind_terminal(
             # failure code — ``docker exec -it`` then exits 0, like a shell
             # that the user quit with ``exit``/Ctrl-D.
             session.exit_code = 0
-        # 供 attach 路径判断"是 PTY 结束了、还是客户端走了"（见
-        # ``_should_cleanup_foreground_run``）：只有前者才做 `--rm` 删除。
+        # 会话结束原因；前台 run 是否停沙箱由 attach 入口时的容器状态判定
+        # （见 ``_is_foreground_run``），这里只做记录。
         session.stop_reason = stop[0] or "unknown"
         # 给 **tty** 会话留一句人话（见 :func:`_terminal_close_notice`）。平台侧
         # 主动关门（空闲看门狗 / pod 重启）时客户端看到的是**干净的 EOF**，屏幕上

@@ -1572,20 +1572,22 @@ class PyromindSDK:
             f"mv -f payload {shlex.quote(target)}; "
             f"cd /; rm -rf {shlex.quote(staging)}"
         )
-        try:
-            result = await self.execute({"command": assemble}, cwd="/")
-            code = int(result.get("returncode", 0) or 0)
-        except Exception as exc:  # noqa: BLE001
-            await self._remove_staging(staging)
-            raise RiftUnavailable(
-                f"docker cp: assembling {member.name} failed: {exc}"
-            ) from exc
+        code, result, recovered = await self._run_assemble(
+            assemble,
+            target=target,
+            staging=staging,
+            size=member.size,
+            name=member.name,
+        )
         if code != 0:
             await self._remove_staging(staging)
             raise RiftUnavailable(
                 f"docker cp: assembling {member.name} failed: "
                 f"{result.get('stderr') or result.get('output') or f'exit {code}'}"
             )
+        if recovered:
+            # assemble 可能已经执行完（含 rm -rf staging），只是回执丢了：补一次清理。
+            await self._remove_staging(staging)
         logger.info(
             "archive put done sandbox=%s dest=%s name=%s bytes=%d parts=%d "
             "streams=%d elapsed=%.1fs",
@@ -1598,6 +1600,64 @@ class PyromindSDK:
             time.monotonic() - started,
         )
         return True
+
+    async def _run_assemble(
+        self,
+        script: str,
+        *,
+        target: str,
+        staging: str,
+        size: int,
+        name: str,
+    ) -> tuple[int, dict[str, Any], bool]:
+        """执行组装脚本，容忍"执行成功但回执丢失"的通道抖动。
+
+        assemble 是幂等的（``cat part-* > payload; mv; rm -rf``），所以：
+        1. 通道异常时先核对目标文件大小——已到位就按成功处理（回执丢了而已）；
+        2. 没到位就**重试一次**组装（分片仍在 staging 里）；
+        3. 仍然失败才抛错。真失败（退出码非 0）不重试，直接带 stderr 报错。
+        """
+        try:
+            result = await self.execute({"command": script}, cwd="/")
+            return int(result.get("returncode", 0) or 0), result, False
+        except Exception:  # noqa: BLE001
+            if await self._file_size_matches(target, size):
+                logger.warning(
+                    "docker cp: assemble reply lost but target verified "
+                    "sandbox=%s name=%s bytes=%d",
+                    self.sandbox_id,
+                    name,
+                    size,
+                )
+                return 0, {"output": "", "stderr": "", "returncode": 0}, True
+        try:
+            result = await self.execute({"command": script}, cwd="/")
+            return int(result.get("returncode", 0) or 0), result, False
+        except Exception as retry_error:  # noqa: BLE001
+            raise RiftUnavailable(
+                f"docker cp: assembling {name} failed: {retry_error}"
+            ) from retry_error
+
+    async def _file_size_matches(self, path: str, size: int) -> bool:
+        """核对沙箱内文件大小；通道异常按"没到位"处理，交给上层重试。"""
+        quoted = shlex.quote(path)
+        try:
+            result = await self.execute(
+                {"command": f"test -f {quoted} && wc -c < {quoted}"}, cwd="/"
+            )
+        except Exception:  # noqa: BLE001
+            return False
+        # 注意 0 是假值：不能用 `or` 给缺省值，否则成功(0)会被当成失败。
+        try:
+            code = int(result.get("returncode", 1))
+        except (TypeError, ValueError):
+            return False
+        if code != 0:
+            return False
+        try:
+            return int(str(result.get("output") or "").strip()) == int(size)
+        except ValueError:
+            return False
 
     async def _remove_staging(self, staging: str) -> None:
         try:
