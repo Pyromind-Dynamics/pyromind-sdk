@@ -142,3 +142,26 @@ async def test_the_aiohttp_session_sends_the_pinned_accept_encoding(
     assert isinstance(headers, dict)
     assert headers["Accept-Encoding"] == async_base.DEFAULT_ACCEPT_ENCODING
     assert "br" not in str(headers["Accept-Encoding"]).split(",")
+
+
+def test_setup_py_declares_the_same_runtime_dependencies() -> None:
+    """setup.py 的 install_requires 也是打包元数据来源，不能与 pyproject 漂移。
+
+    严格双向比对：漏掉 brotli/protobuf 会让走 setup.py 元数据的分发包在安装后
+    直接 ImportError（rift 客户端导入即校验 protobuf）或 API 请求失败（br 解码）。
+    """
+    import ast
+
+    setup_py = Path(__file__).resolve().parents[3] / "setup.py"
+    tree = ast.parse(setup_py.read_text(encoding="utf-8"))
+    requirements: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.keyword)
+            and node.arg == "install_requires"
+            and isinstance(node.value, ast.List)
+        ):
+            requirements = [str(ast.literal_eval(elt)) for elt in node.value.elts]
+            break
+    assert requirements, "setup.py install_requires not found"
+    assert _package_names(requirements) == _package_names(_declared_dependencies())

@@ -112,9 +112,11 @@ setup(
         "urllib3>=1.26.0",
         "minio>=7.0.0",
         "aiohttp>=3.8.0",
+        "brotli>=1.1.0,<1.2",
         "kubernetes>=29.0.0",
         "fastapi>=0.110",
         "uvicorn[standard]>=0.27",
+        "protobuf>=5.29,<6",
     ],
     entry_points={
         "console_scripts": [
