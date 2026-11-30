@@ -20,12 +20,10 @@ ENV/
 
 # macOS
 .DS_Store
-# Ignore all hidden files
+# Ignore all hidden files, but keep GitHub Actions workflows trackable
 .*
-# ...except repository automation/config that must be committed
-!.gitleaks.toml
 !.github/
-!.github/**
+!.github/**/
 
 # Testing
 .pytest_cache/
