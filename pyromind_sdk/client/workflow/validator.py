@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from ._input_validation import _has_usable_input_value
 
 logger = logging.getLogger(__name__)
-SPECIAL_NODE_TYPES = frozenset({"PrimitiveNode", "StartNode", "PrimitiveGroupNode"})
+SPECIAL_NODE_TYPES = frozenset({"PrimitiveNode", "StartNode", "PrimitiveGroupNode", "EndNode"})
 
 
 def _is_special_node_type(node_type: Optional[str]) -> bool:
@@ -16,6 +16,25 @@ def _is_special_node_type(node_type: Optional[str]) -> bool:
 
 def _is_primitive_group_node_type(node_type: Optional[str]) -> bool:
     return node_type in {"StartNode", "PrimitiveGroupNode"}
+
+
+def _is_end_node_type(node_type: Optional[str]) -> bool:
+    return node_type == "EndNode"
+
+
+def _end_node_slot(target_node: Dict[str, Any], target_handle: Any) -> Optional[Dict[str, Any]]:
+    """Return the EndNode property a target handle refers to, if any."""
+    data = target_node.get("data") if isinstance(target_node, dict) else None
+    if not isinstance(data, dict):
+        return None
+    slots = data.get("endSlots")
+    if not isinstance(slots, list):
+        return None
+    handle = "" if target_handle is None else str(target_handle)
+    for slot in slots:
+        if isinstance(slot, dict) and str(slot.get("id")) == handle:
+            return slot
+    return None
 
 
 def _primitive_group_slot(source_node: Dict[str, Any], source_handle: Any) -> Optional[Dict[str, Any]]:
@@ -1148,6 +1167,15 @@ def _validate_edges(
                 errors.append(
                     f"Edge '{edge_id}': unknown source output '{source_handle}' on node '{source_id}'"
                 )
+        if target_id in node_map and isinstance(target_handle, str) and target_handle:
+            target_type = _standard_node_type(node_map[target_id])
+            if _is_end_node_type(target_type):
+                # EndNode 只收集上游输出，不执行；句柄必须是已登记的属性
+                if _end_node_slot(node_map[target_id], target_handle) is None:
+                    errors.append(
+                        f"Edge '{edge_id}': unknown EndNode property '{target_handle}' on node '{target_id}'"
+                    )
+                continue
         if node_info:
             if target_id in node_map and isinstance(target_handle, str) and target_handle:
                 target_type = _standard_node_type(node_map[target_id])

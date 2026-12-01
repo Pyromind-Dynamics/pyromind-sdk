@@ -737,3 +737,41 @@ def test_dynamic_input_can_satisfy_required_input_with_empty_default(validator: 
     valid, errors = validator(workflow, node_info=node_info)
 
     assert valid, errors
+
+
+def _end_node_workflow(target_handle: str) -> dict[str, Any]:
+    return {
+        "id": "workflow",
+        "nodes": [
+            {"id": "p", "data": {"nodeType": "Producer", "config": {}}},
+            {
+                "id": "end",
+                "type": "default",
+                "data": {
+                    "nodeType": "EndNode",
+                    "config": {},
+                    "endSlots": [
+                        {"id": "e1", "name": "string", "type": "STRING", "sourceNodeId": "p", "sourceHandle": "string"},
+                        {"id": "e2", "name": "number", "type": "INT", "sourceNodeId": "p", "sourceHandle": "number"},
+                    ],
+                },
+            },
+        ],
+        "edges": [
+            {"source": "p", "target": "end", "sourceHandle": "string", "targetHandle": "e1"},
+            {"source": "p", "target": "end", "sourceHandle": "number", "targetHandle": target_handle},
+        ],
+    }
+
+
+def test_end_node_collects_multiple_outputs(validator: Callable) -> None:
+    valid, errors = validator(_end_node_workflow("e2"), node_info=NODE_INFO)
+
+    assert valid, errors
+
+
+def test_end_node_edge_requires_an_existing_slot(validator: Callable) -> None:
+    valid, errors = validator(_end_node_workflow("e9"), node_info=NODE_INFO)
+
+    assert not valid
+    assert any("unknown EndNode property 'e9'" in error for error in errors)
