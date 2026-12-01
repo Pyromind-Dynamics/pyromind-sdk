@@ -72,6 +72,10 @@ class ContainerRecord:
     # 前台 `docker run`（无 -d/-i/-t）：我们用 exec 跑这条 Cmd，退出码记在这里，
     # `POST /containers/{id}/wait` 直接回它（容器本身还活着，不能等它退出）。
     foreground_exit_code: int | None = None
+    # 前台 run 的 attach 已先于 start 打开（Docker CLI 的顺序）。此时沙箱 PID1
+    # 必须用长驻占位，Cmd 只由 attach 里的 exec 执行一次 —— 否则主进程也跑一份，
+    # 短命命令先退出会让 Pod 反复重启、平台判 failed（2026-12-01 现场）。
+    foreground_attach: bool = False
     namespace: str = ""
     kubeconfig: str | None = None
     kube_context: str | None = None

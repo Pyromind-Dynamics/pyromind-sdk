@@ -60,6 +60,42 @@ def test_is_foreground_run(
 
 
 @pytest.mark.parametrize(
+    "started_before_running, stdin, tty, cmd, expected",
+    [
+        # docker run（无 -d/-i/-t）：attach 先于 Running 打开 ⇒ 前台 run
+        (True, False, False, ["echo", "drt042"], True),
+        # attach 到已运行容器 / start -a 后到达 ⇒ 不是前台 run
+        (False, False, False, ["echo", "drt042"], False),
+        # -it：PID1 仍跑 Cmd，attach 是额外 shell
+        (True, True, True, ["sh"], False),
+        (True, False, True, ["sh"], False),
+        # 没有命令 ⇒ 不需要占位
+        (True, False, False, [], False),
+    ],
+)
+def test_is_foreground_attach(
+    started_before_running, stdin, tty, cmd, expected
+):
+    """前台 run 判定：start 时要不要把 PID1 换成占位进程。
+
+    2026-12-01 现场：``docker run ubuntu:22.04 echo drt042`` 的 Cmd 同时被
+    PID1 和 attach 的 exec 跑两份，PID1 先退出 ⇒ Pod 反复重启 ⇒ 平台判
+    failed（exit 125）或 exec 流 4500 断开。
+    """
+    from ..aio_server import _is_foreground_attach
+
+    assert (
+        _is_foreground_attach(
+            started_before_running=started_before_running,
+            stdin=stdin,
+            tty=tty,
+            record=_record(cmd=cmd),
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
     "raw, expected",
     [
         (0, 0),      # ⚠️ 关键：0 必须保持 0（`0 or -1` 会翻成 -1 ⇒ CLI 退出码 255）

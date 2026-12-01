@@ -2503,7 +2503,7 @@ async def _start_record(
                 # 立即退出、被 STS 反复拉起（可写层重置 → docker cp 的文件消失）。
                 # 用长驻占位保住容器语义；要跑命令用 docker exec（前台 run 结束会
                 # 停沙箱，见 attach_container）。
-                command=list(record.cmd or []) or ["sleep", "infinity"],
+                command=_sandbox_command(record),
                 entrypoint=getattr(record, "entrypoint", None),
                 tty=bool(getattr(record, "tty", False)),
                 stdin=bool(
@@ -2528,6 +2528,9 @@ async def _start_record(
             return _err(500, format_exception_message(exc))
 
         record.kube_env = kube_env
+        # 前台 run 标记只对本次 start 生效；之后的生命周期（restart 等）恢复
+        # 正常的 PID1 语义。
+        record.foreground_attach = False
         record.sandbox_id = getattr(kube_env, "sandbox_id", None)
         record.sandbox_status = getattr(kube_env, "sandbox_status", None)
         if record.sandbox_id:
@@ -2862,6 +2865,8 @@ async def restart_container(request: web.Request) -> web.Response:
         container_name=record.name,
     )
     async with record.lock:
+        # restart 不是前台 run：没有 attach 在执行 Cmd，PID1 恢复跑用户命令。
+        record.foreground_attach = False
         try:
             kube_env = await call_maybe_async(
                 start_kube_environment,
@@ -2885,7 +2890,7 @@ async def restart_container(request: web.Request) -> web.Response:
                 # 立即退出、被 STS 反复拉起（可写层重置 → docker cp 的文件消失）。
                 # 用长驻占位保住容器语义；要跑命令用 docker exec（前台 run 结束会
                 # 停沙箱，见 attach_container）。
-                command=list(record.cmd or []) or ["sleep", "infinity"],
+                command=_sandbox_command(record),
                 entrypoint=getattr(record, "entrypoint", None),
                 tty=bool(getattr(record, "tty", False)),
                 stdin=bool(
@@ -4770,6 +4775,36 @@ def _is_foreground_run(
     return started_before_running
 
 
+def _is_foreground_attach(
+    *,
+    started_before_running: bool,
+    stdin: bool,
+    tty: bool,
+    record: Any,
+) -> bool:
+    """这个 attach 是不是前台 ``docker run``（无 -d/-i/-t）。
+
+    Docker CLI ``run`` 先 attach 再 start，所以 start 处理时能看到这条"客户端
+    已在等命令输出"的会话。命中时沙箱 PID1 必须用长驻占位：Cmd 只能由这个
+    attach 里的 exec 跑一次，否则主进程也跑一份、先退出就会把 Pod 拖进重启，
+    平台判 ``failed``，exec 连 Running 都等不到（2026-12-01 现场）。
+    """
+    if not started_before_running or stdin or tty:
+        return False
+    return bool(list(getattr(record, "cmd", None) or []))
+
+
+def _sandbox_command(record: Any) -> list[str]:
+    """沙箱 Pod 的 PID1 argv：前台 run 用占位进程，其余场景才跑用户 Cmd。
+
+    占位进程保证沙箱不会因为一条短命命令退出而被 STS 反复拉起；前台 run 的
+    Cmd 由 attach 会话里的 exec 执行一次（见 :func:`_is_foreground_attach`）。
+    """
+    if getattr(record, "foreground_attach", False):
+        return ["sleep", "infinity"]
+    return list(getattr(record, "cmd", None) or []) or ["sleep", "infinity"]
+
+
 async def _stop_foreground_run_sandbox(
     request: web.Request,
     store: ContainerStore,
@@ -4867,6 +4902,16 @@ async def attach_container(request: web.Request) -> web.StreamResponse | web.Res
         except Exception:
             logger.exception("attach logs failed id=%s", record.short_id)
         return resp
+
+    # 必须在发 101 之前打标记：CLI 收到 Upgrade 后才会发 start，start 处理
+    # 据此决定沙箱 PID1（见 `_start_record`）。
+    if _is_foreground_attach(
+        started_before_running=started_before_running,
+        stdin=stdin,
+        tty=tty,
+        record=record,
+    ):
+        record.foreground_attach = True
 
     session = type(
         "_AttachSession",
