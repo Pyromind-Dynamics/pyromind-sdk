@@ -41,7 +41,11 @@ class RiftConfig:
     health_interval: float
 
 
-def _resolve_gateway(platform_gateway: str | None) -> tuple[str, bool, str | None]:
+def _resolve_gateway(
+    platform_gateway: str | None,
+    *,
+    use_env_override: bool = True,
+) -> tuple[str, bool, str | None]:
     """Resolve the public gateway endpoint (host[:port] for both WS and HTTP).
 
     The address is **published by the platform** (portal token exchange returns
@@ -49,8 +53,13 @@ def _resolve_gateway(platform_gateway: str | None) -> tuple[str, bool, str | Non
     cluster→gateway table. ``DOCKER_RT_RIFT_GATEWAY`` remains an explicit
     override for local/dev. TLS is inferred from ``:443``/``https``; a private
     CA comes from ``DOCKER_RT_RIFT_GATEWAY_CA``.
+
+    ``use_env_override=False`` 给 SDK 客户端用：只认平台下发的地址，避免本机
+    残留的 docker-rt 环境变量把用户请求改道。
     """
-    explicit = (os.getenv("DOCKER_RT_RIFT_GATEWAY") or "").strip()
+    explicit = ""
+    if use_env_override:
+        explicit = (os.getenv("DOCKER_RT_RIFT_GATEWAY") or "").strip()
     ca_env = (os.getenv("DOCKER_RT_RIFT_GATEWAY_CA") or "").strip() or None
     tls_raw = os.getenv("DOCKER_RT_RIFT_GATEWAY_TLS")
     gateway = explicit or (platform_gateway or "").strip()
@@ -67,8 +76,14 @@ def _resolve_gateway(platform_gateway: str | None) -> tuple[str, bool, str | Non
     return gateway, tls, ca_env
 
 
-def load_rift_config(gateway: str | None = None) -> RiftConfig:
-    gateway, gateway_tls, gateway_ca = _resolve_gateway(gateway)
+def load_rift_config(
+    gateway: str | None = None,
+    *,
+    use_env_override: bool = True,
+) -> RiftConfig:
+    gateway, gateway_tls, gateway_ca = _resolve_gateway(
+        gateway, use_env_override=use_env_override
+    )
     return RiftConfig(
         gateway=gateway,
         gateway_tls=gateway_tls,

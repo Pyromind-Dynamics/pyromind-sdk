@@ -1492,8 +1492,16 @@ async def test_legacy_sandbox_exec_stream_uses_middleware_ws():
     adapter.rift_ready = False
     seen = {}
 
-    async def fake_stream(sandbox_id, command, cwd="", timeout=None, tty=False):
-        seen.update(sandbox_id=sandbox_id, command=command, cwd=cwd, tty=tty)
+    async def fake_stream(
+        sandbox_id, command, cwd="", timeout=None, tty=False, **kwargs
+    ):
+        seen.update(
+            sandbox_id=sandbox_id,
+            command=command,
+            cwd=cwd,
+            tty=tty,
+            use_rift=kwargs.get("use_rift"),
+        )
         yield SimpleNamespace(type="stdout", data=b"ok\n")
         yield SimpleNamespace(type="exit", data="", returncode=0)
 
@@ -1504,6 +1512,7 @@ async def test_legacy_sandbox_exec_stream_uses_middleware_ws():
     assert seen["sandbox_id"] == "sb-0123456789ab"
     assert seen["command"] == ["echo", "hi"]
     assert seen["cwd"] == "/w"
+    assert seen["use_rift"] is False
 
 
 @pytest.mark.asyncio
@@ -1514,7 +1523,9 @@ async def test_legacy_sandbox_execute_collects_platform_output():
     adapter.rift_enabled = False
     adapter.rift_ready = False
 
-    async def fake_stream(sandbox_id, command, cwd="", timeout=None, tty=False):
+    async def fake_stream(
+        sandbox_id, command, cwd="", timeout=None, tty=False, **kwargs
+    ):
         yield SimpleNamespace(type="stdout", data=b"hi\n")
         yield SimpleNamespace(type="stderr", data=b"warn\n")
         yield SimpleNamespace(type="exit", data="", returncode=3)
@@ -1736,3 +1747,85 @@ async def test_legacy_put_archive_rejects_escaping_members():
     with pytest.raises(ValueError, match="unsafe path"):
         await adapter._put_archive_legacy("/tmp/dest", buffer.getvalue())
     client.write_file.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rift_not_ready_exec_falls_back_to_middleware(caplog):
+    """rift 未就绪：exec 静默回退 middleware，只留一行 WARNING。"""
+    adapter, client = _adapter_with_fake_client()
+    adapter.rift_enabled = True
+    adapter.rift_ready = False
+    calls = []
+
+    async def fake_stream(sandbox_id, command, cwd="", timeout=None, tty=False, **kw):
+        calls.append(kw.get("use_rift"))
+        yield SimpleNamespace(type="stdout", data=b"ok\n")
+        yield SimpleNamespace(type="exit", data="", returncode=0)
+
+    client.exec_command_stream = fake_stream
+
+    with caplog.at_level(logging.WARNING, logger="docker_rt.test"):
+        chunks = [c async for c in adapter.iter_exec_stream(["echo", "hi"])]
+
+    assert [c.type for c in chunks] == ["stdout", "exit"]
+    assert calls == [False]
+    assert any("rift_not_ready" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_rift_open_failure_falls_back_to_middleware(caplog):
+    """open 阶段失败（命令一定没跑）时回退 middleware，并记录原因。"""
+    from pyromind_sdk.rift.errors import RiftUnavailable
+
+    adapter, client = _adapter_with_fake_client()
+    adapter.rift_enabled = True
+    adapter.rift_ready = True
+    adapter._rift_client = SimpleNamespace(
+        open_exec=AsyncMock(side_effect=RiftUnavailable("gateway timeout"))
+    )
+    seen = {"middleware": 0}
+
+    async def fake_stream(sandbox_id, command, cwd="", timeout=None, tty=False, **kw):
+        seen["middleware"] += 1
+        yield SimpleNamespace(type="exit", data="", returncode=0)
+
+    client.exec_command_stream = fake_stream
+
+    with caplog.at_level(logging.WARNING, logger="docker_rt.test"):
+        chunks = [c async for c in adapter.iter_exec_stream(["echo", "hi"])]
+
+    assert seen["middleware"] == 1
+    assert chunks[-1].type == "exit"
+    assert any("gateway timeout" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_rift_stream_failure_after_open_does_not_fall_back():
+    """open 之后断流只报错：命令可能已经跑过，绝不回退重跑。"""
+    from pyromind_sdk.rift.errors import RiftUnavailable
+
+    adapter, client = _adapter_with_fake_client()
+    adapter.rift_enabled = True
+    adapter.rift_ready = True
+
+    class _Session:
+        async def frames(self):
+            raise RiftUnavailable("stream lost")
+            yield  # pragma: no cover
+
+        async def close_stdin(self):
+            return None
+
+    adapter._rift_client = SimpleNamespace(
+        open_exec=AsyncMock(return_value=_Session())
+    )
+
+    async def fake_stream(*args, **kwargs):
+        raise AssertionError("started exec must never be re-run on middleware")
+        yield  # pragma: no cover
+
+    client.exec_command_stream = fake_stream
+
+    with pytest.raises(RiftUnavailable):
+        async for _chunk in adapter.iter_exec_stream(["echo", "hi"]):
+            pass

@@ -1248,7 +1248,11 @@ def _docker_state(c: Any) -> str:
 
 
 def _rift_not_ready(c: Any) -> bool:
-    """True when the sandbox exists but exec/cp cannot reach rift-client yet."""
+    """True when the sandbox exists but cp cannot reach rift-client yet.
+
+    exec 不再用它做门禁：rift 不可达时 exec 回退 middleware；cp 仍只有 rift
+    一条数据通道，保持 409 拒绝。
+    """
     kube_env = getattr(c, "kube_env", None)
     return (
         isinstance(kube_env, PyromindSDK)
@@ -4284,10 +4288,8 @@ async def create_exec(request: web.Request) -> web.Response:
         if record.state != ContainerState.RUNNING or record.kube_env is None:
             return _err(409, "Container is not running")
 
-    # exec needs rift-client; refuse at create time so `docker exec` prints a
-    # daemon error instead of failing later inside the hijack with a bare 503.
-    if _rift_not_ready(record):
-        return _rift_not_ready_error(record)
+    # exec 默认走 rift；rift 不可达时由 start_exec 回退 middleware 终端，
+    # 不在 create 阶段拒绝（否则 CLI 连回退的机会都没有）。
 
     cmd = body.get("Cmd") or []
     if isinstance(cmd, str):
@@ -4391,16 +4393,6 @@ async def start_exec(request: web.Request) -> web.StreamResponse | web.Response:
     detach = bool(body.get("Detach", False))
     tty = bool(body.get("Tty", exec_rec.tty))
     kube_env = container.kube_env
-    if (
-        isinstance(kube_env, PyromindSDK)
-        and getattr(kube_env, "rift_enabled", True)
-        and not getattr(kube_env, "rift_ready", False)
-    ):
-        return _err(
-            503,
-            "[RIFT_UNAVAILABLE] rift channel is not ready for this sandbox; "
-            "docker-rt does not fall back to the platform exec stream",
-        )
     cmd = list(exec_rec.cmd)
     # Docker: exec WorkingDir defaults to the container's WorkingDir.
     cwd = (exec_rec.working_dir or container.working_dir or "").strip()
@@ -5162,16 +5154,15 @@ async def _hijack_session(
             _force_close_hijack(request, resp)
         return resp
 
-    # Interactive ``docker exec`` (-i/-t) against a PyromindSDK sandbox rides
-    # rift's bidi Exec stream (a real PTY through the gateway). There is no
-    # platform terminal/exec-stream fallback: when rift is not ready the caller
-    # already gets a 503 from create_exec, and this path fails explicitly too.
+    # Interactive ``docker exec`` (-i/-t) 默认走 rift 的 bidi Exec 流（网关里的
+    # 真 PTY）；仅在 rift 尚未就绪或未注入时回退 middleware 终端，并留一行
+    # 脱敏 WARNING —— 对调用方静默，不往会话里写提示。
     if isinstance(kube_env, PyromindSDK) and cmd is not None:
         channel = _pyromind_terminal_channel(kube_env)
-        if channel == "legacy":
-            # 老沙箱（STS 未注入 rift-client）：回退 middleware 终端 WS
-            logger.info(
-                "interactive exec: rift not injected, falling back to middleware terminal id=%s",
+        if channel in {"legacy", "unavailable"}:
+            logger.warning(
+                "interactive exec fallback to middleware terminal: reason=%s id=%s",
+                "legacy_sandbox" if channel == "legacy" else "rift_not_ready",
                 (getattr(session, "id", "") or "")[:12],
             )
             # 这个函数返回的是「有没有接管会话」（bool），不是 HTTP 响应：
@@ -5186,7 +5177,8 @@ async def _hijack_session(
                 await _write_exec_error(
                     resp,
                     "[RIFT_UNAVAILABLE] cannot open an interactive session for "
-                    f"{kube_env.sandbox_id}: the platform terminal is unreachable",
+                    f"{kube_env.sandbox_id}: both rift and the platform terminal "
+                    "are unreachable",
                     tty=tty,
                 )
                 _force_close_hijack(request, resp)
@@ -5202,15 +5194,6 @@ async def _hijack_session(
                 cmd=cmd,
                 cwd=cwd,
             )
-        session.running = False
-        await _write_exec_error(
-            resp,
-            "[RIFT_UNAVAILABLE] rift channel is not ready for this sandbox; "
-            "docker-rt does not fall back to the platform terminal",
-            tty=tty,
-        )
-        _force_close_hijack(request, resp)
-        return resp
 
     # 前台 run 的收尾（退出码回写 record、`--rm` 清理）**不在这里做**：这一层
         # 拿不到 ``record`` / ``store`` / ``networks`` —— 它们属于 attach 那条路径
@@ -5276,15 +5259,17 @@ async def _hijack_session(
             return resp
         # Attach has no command channel to fall back to: the terminal is the
         # only way in, so a failure is reported on the stream itself.
-        if _pyromind_terminal_channel(kube_env) == "legacy":
-            logger.info(
-                "attach: rift not injected, falling back to middleware terminal id=%s",
+        attach_channel = _pyromind_terminal_channel(kube_env)
+        if attach_channel in {"legacy", "unavailable"}:
+            logger.warning(
+                "attach fallback to middleware terminal: reason=%s id=%s",
+                "legacy_sandbox" if attach_channel == "legacy" else "rift_not_ready",
                 (getattr(session, "id", "") or "")[:12],
             )
             return await _hijack_pyromind_terminal(
                 request, resp, protocol, session, kube_env, tty,
             )
-        if _pyromind_terminal_channel(kube_env) == "rift":
+        if attach_channel == "rift":
             return await _hijack_rift_terminal(
                 request,
                 resp,
@@ -5293,15 +5278,6 @@ async def _hijack_session(
                 kube_env,
                 tty,
             )
-        session.running = False
-        await _write_exec_error(
-            resp,
-            "[RIFT_UNAVAILABLE] rift channel is not ready for this sandbox; "
-            "docker-rt does not fall back to the platform terminal",
-            tty=tty,
-        )
-        _force_close_hijack(request, resp)
-        return resp
 
     try:
         if cmd is None:
@@ -5597,7 +5573,8 @@ def _pyromind_terminal_channel(kube_env: Any) -> str:
 
     * ``legacy``：老沙箱（未注入 rift-client），走 middleware 终端 WS；
     * ``rift``：平台注入的 rift-client 就绪，走网关 Exec PTY；
-    * ``unavailable``：新沙箱但 rift 未就绪（硬失败，不静默回退）。
+    * ``unavailable``：新沙箱但 rift 未就绪 —— exec 回退 middleware 终端，
+      并打一行 WARNING（对调用方静默）。
 
     调用点都用 ``isinstance(kube_env, PyromindSDK)`` 守卫；非 PyromindSDK
     适配器走下面的 attach 路径，到不了这里。

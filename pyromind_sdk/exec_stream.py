@@ -86,12 +86,16 @@ def fetch_exec_stream_token(
     sandbox_id: str,
     api_key: str,
     cluster: Optional[str] = None,
-) -> tuple[str, str]:
-    """Exchange on the portal; returns ``(token, cluster_direct_base_url)``."""
+) -> tuple[str, str, str]:
+    """Exchange on the portal.
+
+    Returns ``(token, cluster_direct_base_url, rift_gateway)``；``rift_gateway``
+    为空表示该集群没有下发数据面入口，exec 必须回退 middleware。
+    """
     ensure_valid_sandbox_id(
         sandbox_id, action="exec-stream", error_cls=SandboxExecStreamError
     )
-    token, _ttl, api_base_url, _rift = fetch_token(
+    token, _ttl, api_base_url, rift_gateway = fetch_token(
         base_url,
         api_key,
         purpose=PURPOSE_WS_EXEC,
@@ -99,7 +103,7 @@ def fetch_exec_stream_token(
         resource_id=sandbox_id,
         cluster=cluster,
     )
-    return token, api_base_url
+    return token, api_base_url, rift_gateway
 
 
 async def async_fetch_exec_stream_token(
@@ -107,12 +111,12 @@ async def async_fetch_exec_stream_token(
     sandbox_id: str,
     api_key: str,
     cluster: Optional[str] = None,
-) -> tuple[str, str]:
+) -> tuple[str, str, str]:
     """Async variant of :func:`fetch_exec_stream_token`."""
     ensure_valid_sandbox_id(
         sandbox_id, action="exec-stream", error_cls=SandboxExecStreamError
     )
-    token, _ttl, api_base_url, _rift = await async_fetch_token(
+    token, _ttl, api_base_url, rift_gateway = await async_fetch_token(
         base_url,
         api_key,
         purpose=PURPOSE_WS_EXEC,
@@ -120,7 +124,7 @@ async def async_fetch_exec_stream_token(
         resource_id=sandbox_id,
         cluster=cluster,
     )
-    return token, api_base_url
+    return token, api_base_url, rift_gateway
 
 
 def _binary_event_from_frame(data: bytes) -> Optional[Dict[str, Any]]:

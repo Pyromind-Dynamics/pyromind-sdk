@@ -1466,12 +1466,11 @@ async def test_foreground_run_without_a_command_keeps_the_container() -> None:
 
 
 @pytest.mark.asyncio
-async def test_interactive_without_rift_fails_without_platform_fallback(monkeypatch):
-    """rift 不可用时交互式 exec 必须明确失败，**没有**平台通道回落。
+async def test_interactive_without_rift_falls_back_to_middleware_terminal(monkeypatch):
+    """rift 不可用时交互式 exec 静默回退 middleware 终端，并留一行 WARNING。
 
-    平台 terminal/exec-stream 不再是 docker-rt 的交互通道（rift 是唯一路径）：
-    rift 未就绪时回 ``RIFT_UNAVAILABLE``，且绝不偷偷改走 ``_stream_pyromind_exec``
-    （那条路不透传 stdin，用户会以为命令跑了其实没有）。
+    平台 terminal 是 docker-rt 的交互回退通道：rift 未就绪时仍把会话交给
+    ``_hijack_pyromind_terminal``，不向调用方输出可见提示。
     """
     from .. import aio_server as mod
     from ..backend.pyromind_sdk_env import PyromindSDK
@@ -1505,23 +1504,11 @@ async def test_interactive_without_rift_fails_without_platform_fallback(monkeypa
 
     calls: dict[str, object] = {}
 
-    async def stream(
-        *,
-        resp,
-        kube_env,
-        cmd,
-        tty=False,
-        session_id="",
-        cwd="",
-        marker="",
-        ack_path="",
-        stdin_close=None,
-    ):
-        calls["cmd"] = cmd
-        calls["stdin_close"] = stdin_close
-        return 3
+    async def terminal_hijack(*args, **kwargs):
+        calls["handled"] = True
+        return True
 
-    monkeypatch.setattr(mod, "_stream_pyromind_exec", stream)
+    monkeypatch.setattr(mod, "_hijack_pyromind_terminal", terminal_hijack)
 
     protocol = _Protocol()
     resp = _Resp()
@@ -1544,11 +1531,10 @@ async def test_interactive_without_rift_fails_without_platform_fallback(monkeypa
         timeout=2,
     )
 
-    assert "cmd" not in calls, "rift 未就绪时不许回落到平台 exec stream"
-    assert session.exit_code is None
-    assert any(
+    assert calls.get("handled") is True, "rift 不可用时应回退 middleware 终端"
+    assert not any(
         b"RIFT_UNAVAILABLE" in chunk for chunk in resp.written
-    ), "必须明确告诉客户端 rift 不可用"
+    ), "回退对调用方必须静默"
 
 
 class _RiftTerminalHarness:

@@ -167,7 +167,7 @@ The following tables are a complete index of the public service methods. Request
 | `get_internal_ip()` / `get_internal_ips()` | Get one or more cluster-internal IP addresses. |
 | `wait_for_sandbox_status()` | Wait until a sandbox reaches a target status. |
 | `update()` / `pause()` / `resume()` / `delete()` | Change configuration or manage lifecycle. |
-| `exec_command()` / `exec_command_stream()` | Run a command once or consume streamed stdout, stderr, and exit chunks. |
+| `exec_command()` / `exec_command_stream()` | Run a command once or consume streamed stdout, stderr, and exit chunks. Defaults to the rift data plane; on an unreachable rift it falls back to the middleware exec-stream silently and logs one WARNING. The response/exit chunk carries `channel` and `fallback_reason`. |
 | `read_file()` / `write_file()` / `delete_file()` | Read, upload, or remove files in a sandbox. |
 | `execute_action()` / `execute_batch_actions()` / `get_vnc()` | Async client only: desktop actions and VNC connection information. |
 
@@ -280,17 +280,19 @@ docker rm -f demo
 
 ### Command channel (rift)
 
-`docker exec`, `docker cp`, interactive `docker exec -it` and `docker attach` do
-not use the platform exec WebSocket. Pod Running is only a prerequisite: the
-**platform injects `rift-client` when it creates the sandbox Pod** (initContainer
-binary + per-sandbox token Secret), where it runs as PID 1 (`--supervise`) and
-execs the user process. `docker-rt` uploads nothing; it waits until rift-client
-answers Ping and only then reports the container as Running/Up. These calls
-**always** go through the **rift gateway** (gRPC over HTTP/2) to the sandbox
-Service on port `7500` — this is not a runtime switch:
+`docker exec`, interactive `docker exec -it` and `docker attach` **default to**
+the rift data plane; `docker cp` only has the rift channel. Pod Running is only a
+prerequisite: the **platform injects `rift-client` when it creates the sandbox
+Pod** (initContainer binary + per-sandbox token Secret), where it runs as PID 1
+(`--supervise`) and execs the user process. `docker-rt` uploads nothing; it waits
+until rift-client answers Ping and only then reports the container as
+Running/Up. exec calls go through the **rift gateway** (WebSocket tunnel on 8082)
+to the sandbox Service on port `7500` — this is not a runtime switch:
 
 ```text
-docker exec / cp -> docker-rt -> rift gateway (auth) -> Service:7500 -> rift-client
+docker exec              -> docker-rt -> rift gateway (auth) -> Service:7500 -> rift-client
+docker exec  (unreachable) -> docker-rt -> middleware exec-stream / terminal (silent, WARNING log)
+docker cp                -> docker-rt -> rift gateway (auth) -> Service:7500 -> rift-client
 ```
 
 Requirements and behaviour:
@@ -300,7 +302,8 @@ Requirements and behaviour:
   `DOCKER_RT_RIFT_GATEWAY_TLS=true` for a public-CA TLS endpoint, or
   `DOCKER_RT_RIFT_GATEWAY_CA=/path/ca.pem` for a private CA. The gateway itself
   is configured with `RIFT_AUTH_URL` pointing at the platform authorizer.
-  Without a gateway, exec/cp fail with `[RIFT_UNAVAILABLE]`.
+  Without a gateway, exec falls back to the middleware channel; cp fails with
+  `[RIFT_UNAVAILABLE]`.
 - The rift-client Go sources and the injection image live in the standalone
   `rift-client` repo; the SDK ships only the Python gRPC stubs and the proto.
 - `docker start` does not return until rift-client answers Ping
@@ -308,12 +311,13 @@ Requirements and behaviour:
   channel never comes up, start fails and the container is not reported as
   Running. A live channel is re-checked every
   `DOCKER_RT_RIFT_HEALTH_INTERVAL` seconds.
-- There is deliberately **no fallback** to the platform exec channel: if rift
-  is unavailable the command fails loudly instead of silently switching
-  transport.
+- Fallback is silent for the caller and never re-runs a command: if the exec
+  request was already sent and the stream then breaks, the error is surfaced
+  instead of switching transports. Every fallback logs one redacted WARNING
+  (`reason=rift_not_ready` / `legacy_sandbox` / `rift_unavailable: ...`).
 - Sandboxes created **before** platform-side injection have no rift-client and
-  must be recreated (`docker rm` + `docker run`). `docker stop` + `docker start`
-  resumes the Pod; the platform refreshes the token Secret on resume.
+  use the middleware channel (legacy fallback); `docker stop` + `docker start`
+  resumes the Pod and the platform refreshes the token Secret on resume.
 - The gateway compares the sandbox's per-sandbox rift password (from the
   platform `get_sandbox` detail, never the account access key) against the
   sandbox `Pipe` and forwards the same password as `x-rift-token`; the pod

@@ -43,6 +43,7 @@ from pyromind_sdk.client.models import (
 )
 from .archive import validate_tar_file, validate_tar_members
 from pyromind_sdk.common.utils import api_base_url_for_cluster
+from ...log_redaction import redact_text
 from .portforward import parse_publish_spec
 from ...rift.config import load_rift_config
 from ...rift.errors import (
@@ -714,26 +715,12 @@ class PyromindSDK:
         *,
         timeout: int | None = None,
     ) -> dict[str, Any]:
+        """跑一条命令并收集输出；通道选择与 :meth:`iter_exec_stream` 一致。"""
         if not self.sandbox_id:
             raise RuntimeError("sandbox is not started")
-        if self._rift_disabled():
-            return await self._execute_legacy(action, cwd, timeout)
-        if not self.rift_ready:
-            raise RiftUnavailable(
-                "rift channel is not ready; refusing platform exec"
-            )
-        return await self._execute_rift(action, cwd, timeout)
-
-    async def _execute_legacy(
-        self,
-        action: dict[str, Any],
-        cwd: str,
-        timeout: int | None,
-    ) -> dict[str, Any]:
-        """老沙箱：经 middleware exec-stream WS 跑一条命令并收集输出。"""
         command = action.get("command", "")
         if isinstance(command, str):
-            argv = ["/bin/sh", "-c", command]
+            argv: list[str] = ["/bin/sh", "-c", command]
         elif isinstance(command, (list, tuple)):
             argv = [str(part) for part in command]
         else:
@@ -743,16 +730,21 @@ class PyromindSDK:
         stdout = bytearray()
         stderr = bytearray()
         code = -1
-        async for chunk in self._client.exec_command_stream(
-            self.sandbox_id,
-            argv,
-            cwd=cwd or self.working_dir,
-            timeout=timeout,
+        async for chunk in self.iter_exec_stream(
+            argv, cwd=cwd or self.working_dir, timeout=timeout
         ):
             if chunk.type == "stdout":
-                stdout += chunk.data if isinstance(chunk.data, bytes) else str(chunk.data).encode()
+                stdout += (
+                    chunk.data
+                    if isinstance(chunk.data, bytes)
+                    else str(chunk.data).encode()
+                )
             elif chunk.type == "stderr":
-                stderr += chunk.data if isinstance(chunk.data, bytes) else str(chunk.data).encode()
+                stderr += (
+                    chunk.data
+                    if isinstance(chunk.data, bytes)
+                    else str(chunk.data).encode()
+                )
             elif chunk.type == "exit":
                 code = int(chunk.returncode or 0)
         return {
@@ -762,34 +754,25 @@ class PyromindSDK:
             "exception_info": "",
         }
 
-    async def _execute_rift(
+    async def _exec_via_middleware(
         self,
-        action: dict[str, Any],
+        argv: list[str],
+        *,
+        tty: bool,
         cwd: str,
         timeout: int | None,
-    ) -> dict[str, Any]:
-        if self._rift_client is None:
-            raise RiftUnavailable("rift client is not initialized")
-        command = action.get("command", "")
-        if isinstance(command, str):
-            argv = ["/bin/sh", "-c", command]
-        elif isinstance(command, (list, tuple)):
-            argv = [str(part) for part in command]
-        else:
-            raise RiftUnavailable(
-                f"unsupported command type: {type(command).__name__}"
-            )
-        stdout, stderr, code = await self._rift_client.exec_once(
+    ) -> AsyncIterator[SandboxExecStreamChunk]:
+        """middleware exec-stream 通道（docker-rt 已知 rift 不可达时的回退）。"""
+        async for chunk in self._client.exec_command_stream(
+            self.sandbox_id,
             argv,
             cwd=cwd or self.working_dir,
             timeout=timeout,
-        )
-        return {
-            "output": stdout.decode("utf-8", "replace"),
-            "stderr": stderr.decode("utf-8", "replace"),
-            "returncode": code,
-            "exception_info": "",
-        }
+            tty=tty,
+            # 明确告诉客户端不要再尝试 rift：这一跳本来就是回退。
+            use_rift=False,
+        ):
+            yield chunk
 
     async def ping_rift_version(self) -> str | None:
         """Build string reported by the injected rift-client (None when down).
@@ -942,77 +925,105 @@ class PyromindSDK:
         timeout: int | None = None,
         stdin_close: Any | None = None,
     ) -> AsyncIterator[SandboxExecStreamChunk]:
-        """Stream one exec command: rift for injected sandboxes, middleware WS for legacy ones."""
+        """Stream one exec command；默认 rift，请求发出前失败静默回退 middleware。
+
+        失败分类是硬约束：``open_exec`` 返回前失败 = 命令一定没跑，可以安全
+        回退；一旦请求发出，后续断流只报错，绝不回退（避免同一条命令双跑）。
+        """
         if not self.sandbox_id:
             raise RuntimeError("sandbox is not started")
-        if self._rift_disabled():
-            argv = (
-                list(cmd)
-                if isinstance(cmd, (list, tuple))
-                else ["/bin/sh", "-c", str(cmd)]
-            )
-            async for chunk in self._client.exec_command_stream(
-                self.sandbox_id,
-                argv,
-                cwd=cwd or self.working_dir,
-                timeout=timeout,
-                tty=tty,
-            ):
-                yield chunk
-            return
-        if not self.rift_ready:
-            raise RiftUnavailable(
-                "rift channel is not ready; refusing platform exec-stream"
-            )
-        if self._rift_client is None:
-            raise RiftUnavailable("rift client is not initialized")
+        workdir = cwd or self.working_dir
         argv = (
             list(cmd)
             if isinstance(cmd, (list, tuple))
             else ["/bin/sh", "-c", str(cmd)]
         )
-        session = await self._rift_client.open_exec(
-            argv,
-            cwd=cwd or self.working_dir,
-            tty=tty,
-            # Non-tty exec is output-only: Opening with stdin=True made
-            # rift-client wait for `stdin_close` before sending the exit frame,
-            # while this path only closes stdin *after* the frames loop ends —
-            # a 60s deadlock that ended in RST_STREAM. The PTY path
-            # (_hijack_rift_terminal) keeps stdin=True.
-            stdin=bool(tty),
-        )
-        saw_exit = False
-        try:
-            async for frame in session.frames():
-                body = frame.WhichOneof("body")
-                if body == "stdout":
-                    yield SandboxExecStreamChunk(
-                        type="stdout", data=frame.stdout
-                    )
-                elif body == "stderr":
-                    yield SandboxExecStreamChunk(
-                        type="stderr", data=frame.stderr
-                    )
-                elif body == "exit":
-                    saw_exit = True
-                    yield SandboxExecStreamChunk(
-                        type="exit",
-                        data="",
-                        returncode=int(frame.exit.code),
-                    )
-                    break
-        except Exception:
-            # Once the exit frame is in, a following RST_STREAM is just the
-            # gateway tearing down a bidi stream the client is no longer
-            # sending on. Report success, not RIFT_UNAVAILABLE.
-            if not saw_exit:
-                raise
-        finally:
+        reason = ""
+        if self._rift_disabled():
+            reason = "legacy_sandbox"
+        elif not self.rift_ready or self._rift_client is None:
+            reason = "rift_not_ready"
+        else:
+            session = None
             try:
-                await session.close_stdin()
-            except Exception:  # noqa: BLE001
-                pass
+                session = await self._rift_client.open_exec(
+                    argv,
+                    cwd=workdir,
+                    tty=tty,
+                    # Non-tty exec is output-only: Opening with stdin=True made
+                    # rift-client wait for `stdin_close` before sending the exit
+                    # frame, while this path only closes stdin *after* the frames
+                    # loop ends — a 60s deadlock that ended in RST_STREAM. The PTY
+                    # path (_hijack_rift_terminal) keeps stdin=True.
+                    stdin=bool(tty),
+                )
+            except asyncio.CancelledError:
+                raise
+            except (RiftUnauthenticated, RiftPermissionDenied) as exc:
+                reason = f"rift_auth_rejected: {exc}"
+                # 凭据可能被 resume/edit 轮换：重连一次（connect_rift 内部会重取
+                # 密码），仍失败就回退。
+                try:
+                    await self.connect_rift()
+                except Exception:  # noqa: BLE001
+                    pass
+                if self.rift_ready and self._rift_client is not None:
+                    try:
+                        session = await self._rift_client.open_exec(
+                            argv,
+                            cwd=workdir,
+                            tty=tty,
+                            stdin=bool(tty),
+                        )
+                    except Exception as exc2:  # noqa: BLE001
+                        reason = f"rift_unavailable: {exc2}"
+            except Exception as exc:  # noqa: BLE001 - 传输层失败
+                reason = f"rift_unavailable: {exc}"
+
+            if session is not None:
+                saw_exit = False
+                try:
+                    async for frame in session.frames():
+                        body = frame.WhichOneof("body")
+                        if body == "stdout":
+                            yield SandboxExecStreamChunk(
+                                type="stdout", data=frame.stdout
+                            )
+                        elif body == "stderr":
+                            yield SandboxExecStreamChunk(
+                                type="stderr", data=frame.stderr
+                            )
+                        elif body == "exit":
+                            saw_exit = True
+                            yield SandboxExecStreamChunk(
+                                type="exit",
+                                data="",
+                                returncode=int(frame.exit.code),
+                            )
+                            break
+                except Exception:
+                    # Once the exit frame is in, a following RST_STREAM is just
+                    # the gateway tearing down a bidi stream the client is no
+                    # longer sending on. Report success, not RIFT_UNAVAILABLE.
+                    if not saw_exit:
+                        raise
+                finally:
+                    try:
+                        await session.close_stdin()
+                    except Exception:  # noqa: BLE001
+                        pass
+                return
+
+        # 静默回退：不往输出里塞提示，只留一行脱敏 WARNING。
+        self.logger.warning(
+            "exec fallback to middleware: sandbox=%s reason=%s",
+            self.sandbox_id,
+            redact_text(reason or "unknown"),
+        )
+        async for chunk in self._exec_via_middleware(
+            argv, tty=tty, cwd=workdir, timeout=timeout
+        ):
+            yield chunk
 
     def attach_main(
         self,

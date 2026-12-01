@@ -6,6 +6,7 @@ This module provides an async client for managing sandboxes via the PyroMind API
 
 import asyncio
 import os
+import logging
 from contextlib import asynccontextmanager
 from typing import (
     AsyncIterator,
@@ -40,6 +41,14 @@ from ..exec_stream import (
     build_exec_stream_websocket_url,
     iter_exec_stream_async,
 )
+from ..rift.config import load_rift_config
+from ..rift.exec_stream import (
+    RiftExecAuthRejected,
+    RiftExecUnavailable,
+    async_iter_rift_exec,
+)
+
+logger = logging.getLogger("pyromind_sdk.client.exec")
 
 _DEFAULT_EXEC_TIMEOUT_S = 600
 _DEFAULT_CREATE_TIMEOUT_S = 300
@@ -101,6 +110,32 @@ class AsyncSandboxClient(PyroMindAsyncClient):
             else max(0, int(create_concurrency_limit))
         )
         self._create_semaphore: Optional[asyncio.Semaphore] = None
+        # sandbox_id -> SandboxResponse；只为取 rift_enabled/rift_password，
+        # 鉴权失败时作废重取。
+        self._rift_detail_cache: Dict[str, SandboxResponse] = {}
+
+    async def _rift_exec_target(
+        self, sandbox_id: str, rift_gateway: str
+    ) -> tuple[Optional[tuple[Any, str]], str]:
+        """解析 rift 执行目标；返回 ``((cfg, password), "")`` 或 ``(None, reason)``。"""
+        if not rift_gateway:
+            return None, "gateway_not_configured"
+        try:
+            detail = self._rift_detail_cache.get(sandbox_id)
+            if detail is None:
+                detail = await self.get_sandbox(sandbox_id)
+                self._rift_detail_cache[sandbox_id] = detail
+        except Exception as exc:  # noqa: BLE001 - 回退 middleware 即可
+            return None, f"credential_lookup_failed: {type(exc).__name__}"
+        if getattr(detail, "rift_enabled", None) is False:
+            return None, "legacy_sandbox"
+        password = str(getattr(detail, "rift_password", "") or "").strip()
+        if not password:
+            return None, "no_rift_credential"
+        cfg = load_rift_config(rift_gateway, use_env_override=False)
+        if not cfg.gateway:
+            return None, "gateway_not_configured"
+        return (cfg, password), ""
 
     @asynccontextmanager
     async def _create_slot(self):
@@ -622,6 +657,8 @@ class AsyncSandboxClient(PyroMindAsyncClient):
         stdout_chunks: List[str] = []
         stderr_chunks: List[str] = []
         returncode = -1
+        channel = "middleware"
+        fallback_reason = ""
         effective_timeout = (
             request.timeout
             if request.timeout is not None
@@ -644,12 +681,16 @@ class AsyncSandboxClient(PyroMindAsyncClient):
                     if chunk.returncode is not None
                     else -1
                 )
+                channel = chunk.channel or "middleware"
+                fallback_reason = chunk.fallback_reason or ""
 
         return SandboxExecResponse(
             output="".join(stdout_chunks),
             stderr="".join(stderr_chunks),
             returncode=returncode,
             exception_info="",
+            channel=channel,
+            fallback_reason=fallback_reason,
         )
 
     async def exec_command_stream(
@@ -659,17 +700,64 @@ class AsyncSandboxClient(PyroMindAsyncClient):
         cwd: str = "",
         timeout: Optional[int] = None,
         tty: bool = False,
+        *,
+        use_rift: bool = True,
     ) -> AsyncIterator[SandboxExecStreamChunk]:
-        """Execute a command and yield raw stdout/stderr byte chunks as they arrive."""
+        """Execute a command and yield raw stdout/stderr byte chunks as they arrive.
+
+        默认走 rift-gateway；exec 请求发出前的任何失败都静默回退 middleware
+        exec-stream 并打一行脱敏 WARNING。请求发出后再断流只报错，不回退。
+        """
         if isinstance(command, str):
             command = command.strip()
-        token, api_base_url = await async_fetch_exec_stream_token(
+        cwd = cwd.strip() if cwd else ""
+        token, api_base_url, rift_gateway = await async_fetch_exec_stream_token(
             self.exchange_base_url, sandbox_id, self.api_key, self.cluster
         )
+
+        target, fallback_reason = (
+            await self._rift_exec_target(sandbox_id, rift_gateway)
+            if use_rift
+            else (None, "")
+        )
+        while target is not None:
+            cfg, password = target
+            try:
+                async for chunk in async_iter_rift_exec(
+                    cfg=cfg,
+                    credential=password,
+                    sandbox_id=sandbox_id,
+                    command=command,
+                    cwd=cwd,
+                    timeout=timeout,
+                    tty=tty,
+                ):
+                    yield chunk
+                return
+            except RiftExecAuthRejected as exc:
+                # 密码可能被 resume/edit 轮换：作废缓存重取一次。
+                fallback_reason = exc.reason
+                self._rift_detail_cache.pop(sandbox_id, None)
+                target, _reason = await self._rift_exec_target(
+                    sandbox_id, rift_gateway
+                )
+                if target is not None and target[1] == password:
+                    target = None
+            except RiftExecUnavailable as exc:
+                fallback_reason = exc.reason
+                target = None
+
+        # 静默回退：不往输出里塞提示，只留一行 WARNING 与结构化字段。
+        if use_rift:
+            logger.warning(
+                "sandbox exec fallback: sandbox=%s reason=%s",
+                sandbox_id,
+                fallback_reason or "unknown",
+            )
         url = build_exec_stream_websocket_url(api_base_url, sandbox_id)
 
         async def _refresh_token() -> str:
-            refreshed, _ = await async_fetch_exec_stream_token(
+            refreshed, _, _ = await async_fetch_exec_stream_token(
                 self.exchange_base_url, sandbox_id, self.api_key, self.cluster
             )
             return refreshed
@@ -678,12 +766,15 @@ class AsyncSandboxClient(PyroMindAsyncClient):
             url=url,
             token=token,
             command=command,
-            cwd=cwd.strip() if cwd else "",
+            cwd=cwd,
             timeout=timeout,
             tty=tty,
             refresh_token=_refresh_token,
         ):
-            yield chunk
+            update = {"channel": "middleware"}
+            if chunk.type == "exit":
+                update["fallback_reason"] = fallback_reason
+            yield chunk.model_copy(update=update)
 
     # ===================== File Operations (custom sandbox) =====================
 

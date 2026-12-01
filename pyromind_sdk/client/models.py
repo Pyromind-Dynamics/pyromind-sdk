@@ -587,6 +587,19 @@ class SandboxExecResponse(BaseModel):
     returncode: int = Field(default=-1, description="Process exit code (0 = success, -1 = unknown)")
     exception_info: str = Field(default="", description="Infrastructure-level error message (empty on normal exec)")
     extra: Optional[Dict[str, Any]] = Field(default=None, description="Optional server-side metadata")
+    channel: Literal["rift", "middleware"] = Field(
+        default="middleware",
+        description=(
+            "数据面通道：rift 表示经 rift-gateway；middleware 表示回退到了"
+            "middleware 的 exec-stream。"
+        ),
+    )
+    fallback_reason: str = Field(
+        default="",
+        description=(
+            "channel=middleware 且确实发生过回退时的脱敏原因；正常路径为空。"
+        ),
+    )
 
 
 class SandboxExecStreamChunk(BaseModel):
@@ -603,6 +616,14 @@ class SandboxExecStreamChunk(BaseModel):
     returncode: Optional[int] = Field(
         default=None,
         description="Process exit code on the final exit chunk",
+    )
+    channel: Optional[Literal["rift", "middleware"]] = Field(
+        default=None,
+        description="数据面通道，只在 exit 块上给出。",
+    )
+    fallback_reason: Optional[str] = Field(
+        default=None,
+        description="回退到 middleware 的脱敏原因，只在 exit 块上给出。",
     )
 
 

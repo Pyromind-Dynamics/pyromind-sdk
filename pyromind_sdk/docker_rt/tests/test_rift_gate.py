@@ -27,7 +27,8 @@ def _legacy_record() -> ContainerRecord:
 
 
 @pytest.mark.asyncio
-async def test_exec_is_rejected_at_create_time(aiohttp_client, monkeypatch) -> None:
+async def test_exec_create_allowed_while_rift_is_not_ready(aiohttp_client, monkeypatch) -> None:
+    """rift 未就绪时不再在 create 阶段拒绝：exec 走 middleware 回退。"""
     from .. import aio_server as mod
     from ..aio_server import create_aio_app
 
@@ -46,10 +47,8 @@ async def test_exec_is_rejected_at_create_time(aiohttp_client, monkeypatch) -> N
         json={"Cmd": ["bash"], "AttachStdin": True, "Tty": True},
     )
 
-    assert resp.status == 409
-    message = (await resp.json())["message"]
-    assert "rift-client is not ready" in message
-    assert "recreated" in message
+    assert resp.status == 200
+    assert (await resp.json())["Id"]
 
 
 @pytest.mark.asyncio

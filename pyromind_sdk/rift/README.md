@@ -8,9 +8,10 @@
 再 exec 用户进程（镜像 Entrypoint/Cmd + 请求 command/entrypoint，Docker 语义），
 转发信号、收割孤儿、按子进程退出码退出。
 
-docker-rt **不上传、不启动任何东西**：`docker start` 只等 Ping 通。之后所有
-`docker exec` / `docker cp` / 交互式 `-it` 都走
-`Gateway -> Service:7500 -> rift-client`，**不回落平台 exec WebSocket**。
+docker-rt **不上传、不启动任何东西**：`docker start` 只等 Ping 通。之后
+`docker exec` / 交互式 `-it` 默认都走
+`Gateway -> Service:7500 -> rift-client`；只有连不上（未就绪/传输失败）时静默回退
+middleware 并打一行脱敏 WARNING。`docker cp` 仍只有 rift 一条通道。
 
 > rift-client 的 Go 源码、Makefile、注入镜像 Dockerfile 都在独立仓库
 > **`rift-client`**（`Pyromind-Dynamics/rift-client`）；本目录只有 daemon 侧的 Python
@@ -110,22 +111,26 @@ SDK（Python stub）、rift-client（Go）、rift-gateway 三处一起更新，�
 
 ## 请求路由
 
-**PyromindSDK 的业务请求始终走 Gateway，不存在“ready 后切换”**。Pod Running 只是
-前置条件；`docker start` 会继续等 rift-client Ping 成功，之后容器才被标记为
-Running/Up，`docker exec` / `docker cp` / `attach` 才允许进入：
+**exec 默认走 Gateway；只有“连不上”时才静默回退 middleware**（对调用方不写任何
+可见提示，只留一行脱敏 WARNING）。`docker cp` 仍只有 rift 一条通道，不做回退。
+Pod Running 只是前置条件；`docker start` 会继续等 rift-client Ping 成功，之后容器
+才被标记为 Running/Up：
 
 | 方法 | rift 行为 |
 | --- | --- |
-| `execute` | `/bin/sh -c <cmd>` 走 `exec_once`（非交互、带退出码）。 |
-| `iter_exec_stream` | bidi `Exec` 帧转成 `stdout/stderr/exit` chunk。 |
-| `put_archive` / `iter_archive_chunks` | 走 `PutArchive` / `GetArchive` 的 tar 流（先校验 tar 成员路径）。 |
-| 交互式 `exec -it` / `attach` | aio_server `_hijack_rift_terminal`：PTY + resize + stdin。 |
+| `execute` | `/bin/sh -c <cmd>` 走 `exec_once`（非交互、带退出码）；open 前失败回退 middleware。 |
+| `iter_exec_stream` | bidi `Exec` 帧转成 `stdout/stderr/exit` chunk；open 前失败回退 middleware。 |
+| `put_archive` / `iter_archive_chunks` | 走 `PutArchive` / `GetArchive` 的 tar 流（先校验 tar 成员路径），不回退。 |
+| 交互式 `exec -it` / `attach` | aio_server `_hijack_rift_terminal`：PTY + resize + stdin；rift 未就绪回退 middleware 终端。 |
 
 ### 未就绪时的行为
 
 `docker ps` 只有在 rift-client Ping 通之后才显示 `Up`；在此之前容器是 `Created`
-（列表/检查里的 `State` 也是 `created`，不是 `running`）。这时 **exec / cp 一律
-不可用**，直接返回 409：
+（列表/检查里的 `State` 也是 `created`，不是 `running`）。这时：
+
+- **exec**（一次性 / `-it` / `-d`）静默回退 middleware exec-stream / 终端，并打一行
+  脱敏 WARNING（`reason=rift_not_ready`）；
+- **cp** 仍只有 rift 一条通道，直接返回 409：
 
 ```
 Container <id> is not running: rift-client is not ready. rift-client is injected
@@ -188,9 +193,9 @@ resize；心跳不算）收掉，与平台终端 `WS_IDLE_TIMEOUT_S` 一致。tt
   到容器内文件）。长驻进程的正确位置是 `docker run -d` 的主进程（由 rift-client
   监管，随 Pod 存活）。
 
-若 `rift_ready` 为假（启动中、恢复中、已挂），`start_exec` 直接 503；
-`docker ps` 对未就绪的 PyromindSDK 容器显示 Created 而不是 Up。平台 exec 接口不再
-被 docker-rt 用于任何业务或注入路径。
+若 `rift_ready` 为假（启动中、恢复中、已挂），exec 静默回退 middleware 并打一行
+WARNING（`reason=rift_not_ready`），`docker cp` 仍直接 403/409；`docker ps` 对未就绪
+的 PyromindSDK 容器显示 Created 而不是 Up。
 
 ## 安全边界
 
