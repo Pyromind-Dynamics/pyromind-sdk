@@ -37,6 +37,25 @@ def _end_node_slot(target_node: Dict[str, Any], target_handle: Any) -> Optional[
     return None
 
 
+def _primitive_group_slot_handle(source_handle: Any) -> Optional[str]:
+    """Return the StartNode property id an edge handle names, or None if invalid.
+
+    Mirrors ``XyflowParser._parse_edge``: a handle the parser can turn into an
+    ``int`` is an output *index*, not a property id, and ``origin`` is only the
+    connection anchor every new property is drawn from. Both are invalid on a
+    StartNode edge, and a slot id must be a non-empty string.
+    """
+    if not isinstance(source_handle, str) or source_handle == "":
+        return None
+    if source_handle == "origin":
+        return None
+    try:
+        int(source_handle)
+    except ValueError:
+        return source_handle
+    return None
+
+
 def _primitive_group_slot(source_node: Dict[str, Any], source_handle: Any) -> Optional[Dict[str, Any]]:
     """Return the StartNode property a source handle refers to, if any."""
     data = source_node.get("data") if isinstance(source_node, dict) else None
@@ -45,9 +64,11 @@ def _primitive_group_slot(source_node: Dict[str, Any], source_handle: Any) -> Op
     slots = data.get("primitiveSlots")
     if not isinstance(slots, list):
         return None
-    handle = "" if source_handle is None else str(source_handle)
+    handle = _primitive_group_slot_handle(source_handle)
+    if handle is None:
+        return None
     for slot in slots:
-        if isinstance(slot, dict) and str(slot.get("id")) == handle:
+        if isinstance(slot, dict) and isinstance(slot.get("id"), str) and slot["id"] == handle:
             return slot
     return None
 
@@ -1421,9 +1442,8 @@ def _get_node_output_type_by_name(node_type: Optional[str], output_name: Any, no
     if node_type == "PrimitiveNode":
         return "AUTO" if output_name in ("value", "0", 0) and not isinstance(output_name, bool) else None
     if node_type in {"StartNode", "PrimitiveGroupNode"}:
-        if isinstance(output_name, str) and output_name and output_name != "origin":
-            return "AUTO"
-        return None
+        # 与解析器一致：只有非空、非 origin、非数字的属性 id 才是合法输出名。
+        return "AUTO" if _primitive_group_slot_handle(output_name) is not None else None
     if node_type not in node_info or isinstance(output_name, bool):
         return None
 

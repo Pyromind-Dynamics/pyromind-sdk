@@ -88,6 +88,41 @@ def format_exception_message(exc: BaseException) -> str:
         return append_trace_id(message, {"x-trace-id": trace_id})
     return message
 
+
+def payload_error_detail(error_data: Any) -> tuple[str, str]:
+    """Return ``(code, message)`` from an API error body.
+
+    The platform wraps service errors as
+    ``{"detail": {"error": {"code": ..., "message": ...}, ...}}`` (FastAPI
+    HTTPException detail). Older responses put ``error`` at the top level.
+    Both shapes normalize here so every client surfaces the server's reason
+    instead of the generic "Bad Request (400)".
+    """
+    if not isinstance(error_data, dict):
+        return "", ""
+
+    def from_error(container: Any) -> tuple[str, str]:
+        if not isinstance(container, dict):
+            return "", ""
+        code = container.get("code") or container.get("error_code") or ""
+        message = container.get("message")
+        return (
+            str(code).strip(),
+            message.strip() if isinstance(message, str) else "",
+        )
+
+    code, message = from_error(error_data.get("error"))
+    if code or message:
+        return code, message
+
+    detail = error_data.get("detail")
+    if isinstance(detail, dict):
+        code, message = from_error(detail.get("error"))
+        if code or message:
+            return code, message
+    return "", ""
+
+
 # Default log format and level
 DEFAULT_LOG_FORMAT = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 DEFAULT_LOG_LEVEL = "ERROR"
@@ -110,15 +145,28 @@ logger = install_console_logging(
 class PyroMindAPIError(Exception):
     """Base exception for PyroMind API errors.
 
+    ``error_code`` is the server's semantic code from the response body
+    (``detail.error.code``), when the endpoint provides one. Business errors
+    are returned as HTTP 400, so branch on ``error_code`` (for example
+    ``"404"``, ``"409"``, ``"413"``) rather than on ``status_code``.
+
     The message is redacted here because transport errors quote the request URL
     (query included) and this text reaches CLI output, application logs and
     persisted node logs — the logging filter never sees it.
     """
-    def __init__(self, message: str, status_code: Optional[int] = None, response: Optional[Dict] = None, headers: Optional[Dict] = None):
+    def __init__(
+        self,
+        message: str,
+        status_code: Optional[int] = None,
+        response: Optional[Dict] = None,
+        headers: Optional[Dict] = None,
+        error_code: Optional[str] = None,
+    ):
         self.message = append_trace_id(redact_text(message), headers)
         self.status_code = status_code
         self.response = response
         self.headers = headers
+        self.error_code = error_code
         self.trace_id = extract_trace_id(headers)
         super().__init__(self.message)
 
@@ -144,7 +192,8 @@ class PyroMindClient:
                  defaults to https://api-portal.pyromind.ai/api/v1
         cluster: Target cluster identifier. Will be sent as X-Cluster header
                 on every request. If not provided, will try to read from
-                PYROMIND_CLUSTER environment variable. Defaults to "default".
+                PYROMIND_CLUSTER environment variable. If neither is set,
+                the header is left empty; pass the cluster explicitly.
         timeout: Request timeout in seconds (default: 30)
         max_retries: Maximum number of retries for failed requests (default: 3)
 
@@ -296,16 +345,18 @@ class PyroMindClient:
     
     def _format_400_error(self, response, error_data: Dict[str, Any]) -> str:
         """Format error message for 400 Bad Request"""
-        # 只提取关键错误信息，避免与外层 response 字段重复
-        err = error_data.get('error', {})
-        code = err.get('code', '')
-        msg = err.get('message', '')
+        # 业务错误统一以 HTTP 400 返回：错误码与说明在 detail.error 里。
+        code, msg = payload_error_detail(error_data)
         if code or msg:
             return f"{code}: {msg}" if code else msg
-        # Portal 的本地校验走 FastAPI HTTPException，body 是 {"detail": ...}
-        detail = error_data.get('detail')
+        # Portal 的本地校验走 FastAPI HTTPException，detail 也可能是字符串。
+        detail = error_data.get('detail') if isinstance(error_data, dict) else None
         if isinstance(detail, str) and detail.strip():
             return detail.strip()
+        # 非 JSON 响应体（_extract_error_data 兜底成 {"message": ...}）。
+        message = error_data.get('message') if isinstance(error_data, dict) else None
+        if isinstance(message, str) and message.strip():
+            return message.strip()
         return "Bad Request (400)"
     
     def _format_401_error(self, error_data: Dict[str, Any]) -> str:
@@ -430,7 +481,8 @@ class PyroMindClient:
         error_data = self._extract_error_data(response)
         error_data = self._truncate_error_message(error_data)
         error_message = self._format_error_message(response, error_data)
-        
+        error_code, _ = payload_error_detail(error_data)
+
         # 单行错误日志：去掉原来那一大坨 headers/response dump
         # （trace_id 已在日志格式前缀里；headers 里的 x-trace-id 也就多余了）
         logger.error(
@@ -439,12 +491,13 @@ class PyroMindClient:
             response.status_code,
             error_message,
         )
-        
+
         raise PyroMindAPIError(
             message=f"{request_context} failed: {error_message}",
             status_code=response.status_code,
             response=error_data,
-            headers=dict(response.headers)
+            headers=dict(response.headers),
+            error_code=error_code or None,
         )
     
     # ========== Raw (non-JSON) Requests ==========

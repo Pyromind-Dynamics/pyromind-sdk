@@ -39,7 +39,8 @@ class PyroMindAsyncAPIClient:
                  https://api-portal.pyromind.ai/api/v1
         cluster: Target cluster identifier. Will be sent as X-Cluster header
                 on every request. If not provided, will try to read from
-                PYROMIND_CLUSTER environment variable. Defaults to "default".
+                PYROMIND_CLUSTER environment variable. If neither is set,
+                the header is left empty; pass the cluster explicitly.
         timeout: Request timeout in seconds (default: 60)
         max_retries: Maximum number of retries for failed requests (default: 3)
         create_timeout: Sandbox create timeout in seconds (default: 300)

@@ -11,6 +11,12 @@ from .inference import InferenceClient
 from .studio import StudioClient
 from .storage import StorageClient
 from .echomind import EchoMindClient
+from .evaluation import (
+    AsyncEvaluationClient,
+    EvaluationAsset,
+    EvaluationClient,
+    EvaluationRunTimeout,
+)
 from .profile import ProfileClient
 from .storage_api import FileShareResource, StorageAPIClient
 from .client import PyroMindAPIClient
@@ -58,6 +64,9 @@ __all__ = [
     "StudioClient",
     "StorageClient",
     "EchoMindClient",
+    "EvaluationClient",
+    "EvaluationRunTimeout",
+    "EvaluationAsset",
     "ProfileClient",
     "StorageAPIClient",
     "FileShareResource",
@@ -74,6 +83,7 @@ __all__ = [
     "AsyncStorageAPIClient",
     "AsyncFileShareResource",
     "AsyncEchoMindClient",
+    "AsyncEvaluationClient",
     "PyroMindAsyncAPIClient",
     "InternalIPResponse",
     "SandboxPage",

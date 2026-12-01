@@ -245,8 +245,9 @@ class EvaluationClient(PyroMindClient):
     def delete_job(self, job_id: int, force: bool = False) -> JsonDict:
         """DELETE /evaluations/jobs/{job_id}
 
-        Returns ``{"deleted": true}``. An active run produces HTTP 409 unless
-        ``force`` is true.
+        Returns ``{"deleted": true}``. An active run without ``force`` fails
+        with ``PyroMindAPIError.error_code == "409"`` (business errors arrive
+        as HTTP 400; branch on ``error_code``, not ``status_code``).
         """
         job_id = _resource_id(job_id, "job_id")
         return self._data(self.delete(
@@ -329,7 +330,7 @@ class EvaluationClient(PyroMindClient):
         """POST /evaluations/runs/{run_id}/stop
 
         Returns the run after the stop request. A run that is already finished
-        produces HTTP 409.
+        fails with ``PyroMindAPIError.error_code == "409"`` (HTTP 400).
         """
         run_id = _resource_id(run_id, "run_id")
         return self._data(self.post(f"/evaluations/runs/{run_id}/stop"))
@@ -337,8 +338,8 @@ class EvaluationClient(PyroMindClient):
     def delete_run(self, run_id: int, force: bool = False) -> JsonDict:
         """DELETE /evaluations/runs/{run_id}
 
-        Returns ``{"deleted": true}``. An active run produces HTTP 409 unless
-        ``force`` is true.
+        Returns ``{"deleted": true}``. An active run without ``force`` fails
+        with ``PyroMindAPIError.error_code == "409"`` (HTTP 400).
         """
         run_id = _resource_id(run_id, "run_id")
         return self._data(self.delete(
@@ -351,8 +352,12 @@ class EvaluationClient(PyroMindClient):
 
         Returns ``{"run": ..., "atif": ..., "atif_count": n}``. Read the trajectory with
         ``result["atif"]``. When a run produced several ATIF files this is the
-        first one; use ``read_atifs`` for all of them. A missing result is
-        HTTP 404. A file over 20 MB is HTTP 413.
+        first one; use ``read_atifs`` for all of them.
+
+        ``atif`` is ``None`` while the run is still live and the file has not
+        appeared yet. A finished run whose file is missing fails with
+        ``error_code == "404"``; a file over 20 MB fails with ``error_code == "413"``
+        (business errors arrive as HTTP 400).
         """
         run_id = _resource_id(run_id, "run_id")
         data = self._data(self.get(f"/evaluations/runs/{run_id}/atif"))
@@ -368,8 +373,9 @@ class EvaluationClient(PyroMindClient):
 
         Returns ``{"run": ..., "atifs": [...], "total": n}``. Each item is
         ``{"index", "name", "path", "atif"}`` in the order the script reported
-        them. A run with one ATIF returns a one-item list. Files are capped at
-        20 MB each and 50 MB combined (HTTP 413).
+        them. A run with one ATIF returns a one-item list; a live run whose
+        files have not appeared returns an empty list. Files are capped at
+        20 MB each and 50 MB combined (``error_code == "413"``).
         """
         run_id = _resource_id(run_id, "run_id")
         data = self._data(self.get(f"/evaluations/runs/{run_id}/atifs"))
@@ -457,8 +463,16 @@ class AsyncEvaluationClient(PyroMindAsyncClient):
         ))
 
     async def create_job(self, payload: Payload) -> JsonDict:
-        """POST /evaluations/jobs"""
-        return self._data(await self.post("/evaluations/jobs", json_data=_json_body(payload)))
+        """POST /evaluations/jobs
+
+        Non-idempotent: the request is never retried, so a transient gateway
+        error cannot create a second job.
+        """
+        return self._data(await self.post(
+            "/evaluations/jobs",
+            json_data=_json_body(payload),
+            retry=False,
+        ))
 
     async def get_job(self, job_id: int) -> JsonDict:
         """GET /evaluations/jobs/{job_id}"""
@@ -482,9 +496,16 @@ class AsyncEvaluationClient(PyroMindAsyncClient):
         ))
 
     async def create_run(self, job_id: int) -> JsonDict:
-        """POST /evaluations/jobs/{job_id}/runs"""
+        """POST /evaluations/jobs/{job_id}/runs
+
+        Non-idempotent: the request is never retried, so a transient gateway
+        error cannot submit the same run twice.
+        """
         job_id = _resource_id(job_id, "job_id")
-        return self._data(await self.post(f"/evaluations/jobs/{job_id}/runs"))
+        return self._data(await self.post(
+            f"/evaluations/jobs/{job_id}/runs",
+            retry=False,
+        ))
 
     async def list_runs(
         self,

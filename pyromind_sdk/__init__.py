@@ -59,6 +59,9 @@ from .client import (
     StorageClient,
     PyroMindAPIClient,
     EchoMindClient,
+    EvaluationClient,
+    EvaluationAsset,
+    EvaluationRunTimeout,
     ProfileClient,
     StorageAPIClient,
     # Async clients
@@ -69,6 +72,7 @@ from .client import (
     AsyncInferenceClient,
     AsyncStudioClient,
     AsyncEchoMindClient,
+    AsyncEvaluationClient,
     AsyncStorageAPIClient,
     PyroMindAsyncAPIClient,
 )
@@ -155,6 +159,9 @@ __all__ = [
     "StorageClient",
     "PyroMindAPIClient",
     "EchoMindClient",
+    "EvaluationClient",
+    "EvaluationAsset",
+    "EvaluationRunTimeout",
     "ProfileClient",
     "StorageAPIClient",
     # Async clients
@@ -165,6 +172,7 @@ __all__ = [
     "AsyncInferenceClient",
     "AsyncStudioClient",
     "AsyncEchoMindClient",
+    "AsyncEvaluationClient",
     "AsyncStorageAPIClient",
     "PyroMindAsyncAPIClient",
     # Models

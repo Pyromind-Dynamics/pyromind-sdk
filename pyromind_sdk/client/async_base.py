@@ -12,7 +12,7 @@ import asyncio
 import aiohttp
 from typing import Optional, Dict, Any
 
-from .base import append_trace_id, extract_trace_id
+from .base import append_trace_id, extract_trace_id, payload_error_detail
 from ..log_redaction import redact, redact_text
 from ..sdk_version import SDK_VERSION_HEADER, get_sdk_version
 from ..token import AsyncHttpTokenCache
@@ -55,15 +55,28 @@ logger = logging.getLogger("pyromind_sdk.async")
 class PyroMindAsyncAPIError(Exception):
     """Base exception for PyroMind Async API errors.
 
+    ``error_code`` is the server's semantic code from the response body
+    (``detail.error.code``), when the endpoint provides one. Business errors
+    are returned as HTTP 400, so branch on ``error_code`` rather than on
+    ``status_code``.
+
     The message is redacted here because transport errors quote the request URL
     (query included) and this text reaches CLI output, application logs and
     persisted node logs — the logging filter never sees it.
     """
-    def __init__(self, message: str, status_code: Optional[int] = None, response: Optional[Dict] = None, headers: Optional[Dict] = None):
+    def __init__(
+        self,
+        message: str,
+        status_code: Optional[int] = None,
+        response: Optional[Dict] = None,
+        headers: Optional[Dict] = None,
+        error_code: Optional[str] = None,
+    ):
         self.message = append_trace_id(redact_text(message), headers)
         self.status_code = status_code
         self.response = response
         self.headers = headers
+        self.error_code = error_code
         self.trace_id = extract_trace_id(headers)
         super().__init__(self.message)
 
@@ -89,7 +102,8 @@ class PyroMindAsyncClient:
                  defaults to https://api-portal.pyromind.ai/api/v1
         cluster: Target cluster identifier. Will be sent as X-Cluster header
                 on every request. If not provided, will try to read from
-                PYROMIND_CLUSTER environment variable. Defaults to "default".
+                PYROMIND_CLUSTER environment variable. If neither is set,
+                the header is left empty; pass the cluster explicitly.
         timeout: Request timeout in seconds (default: 600)
         max_retries: Maximum number of retries for failed requests (default: 3)
         connector_limit: Maximum number of pooled connections (default: 256)
@@ -276,12 +290,16 @@ class PyroMindAsyncClient:
 
     def _format_400_error(self, response: aiohttp.ClientResponse, error_data: Dict[str, Any]) -> str:
         """Format error message for 400 Bad Request"""
-        # 只提取关键错误信息，避免与外层 response 字段重复
-        err = error_data.get('error', {})
-        code = err.get('code', '')
-        msg = err.get('message', '')
+        # 业务错误统一以 HTTP 400 返回：错误码与说明在 detail.error 里。
+        code, msg = payload_error_detail(error_data)
         if code or msg:
             return f"{code}: {msg}" if code else msg
+        detail = error_data.get('detail') if isinstance(error_data, dict) else None
+        if isinstance(detail, str) and detail.strip():
+            return detail.strip()
+        message = error_data.get('message') if isinstance(error_data, dict) else None
+        if isinstance(message, str) and message.strip():
+            return message.strip()
         return "Bad Request (400)"
 
     def _format_401_error(self, error_data: Dict[str, Any]) -> str:
@@ -399,6 +417,7 @@ class PyroMindAsyncClient:
         error_data = await self._extract_error_data(response)
         error_data = self._truncate_error_message(error_data)
         error_message = self._format_error_message(response, error_data)
+        error_code, _ = payload_error_detail(error_data)
 
         # 单行错误日志（trace_id 在格式前缀里，不再倒整个 headers）
         resp_headers = dict(response.headers)
@@ -413,7 +432,8 @@ class PyroMindAsyncClient:
             message=f"{request_context} failed: {error_message}",
             status_code=response.status,
             response=error_data,
-            headers=resp_headers
+            headers=resp_headers,
+            error_code=error_code or None,
         )
 
     # ========== Raw (non-JSON) Requests ==========

@@ -117,7 +117,9 @@ with PyroMindAPIClient() as client:
 | `client.jupyter` | JupyterLab 实例 |
 | `client.inference` | 推理任务 |
 | `client.echomind` | EchoMind 实例 |
+| `client.evaluations` | 评测任务、运行、ATIF 结果和资源文件 |
 | `client.profile` | 用户信息和 SSH 密钥 |
+| `client.storage` | 跨集群文件共享任务 |
 
 异步应用可使用 `PyroMindAsyncAPIClient`：
 
@@ -214,6 +216,30 @@ with PyroMindAPIClient(
 | `get_internal_ip()` | 获取任务的集群内网 IP。 |
 | `pause()` / `resume()` | 暂停或恢复任务。 |
 
+### 评测 (`client.evaluations`)
+
+| 方法 | 用途 |
+| --- | --- |
+| `list_scripts()` / `list_workflows()` / `list_workflow_nodes()` | 查询内置脚本、已保存的工作流，以及某个工作流里的可执行节点。 |
+| `list_jobs()` / `create_job()` / `get_job()` / `update_job()` / `delete_job()` | 创建和管理评测任务。 |
+| `create_run()` / `list_runs()` / `get_run()` / `wait_run()` / `stop_run()` / `delete_run()` | 提交运行、轮询、等待完成、停止和删除运行。 |
+| `read_atif()` / `read_atifs()` | 读取一份 ATIF（一份运行产出多份时取第一份），或读取本次运行的全部 ATIF。 |
+| `read_asset()` | 读取与运行 ATIF 同目录的文件，例如轨迹里引用的图片。 |
+
+同步和异步客户端都通过 `client.evaluations` 暴露该服务。`wait_run()` 在到达超时时间后运行仍未结束时抛出 `EvaluationRunTimeout`（可从 `pyromind_sdk` 导入）。业务错误统一以 HTTP 400 返回，请根据 `PyroMindAPIError.error_code`（`"404"`、`"409"`、`"413"` 等）分支，而不是 `status_code`。
+
+### 文件共享 API (`client.storage`)
+
+| 方法 | 用途 |
+| --- | --- |
+| `list()` / `list_page()` | 列出文件共享任务，支持分页。 |
+| `submit()` | 提交跨集群文件共享任务。 |
+| `cancel()` | 取消待执行的共享任务。 |
+| `clear_finished()` | 清理已完成的任务记录。 |
+| `delete()` | 从当前用户的列表里隐藏终态任务。 |
+
+同步和异步客户端都通过 `client.storage` 暴露该服务。
+
 ### 用户信息 (`client.profile`)
 
 | 方法 | 用途 |
@@ -221,6 +247,7 @@ with PyroMindAPIClient(
 | `get_user_info()` | 获取账户信息，可选择包含积分信息。 |
 | `get_access_key()` / `get_storage_info()` | 获取访问密钥或存储凭据。 |
 | `add_key()` / `list_keys()` | 添加和列出 SSH 公钥。 |
+| `get_user_clusters()` | 列出当前账户已开通的集群编码。 |
 
 `ProfileClient` 仅在同步顶层客户端中提供。
 
