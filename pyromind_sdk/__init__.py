@@ -60,6 +60,8 @@ from .client import (
     PyroMindAPIClient,
     EchoMindClient,
     ProfileClient,
+    SubAccountClient,
+    SubAccountAssignmentClient,
     StorageAPIClient,
     # Async clients
     PyroMindAsyncClient,
@@ -156,6 +158,8 @@ __all__ = [
     "PyroMindAPIClient",
     "EchoMindClient",
     "ProfileClient",
+    "SubAccountClient",
+    "SubAccountAssignmentClient",
     "StorageAPIClient",
     # Async clients
     "PyroMindAsyncClient",

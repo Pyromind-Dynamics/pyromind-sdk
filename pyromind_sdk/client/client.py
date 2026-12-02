@@ -15,6 +15,8 @@ from .jupyterLab import JupyterLabClient
 from .profile import ProfileClient
 from .sandbox import SandboxClient
 from .storage_api import StorageAPIClient
+from .sub_account import SubAccountClient
+from .sub_account_assignment import SubAccountAssignmentClient
 from .studio import StudioClient
 
 
@@ -158,6 +160,22 @@ class PyroMindAPIClient:
             timeout=timeout,
             max_retries=max_retries
         )
+        # 子账号：**两个类，地址归属不同**。`sub_account` 留在 Portal，
+        # `sub_account_assignments` 换到集群直连（见各自类上的 KEEP_PORTAL_BASE）。
+        self.sub_account = SubAccountClient(
+            api_key=api_key,
+            base_url=base_url,
+            cluster=cluster,
+            timeout=timeout,
+            max_retries=max_retries
+        )
+        self.sub_account_assignments = SubAccountAssignmentClient(
+            api_key=api_key,
+            base_url=base_url,
+            cluster=cluster,
+            timeout=timeout,
+            max_retries=max_retries
+        )
 
     def close(self):
         """Close all client sessions"""
@@ -169,6 +187,8 @@ class PyroMindAPIClient:
         self.echomind.close()
         self.profile.close()
         self.storage.close()
+        self.sub_account.close()
+        self.sub_account_assignments.close()
     
     def __enter__(self):
         """Context manager entry"""
