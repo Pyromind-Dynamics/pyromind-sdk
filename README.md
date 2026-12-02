@@ -152,6 +152,26 @@ with PyroMindAPIClient(
     sandboxes = client.sandboxes.list()
 ```
 
+### Cluster GPUs
+
+`get_gpu_info()` lists the GPU products for the current cluster and whether each is available. The response includes `name`, `display_name`, `memory`, `disable`, `status`, and `available`. `status="exhausted"` means the GPU is sold out; `disable=true` means the product is not enabled in this region.
+`available` is true only for `sufficient` / `moderate` / `critical` statuses on enabled products. A missing or `unknown` status is treated as unavailable so callers do not select a GPU whose capacity could not be verified.
+
+When passing a GPU to an evaluation workflow, use `display_name` for `extra_params.gpu_product` (for example `NVIDIA-H100-NVL`); `name` is the short resource value (for example `H100`).
+
+```python
+gpus = client.get_gpu_info()
+available = client.get_gpu_info(available_only=True)
+for gpu in available:
+    print(gpu.name, gpu.display_name, gpu.memory, gpu.status)
+```
+
+The async client exposes the same method:
+
+```python
+gpus = await client.get_gpu_info(available_only=True)
+```
+
 ### Storage client
 
 `StorageClient` is constructed separately from `PyroMindAPIClient` and provides file and object-storage operations such as listing, uploading, downloading, and checking files. See the [API client guide](pyromind_sdk/client/README.md#storage-operations) for configuration and examples.
@@ -224,7 +244,7 @@ The async client exposes this service as `client.instances`.
 | `list_jobs()` / `create_job()` / `get_job()` / `update_job()` / `delete_job()` | Create and manage evaluation jobs. |
 | `create_run()` / `list_runs()` / `get_run()` / `wait_run()` / `stop_run()` / `delete_run()` | Submit, poll, wait for, stop, and delete runs. |
 | `read_atif()` / `read_atifs()` | Read one ATIF document (the first when a run produced several) or every ATIF of a run. |
-| `read_asset()` | Read a file stored next to the run's ATIF, such as images referenced by the trajectory. |
+| `read_asset()` | Read a file stored next to the run's ATIF or at an absolute `/workspace/...` path, such as images referenced by the trajectory. |
 
 Both clients expose this service as `client.evaluations`. `wait_run()` raises `EvaluationRunTimeout` (importable from `pyromind_sdk`) when the run is still active at the deadline. Business errors come back as HTTP 400; branch on `PyroMindAPIError.error_code` (`"404"`, `"409"`, `"413"`, ...) rather than `status_code`.
 

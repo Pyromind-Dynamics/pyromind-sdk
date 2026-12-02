@@ -104,15 +104,31 @@ def _run_is_live(run: JsonDict) -> bool:
 
 
 def _asset_path(path: str) -> str:
-    text = str(path or "").strip()
-    parts = text.replace("\\", "/").split("/")
+    text = str(path or "").strip().replace("\\", "/")
+    if any(ord(char) < 32 for char in text):
+        raise ValueError("asset path must be a safe path")
+    if text.lower().startswith("file:///workspace/"):
+        text = text[len("file://"):]
+    if text.startswith("workspace/"):
+        text = "/" + text
+
+    if text.startswith("/"):
+        if not text.startswith("/workspace/"):
+            raise ValueError("asset path must be relative or start with /workspace/")
+        parts = text[len("/workspace/"):].split("/")
+        if not parts or any(part in {"", ".", ".."} for part in parts):
+            raise ValueError("asset path must be a safe path")
+        return text
+
+    parts = text.split("/")
     if (
         not text
+        or ":" in text.split("/", 1)[0]
         or text.startswith(("/", "\\"))
         or "://" in text
         or any(part in {"", ".", ".."} for part in parts)
     ):
-        raise ValueError("asset path must stay inside the run ATIF directory")
+        raise ValueError("asset path must be a safe relative path")
     return "/".join(parts)
 
 
@@ -389,18 +405,19 @@ class EvaluationClient(PyroMindClient):
     def read_asset(self, run_id: int, path: str) -> EvaluationAsset:
         """GET /evaluations/runs/{run_id}/asset?path=
 
-        Returns the file bytes. ``path`` is relative to the ATIF file's directory,
-        for example ``assets/asset_0001_image.png``. HTTPS image URLs are not
-        fetched here.
+        Returns the file bytes. ``path`` is either relative to the ATIF file's
+        directory (for example ``assets/asset_0001_image.png``) or an absolute
+        user-storage path starting with ``/workspace/``. HTTPS image URLs are
+        not fetched here.
         """
         run_id = _resource_id(run_id, "run_id")
-        relative = _asset_path(path)
+        asset_path = _asset_path(path)
         url = self._build_url(f"/evaluations/runs/{run_id}/asset")
         try:
             response = self._raw_request(
                 "GET",
                 url,
-                params={"path": relative},
+                params={"path": asset_path},
                 headers={"Accept": "*/*"},
             )
         except requests.exceptions.RequestException as exc:
@@ -414,7 +431,7 @@ class EvaluationClient(PyroMindClient):
             response.content,
             response.headers.get("Content-Type"),
             response.headers.get("Content-Disposition"),
-            relative,
+            asset_path,
         )
 
 
@@ -591,9 +608,13 @@ class AsyncEvaluationClient(PyroMindAsyncClient):
         return data
 
     async def read_asset(self, run_id: int, path: str) -> EvaluationAsset:
-        """GET /evaluations/runs/{run_id}/asset?path="""
+        """GET /evaluations/runs/{run_id}/asset?path=
+
+        ``path`` may be relative to the ATIF directory or absolute under
+        ``/workspace/``.
+        """
         run_id = _resource_id(run_id, "run_id")
-        relative = _asset_path(path)
+        asset_path = _asset_path(path)
         url = self._build_url(f"/evaluations/runs/{run_id}/asset")
         session = await self._get_session()
         try:
@@ -601,7 +622,7 @@ class AsyncEvaluationClient(PyroMindAsyncClient):
                 session,
                 "GET",
                 url,
-                params={"path": relative},
+                params={"path": asset_path},
                 headers={"Accept": "*/*"},
             ) as response:
                 if not response.ok:
@@ -611,7 +632,7 @@ class AsyncEvaluationClient(PyroMindAsyncClient):
                     content,
                     response.headers.get("Content-Type"),
                     response.headers.get("Content-Disposition"),
-                    relative,
+                    asset_path,
                 )
         except aiohttp.ClientError as exc:
             raise PyroMindAsyncAPIError(

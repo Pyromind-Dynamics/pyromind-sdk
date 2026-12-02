@@ -90,6 +90,8 @@ with PyroMindAPIClient(api_key="你的 API Key", cluster="目标集群") as clie
 
 ## 4. 创建任务的字段
 
+参数枚举速查见 [evaluation-sdk-parameters.md](evaluation-sdk-parameters.md)。
+
 `create_job` 的字典就是服务端的 `EvaluationJobCreateRequest`。
 
 `script_content`、`html_template`、`render_script` 的值是**文件全文**，不是本地路径，也不是存储路径：本机文件用 `Path("score.py").read_text(encoding="utf-8")` 读成字符串；文件已在对象存储时，先用 `StorageClient.download_file` 取出字节并解码，再放进同一个参数。
@@ -167,6 +169,8 @@ with PyroMindAPIClient(api_key="你的 API Key", cluster="目标集群") as clie
 ```
 
 `model_path` 必填，按当前用户存储解析：可以写成 `models/...` 这类相对路径或 `/workspace/...`，运行时统一改写成 Pod 内 `/workspace/...` 路径，不能指向用户存储之外，也不能含 `..`，否则建运行时报错。本地对话脚本在 `model` 为空时会从推理服务的 `/models` 发现模型，并要求恰好有一个。`gpu_count` 为 1–8，`port` 为 1–8000，`max_model_len` 为 1–1048576，`startup_probe_max_duration` 为 30–86400 秒；`inference_engine` 只能是 `vllm` 或 `sglang`。控制台本地模式要求选择推理镜像（SDK 可以不传）；服务端准备运行时不读取它，也不会据此更换镜像。模型启动可能超过单次 HTTP 的 30 秒——提交请求不受影响，等待完成要靠 `wait_run`，把它的 `timeout` 设得大于启动探针时间。
+
+选择可用显卡时，使用 `client.get_gpu_info(available_only=True)`；完整入参、出参、状态语义和同步/异步示例见 [查询可用显卡](evaluation-sdk-gpu.md)。写入 `extra_params.gpu_product` 时取 `display_name`（如 `NVIDIA-H100-NVL`），不要取短值 `name`。
 
 以上参数校验只在 `workflow_name` 是内置工作流时执行。自定义工作流不会启动平台推理节点；需要本地模型时，由模板自己提供推理服务。
 
@@ -277,7 +281,7 @@ with PyroMindAPIClient(api_key="你的 API Key", cluster="目标集群") as clie
 
 自定义工作流的结果页以本次运行的 `result_display_type` 为准；它可由节点出参覆盖，与任务保存的 `display_type` 不一致时按节点上报值渲染，任务上的 HTML 模板可能不生效。
 
-接口仍接受 `single_turn`、`multi_turn`、`multimodal`、`pcb`、`defect`、`web_agent`、`custom_html` 七种 `display_type`，历史任务也继续按内置视图渲染；但控制台不再新建 `single_turn`、`multimodal`、`pcb`、`defect`、`web_agent`。新任务需要这些专用页面时，用 `custom_html` 上传模板实现。
+接口仍接受 `single_turn`、`multi_turn`、`multimodal`、`pcb`、`defect`、`web_agent`、`custom_html` 七种 `display_type`，历史任务也继续按内置视图渲染；但控制台不再新建 `single_turn`、`multimodal`、`pcb`、`defect`、`web_agent`。编辑历史任务时会保留并提交原来的 `display_type`。新任务需要这些专用页面时，用 `custom_html` 上传模板实现。
 
 `list_scripts` 返回的内置脚本仍然列出全部七种 `supported_display_types`（兼容直接调用 API 的任务）；控制台会按上面的入口过滤。
 
@@ -299,7 +303,8 @@ window.__PYROMIND_EVALUATION__ = {
 模板约定：
 
 - 直接读 `window.__PYROMIND_EVALUATION__.atifs`，不要自己请求接口（iframe 是隔离源，拿不到登录态）。数据在模板脚本执行前已就绪，可同步读取；需要等 DOM 时在 `window` 上监听 `pyromind-evaluation-ready`（`DOMContentLoaded` 之后触发）。
-- 运行目录里的图片用 `await pyromindAsset("assets/相对路径")` 取回，得到可直接给 `<img src>` 的 blob URL；相对路径以**结果文件所在目录**为基准，不能含 `..`。
+- 运行目录里的图片用 `await pyromindAsset("assets/相对路径")` 取回，得到可直接给 `<img src>` 的 blob URL；相对路径以**结果文件所在目录**为基准，不能含 `..`。也可以传用户存储内的绝对路径，例如 `await pyromindAsset("/workspace/evaluations/output/runs/12/assets/a.png")`；绝对路径只接受 `/workspace/...`。
+- 单次读取 60 秒超时；页面卸载时只回收已创建的 blob URL，未完成请求由超时兜底。需要提前释放 `pyromindAsset` 返回的 URL 时调用 `pyromindReleaseAsset(url)`。
 - HTML 必须是文档：开头 8192 个字符内要有 `<!doctype html>` 或 `<html`（服务端去掉 BOM/前导空白并转小写后比较），最大 2 MB。`<head>` 可以省略，结果页会把数据注入到 `<html>` 后面。
 
 ```html
@@ -320,7 +325,7 @@ window.__PYROMIND_EVALUATION__ = {
 
 ### 6.2 可选渲染脚本
 
-除 `custom_html` 外，历史任务或直接调用 API 的任务还可以使用内置展示类型并上传 `render_script_name` + `render_script`；控制台没有这个上传入口。函数签名 `pyromindRender(atif)`，返回值按展示类型解释：
+除 `custom_html` 外，历史任务或直接调用 API 的任务还可以使用内置展示类型并上传 `render_script_name` + `render_script`；控制台没有这个上传入口，编辑时只会保留任务上已保存的值，不能修改。函数签名 `pyromindRender(atif)`，返回值按展示类型解释：
 
 | 展示类型 | 返回值 |
 |---|---|
@@ -346,14 +351,16 @@ except EvaluationRunTimeout as exc:
 
 终态是 `Succeeded`、`Failed`、`Error`、`Terminated`；返回里有 `live` 时优先按它判断，没有时按 `task_status`（空状态视为仍在运行）。运行已关联 Studio 任务、仍在进行且文件尚未出现时，`read_atif` 的 `atif` 是 `None`，`read_atifs` 的 `atifs` 是空列表；更早（任务尚未关联）或运行结束后文件仍不存在，都是 `error_code="404"`。
 
-轨迹里的相对路径图片用 `read_asset`：
+轨迹里的图片用 `read_asset`：
 
 ```python
 asset = client.evaluations.read_asset(done["id"], "assets/asset_0001_image.png")
+# 或者使用用户存储内的绝对路径：
+asset = client.evaluations.read_asset(done["id"], "/workspace/evaluations/.../assets/asset_0001_image.png")
 open(asset.filename, "wb").write(asset.content)
 ```
 
-`path` 必须位于轨迹文件所在目录内：不能是绝对路径、不能含 `..`、不能是 `https://`。`EvaluationAsset` 有 `content`、`media_type`、`filename` 三个字段；文件元数据超过 50 MB 预览上限时 `error_code="413"`。轨迹里的 `https://` 图片由调用方自己下载，不经过这个接口。
+`path` 可以相对轨迹文件所在目录，也可以是以 `/workspace/` 开头、位于当前用户存储内的绝对路径；不能含 `..`，不能是 `https://`。`EvaluationAsset` 有 `content`、`media_type`、`filename` 三个字段；文件元数据超过 50 MB 预览上限时 `error_code="413"`。轨迹里的 `https://` 图片由调用方自己下载，不经过这个接口。
 
 ## 8. 错误处理
 

@@ -6,7 +6,7 @@ import pytest
 
 from pyromind_sdk.client.async_base import PyroMindAsyncAPIError
 from pyromind_sdk.client.base import PyroMindAPIError
-from pyromind_sdk.client.evaluation import AsyncEvaluationClient, EvaluationClient
+from pyromind_sdk.client.evaluation import AsyncEvaluationClient, EvaluationClient, _asset_path
 
 
 ATIFS = {
@@ -79,3 +79,30 @@ def test_read_atifs_validates_the_run_id(run_id):
     with pytest.raises((TypeError, ValueError)):
         client.read_atifs(run_id)
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/workspace/evaluations/12/runs/3/assets/a.png",
+        "workspace/evaluations/12/runs/3/assets/a.png",
+        "file:///workspace/evaluations/12/runs/3/assets/a.png",
+    ],
+)
+def test_asset_path_accepts_workspace_absolute_paths(path):
+    assert _asset_path(path) == "/workspace/evaluations/12/runs/3/assets/a.png"
+
+
+def test_asset_path_keeps_relative_paths_and_rejects_escape_hatches():
+    assert _asset_path("assets/a.png") == "assets/a.png"
+
+    with pytest.raises(ValueError, match="relative or start with /workspace/"):
+        _asset_path("/etc/passwd")
+    with pytest.raises(ValueError, match="safe"):
+        _asset_path("../a.png")
+    with pytest.raises(ValueError, match="safe"):
+        _asset_path("/workspace/../a.png")
+    with pytest.raises(ValueError, match="safe"):
+        _asset_path("assets/\x00a.png")
+    with pytest.raises(ValueError, match="safe"):
+        _asset_path("file:/workspace/a.png")

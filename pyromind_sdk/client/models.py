@@ -25,6 +25,17 @@ class InternalIPResponse(BaseModel):
     internal_ip: str
 
 
+class GpuInfo(BaseModel):
+    """GPU product and its availability in the current cluster."""
+
+    name: str
+    display_name: Optional[str] = None
+    memory: Optional[str] = None
+    disable: bool = False
+    status: Optional[str] = None
+    available: bool = False
+
+
 class ResourceConfig(BaseModel):
     """Resource configuration model"""
     cpu: Optional[str] = None

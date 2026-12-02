@@ -6,6 +6,8 @@ This module provides the main async client for the PyroMind API.
 
 from __future__ import annotations
 
+from typing import List
+
 from .async_base import PyroMindAsyncClient as _PyroMindAsyncClientBase
 from .async_echomind import AsyncEchoMindClient
 from .evaluation import AsyncEvaluationClient
@@ -14,6 +16,7 @@ from .async_jupyterlab import AsyncJupyterLabClient
 from .async_sandbox import AsyncSandboxClient
 from .async_storage_api import AsyncStorageAPIClient
 from .async_studio import AsyncStudioClient
+from .models import GpuInfo
 
 
 class PyroMindAsyncAPIClient:
@@ -123,6 +126,30 @@ class PyroMindAsyncAPIClient:
             timeout=timeout,
             max_retries=max_retries
         )
+
+    async def get_gpu_info(self, available_only: bool = False) -> List[GpuInfo]:
+        """Return GPU products and availability for the current cluster.
+
+        ``exhausted`` status means the GPU is sold out and ``available`` is
+        false; missing or ``unknown`` status is also not available. ``disable``
+        means it is not enabled in the current region.
+        """
+        response = await self._base_client.get("/gpu/info")
+        data = self._base_client._extract_data(response)
+        items = data.get("items", []) if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            items = []
+
+        gpus: List[GpuInfo] = []
+        for item in items:
+            if isinstance(item, GpuInfo):
+                gpus.append(item)
+            elif isinstance(item, dict):
+                gpus.append(GpuInfo(**item))
+
+        if available_only:
+            gpus = [gpu for gpu in gpus if gpu.available]
+        return gpus
 
     async def close(self):
         """Close all client sessions"""

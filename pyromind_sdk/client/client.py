@@ -7,12 +7,14 @@ This module provides the main client class that integrates all resource clients.
 from __future__ import annotations
 
 import os
+from typing import List
 
 from .base import DEFAULT_API_BASE_URL, PyroMindClient
 from .echomind import EchoMindClient
 from .evaluation import EvaluationClient
 from .inference import InferenceClient
 from .jupyterLab import JupyterLabClient
+from .models import GpuInfo
 from .profile import ProfileClient
 from .sandbox import SandboxClient
 from .storage_api import StorageAPIClient
@@ -169,6 +171,32 @@ class PyroMindAPIClient:
             timeout=timeout,
             max_retries=max_retries
         )
+
+    def get_gpu_info(self, available_only: bool = False) -> List[GpuInfo]:
+        """Return GPU products and availability for the current cluster.
+
+        ``status`` is one of ``sufficient`` / ``moderate`` / ``critical`` /
+        ``exhausted`` / ``unknown`` when the metric service reports it.
+        Only positive capacity statuses make ``available`` true; missing or
+        ``unknown`` status is not treated as available. ``disable`` means the
+        product is not enabled in the current region.
+        """
+        response = self._base_client.get("/gpu/info")
+        data = self._base_client._extract_data(response)
+        items = data.get("items", []) if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            items = []
+
+        gpus: List[GpuInfo] = []
+        for item in items:
+            if isinstance(item, GpuInfo):
+                gpus.append(item)
+            elif isinstance(item, dict):
+                gpus.append(GpuInfo(**item))
+
+        if available_only:
+            gpus = [gpu for gpu in gpus if gpu.available]
+        return gpus
 
     def close(self):
         """Close all client sessions"""

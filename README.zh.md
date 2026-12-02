@@ -152,6 +152,26 @@ with PyroMindAPIClient(
     sandboxes = client.sandboxes.list()
 ```
 
+### 集群显卡
+
+`get_gpu_info()` 返回当前集群的显卡产品及可用状态，包括 `name`、`display_name`、`memory`、`disable`、`status` 和 `available`。`status="exhausted"` 表示售罄；`disable=true` 表示该产品在当前区域未启用。
+只有 `sufficient` / `moderate` / `critical` 且未禁用时 `available` 才为 `true`；指标服务没有返回状态或返回 `unknown` 时，`available` 为 `false`，避免把状态未知误判为可分配。
+
+将显卡传给评测工作流时，`extra_params.gpu_product` 应使用 `display_name`（例如 `NVIDIA-H100-NVL`）；`name` 是资源接口使用的短值（例如 `H100`）。
+
+```python
+gpus = client.get_gpu_info()
+available = client.get_gpu_info(available_only=True)
+for gpu in available:
+    print(gpu.name, gpu.display_name, gpu.memory, gpu.status)
+```
+
+异步客户端用法相同：
+
+```python
+gpus = await client.get_gpu_info(available_only=True)
+```
+
 ### 存储客户端
 
 `StorageClient` 需独立于 `PyroMindAPIClient` 创建，提供文件和对象存储操作，例如列出、上传、下载文件及检查文件是否存在。配置方式和示例见 [API 客户端指南](pyromind_sdk/client/README_CN.md)。
@@ -224,7 +244,7 @@ with PyroMindAPIClient(
 | `list_jobs()` / `create_job()` / `get_job()` / `update_job()` / `delete_job()` | 创建和管理评测任务。 |
 | `create_run()` / `list_runs()` / `get_run()` / `wait_run()` / `stop_run()` / `delete_run()` | 提交运行、轮询、等待完成、停止和删除运行。 |
 | `read_atif()` / `read_atifs()` | 读取一份 ATIF（一份运行产出多份时取第一份），或读取本次运行的全部 ATIF。 |
-| `read_asset()` | 读取与运行 ATIF 同目录的文件，例如轨迹里引用的图片。 |
+| `read_asset()` | 读取与运行 ATIF 同目录的文件，或 `/workspace/...` 绝对路径下的文件，例如轨迹里引用的图片。 |
 
 同步和异步客户端都通过 `client.evaluations` 暴露该服务。`wait_run()` 在到达超时时间后运行仍未结束时抛出 `EvaluationRunTimeout`（可从 `pyromind_sdk` 导入）。业务错误统一以 HTTP 400 返回，请根据 `PyroMindAPIError.error_code`（`"404"`、`"409"`、`"413"` 等）分支，而不是 `status_code`。
 
