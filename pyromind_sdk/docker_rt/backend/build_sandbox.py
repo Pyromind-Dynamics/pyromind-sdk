@@ -62,7 +62,7 @@ import time
 from pathlib import Path
 from typing import Any, AsyncIterator, NamedTuple
 
-from . import buildkit, context_staging, image_meta, kaniko, registry_push
+from . import buildkit, context_staging, kaniko, registry_push
 from .registry_push import RegistryConfigError
 
 logger = logging.getLogger("docker_rt.build_sandbox")
@@ -494,14 +494,12 @@ def resolve_targets(
     return aliases, None
 
 
-def build_prerequisites_error(
-    tags: list[str],
-    *,
-    push: bool | None = None,
-) -> str | None:
+def build_prerequisites_error(tags: list[str]) -> str | None:
     """Return one message naming **every** missing prerequisite, or ``None``.
 
     Called before a sandbox is created so a misconfigured cluster costs nothing.
+    Pushing is a separate, explicit ``docker push``; a build never needs
+    registry credentials or a push prefix here.
     """
     problems: list[str] = []
 
@@ -523,74 +521,7 @@ def build_prerequisites_error(
     if not tags:
         problems.append(buildkit.BUILD_TAG_REQUIRED_MESSAGE)
 
-    if push is None:
-        push = buildkit.build_push_enabled()
-
-    # The push prefix is only ever consulted for a **short** tag. A
-    # fully-qualified ``-t`` (``docker.io/ns/app:1``) names its own host, so an
-    # unresolvable prefix there is not a problem — and resolving it eagerly did
-    # break those builds on a cluster whose profile has a host but no namespace
-    # (e.g. ``PYROMIND_CLUSTER=us-west-1`` with DOCKER_RT_REGISTRY_NAMESPACE
-    # unset).
-    registry = ""
-    if push:
-        short_tag = next(
-            (tag for tag in tags if not buildkit.looks_fully_qualified(tag)), ""
-        )
-        if short_tag:
-            try:
-                registry = registry_push.build_registry()
-            except RegistryConfigError as exc:
-                problems.append(str(exc))
-            else:
-                if not registry:
-                    problems.append(_build_registry_hint(short_tag))
-                else:
-                    # ACR needs <host>/<namespace>/<repo>; a host-only prefix costs a
-                    # whole build and then dies with a bare 401. See registry_prefix_error.
-                    prefix_error = registry_push.registry_prefix_error(registry)
-                    if prefix_error:
-                        problems.append(prefix_error)
-
-    # Check credentials when push is enabled and a prefix was resolved.
-    if push and registry:
-        cred_error = _check_push_credentials(registry)
-        if cred_error:
-            problems.append(cred_error)
-
     return "; ".join(problems) if problems else None
-
-
-def _build_registry_hint(tag: str) -> str:
-    """Return a helpful hint about configuring the build registry."""
-    return (
-        f"DOCKER_RT_BUILD_REGISTRY is required to push short tags (got {tag!r}); "
-        "the sandbox is deleted after the build, so an unpushed image cannot be "
-        "pulled by docker run. "
-        "Set DOCKER_RT_BUILD_REGISTRY to your registry prefix, e.g. "
-        "'docker.io/your-namespace' for Docker Hub."
-    )
-
-
-def _check_push_credentials(registry: str) -> str | None:
-    """Check if push credentials are configured, return hint if missing.
-
-    Only the explicit environment variables count. There is no config-file
-    fallback any more: an implicit ``docker login`` on the daemon host must not
-    silently become a push credential.
-    """
-    username = _env("DOCKER_RT_REGISTRY_USERNAME")
-    password = _env("DOCKER_RT_REGISTRY_PASSWORD")
-
-    if not (username and password):
-        return (
-            "No push credentials configured. Set "
-            "DOCKER_RT_REGISTRY_USERNAME + DOCKER_RT_REGISTRY_PASSWORD "
-            "(registry username and password/API token). "
-            "For Docker Hub, use your username and an Access Token from "
-            "https://hub.docker.com/settings/security"
-        )
-    return None
 
 
 # --------------------------------------------------------------------------
@@ -1009,226 +940,6 @@ class _LogCollapser:
         return out
 
 
-#: What to actually dial for a destination's registry. ``docker.io`` is an alias
-#: for the index, and kaniko dials ``index.docker.io`` (that is the host in its
-#: own error messages), so the probe has to use the same name or it measures a
-#: different path.
-_REGISTRY_ALIASES = {
-    "docker.io": "index.docker.io",
-    "registry.hub.docker.com": "index.docker.io",
-}
-
-#: How an in-sandbox script finds a busybox tool.
-#:
-#: ``/bin`` is **not** the executor's: kaniko unpacks the *target* image over
-#: ``/`` (that is how it builds), so ``/bin`` belongs to the image being built —
-#: Debian, Alpine, whatever, and it changes between stages. Upstream's
-#: ``deploy/Dockerfile`` puts the whole busybox at ``/busybox``, adds it to
-#: ``PATH``, and even declares it a ``VOLUME`` "to get it automatically in the
-#: path to ignore" — precisely so it survives the filesystem being replaced.
-#:
-#: So try, in order: whatever ``busybox`` resolves to, then the two absolute
-#: candidates, then the bare applet and let ``PATH`` sort it out. Never hardcode
-#: one path: at probe time ``/bin`` really does contain only ``sh``.
-_BUSYBOX_SHIM = """\
-B=
-for c in busybox /busybox/busybox /bin/busybox; do
-  if command -v "$c" >/dev/null 2>&1; then B=$c; break; fi
-done
-run() { if [ -n "$B" ]; then "$B" "$@"; else "$@"; fi; }
-"""
-
-#: Seconds ``nc`` waits for the TCP handshake.
-PUSH_PROBE_CONNECT_TIMEOUT_S = 6
-
-#: How long the whole probe exec may take (per-registry timeout + DNS above it).
-PUSH_PROBE_TIMEOUT_S = 120
-
-#: What to do when a push target is provably unreachable *from the sandbox*.
-#: ``fail`` (default) refuses to spend a build on it; ``warn`` builds anyway;
-#: ``off`` skips the probe. See :func:`push_check_mode`.
-_PUSH_CHECK_MODES = {"fail", "warn", "off"}
-
-
-def push_check_mode() -> str:
-    """``DOCKER_RT_BUILD_PUSH_CHECK``: ``fail`` / ``warn`` / ``off``.
-
-    A destination that cannot be reached from the *cluster* is not a build
-    problem — it is a network/DNS property of that cluster. Without this probe
-    the only way to find out is to wait out the whole build and read kaniko's
-    very last line, which is how a perfectly successful build kept looking like
-    "the build hangs". Default is ``fail``: the push was asked for, so say so up
-    front instead of after the expensive part.
-    """
-    raw = (os.getenv("DOCKER_RT_BUILD_PUSH_CHECK") or "").strip().lower()
-    return raw if raw in _PUSH_CHECK_MODES else "fail"
-
-
-def push_registry_hosts(destinations: list[str]) -> list[str]:
-    """``["docker.io/user/img:tag"]`` → ``["index.docker.io:443"]``.
-
-    Only the first path segment counts as a registry, and only when it looks
-    like a host (a dot or a colon); anything else is an implicit Docker Hub
-    reference. Order follows the input, de-duplicated.
-    """
-    hosts: list[str] = []
-    for dest in destinations or []:
-        ref = (dest or "").strip()
-        if not ref:
-            continue
-        # A bare ``name:tag`` has no registry at all — the colon is the tag, not a
-        # port. Only a reference that actually has a path can carry a registry,
-        # and then the first segment must look like a host.
-        head, sep, _ = ref.partition("/")
-        if not sep or not ("." in head or ":" in head or head == "localhost"):
-            host = "docker.io"
-        else:
-            host = head
-        host = _REGISTRY_ALIASES.get(host, host)
-        if ":" not in host:
-            host = f"{host}:443"
-        if host not in hosts:
-            hosts.append(host)
-    return hosts
-
-
-def push_probe_script(hosts: list[str]) -> str:
-    """Dial each registry from inside the sandbox and report DNS + TCP.
-
-    Goes through :data:`_BUSYBOX_SHIM` rather than naming ``awk``/``nc`` directly:
-    ``/bin`` holds the *build image's* tools, not the executor's, so nothing
-    there can be relied on before the build even starts.
-    """
-    targets = " ".join(shlex.quote(h) for h in hosts)
-    return (
-        "set -u\n"
-        + _BUSYBOX_SHIM
-        + "\n".join(
-            [
-                f"for hp in {targets}; do",
-                "  h=${hp%:*}",
-                "  p=${hp##*:}",
-                '  echo "TARGET $h $p"',
-                # The answer (if any) is the Address line that follows a Name
-                # line; the first Address line is the resolver itself.
-                "  run nslookup \"$h\" 2>/dev/null | run awk "
-                "'/^Name:/{seen=1; next} seen && /^Address:/{print \"ADDR \" $2; exit}' || true",
-                "  if run nc -z -w " + str(PUSH_PROBE_CONNECT_TIMEOUT_S) + ' "$h" "$p" >/dev/null 2>&1; then',
-                '    echo "TCP $h $p ok"',
-                "  else",
-                '    echo "TCP $h $p fail"',
-                "  fi",
-                "done",
-            ]
-        )
-        + "\n"
-    )
-
-
-def parse_push_probe(raw: str | None) -> dict[str, dict[str, Any]]:
-    """``{"index.docker.io:443": {"host": …, "ip": …, "tcp": "ok"/"fail"}}``.
-
-    ``tcp`` is only ever set from an explicit ``TCP … ok|fail`` line, so a probe
-    that produced nothing can never be mistaken for "unreachable".
-    """
-    found: dict[str, dict[str, Any]] = {}
-    current: dict[str, Any] | None = None
-    for line in (raw or "").splitlines():
-        parts = line.split()
-        if not parts:
-            continue
-        if parts[0] == "TARGET" and len(parts) >= 3:
-            current = {"host": parts[1], "port": parts[2], "ip": ""}
-            found[f"{parts[1]}:{parts[2]}"] = current
-        elif parts[0] == "ADDR" and current is not None and len(parts) >= 2:
-            current["ip"] = parts[1]
-        elif parts[0] == "TCP" and len(parts) >= 4:
-            key = f"{parts[1]}:{parts[2]}"
-            entry = found.setdefault(key, {"host": parts[1], "port": parts[2], "ip": ""})
-            entry["tcp"] = parts[3]
-    return found
-
-
-def push_fix_hints() -> list[str]:
-    """一行一条：推得动的话该设哪些环境变量。
-
-    集群自己的 registry 就写在 profile 里（``registry_push``），所以这里能给出
-    **具体值**，而不是只说一句"换成自家 ACR 吧" —— 上海集群的报错原本就是这样，
-    用户拿到之后还得自己去翻文档才知道前缀该写什么。
-
-    2026-10-09 用户要求："推送需要更新哪些环境变量也要提示啊"。
-
-    **只生成提示，绝不抛异常**：解析不出集群就退化成通用说法，不能因为"写不出来
-    一句提示"把构建搞崩。
-    """
-    cluster = ""
-    reachable = ""
-    try:
-        cluster = registry_push.current_cluster()
-        profile = registry_push.registry_profile(cluster)
-        if profile.host:
-            namespace = registry_push.registry_namespace(profile, cluster).strip("/")
-            if namespace:
-                reachable = f"{profile.host.rstrip('/')}/{namespace}"
-    except Exception as exc:  # noqa: BLE001 - 提示失败不能影响构建
-        logger.debug("cannot resolve this cluster's own registry: %s", exc)
-
-    current = _env("DOCKER_RT_BUILD_REGISTRY").rstrip("/")
-    hints: list[str] = []
-
-    if reachable and reachable != current:
-        where = f"the cluster ({cluster})" if cluster else "this cluster"
-        hints.append(f"push to a registry {where} can reach — its own:")
-        hints.append(f"DOCKER_RT_BUILD_REGISTRY={reachable}")
-        if current:
-            hints.append(f"    (DOCKER_RT_BUILD_REGISTRY is currently {current})")
-        source = registry_push.credential_source()
-        if source:
-            hints.append(
-                "    plus credentials for THAT registry — the ones configured now "
-                f"({source}) belong to the current target."
-            )
-        else:
-            hints.append("    plus credentials for THAT registry.")
-        # 只有这一种来源：显式环境变量。不再有任何 config 文件回退 ——
-        # 隐式读宿主机的 docker config 会让凭据来源说不清，也让"碰巧登录过"
-        # 的机器莫名其妙就带上推送权限。
-        hints.append("    Both are needed:")
-        hints.append("      DOCKER_RT_REGISTRY_USERNAME=<username for that registry>")
-        hints.append("      DOCKER_RT_REGISTRY_PASSWORD=<password or temporary token>")
-        hints.append(
-            "    These are read when docker-rt starts — restart the daemon after "
-            "changing them."
-        )
-    elif reachable:
-        hints.append(
-            f"{reachable} is this cluster's own registry, so the unreachable "
-            "target came from somewhere else (a fully-qualified tag, or "
-            "DOCKER_RT_BUILD_PUSH_CHECK probing an extra host)."
-        )
-
-    hints.append("or build without pushing, archive only: DOCKER_RT_BUILD_PUSH=false")
-    hints.append("or skip this check and build anyway: DOCKER_RT_BUILD_PUSH_CHECK=warn")
-    hints.append(
-        "these are read when docker-rt starts — restart the daemon after changing them"
-    )
-    return hints
-
-
-#: 推送被**鉴权**拒掉的几种写法。必须并列这么多，因为各家 registry 的措辞完全不同：
-#: Docker Hub 是 ``unexpected status code 401 Unauthorized``，而 ACR 企业版是
-#: ``UNAUTHORIZED: authentication required`` —— **里面根本没有 "401" 这个数字**
-#: （2026-10-09 实测，一开始的检测就漏了这一种）。
-_AUTH_FAILURE_MARKERS = (
-    "401",
-    "403",
-    "unauthorized",
-    "forbidden",
-    "authentication required",
-    "requested access to the resource is denied",
-)
-
-
 #: What kaniko prints when a file the Dockerfile COPYs is not in the context.
 _CONTEXT_FILE_MISSING = re.compile(
     r"failed to get files used from context"
@@ -1265,166 +976,6 @@ def missing_context_files_hint(raw_log: str) -> str:
         "  cd <project-dir> && docker build -f Dockerfile -t <tag> .\n"
         "  docker build -f <project-dir>/Dockerfile -t <tag> <project-dir>\n"
     )
-
-
-def push_rejected_hint(raw_log: str, destinations: list[str] | None = None) -> str | None:
-    """kaniko 的推送 401/403 什么信息都不给，这里把常见原因点出来。
-
-    kaniko 原文只有一两句状态码 —— 不说哪个仓库，也不说凭据对不对。
-    2026-10-09 用户连续碰到两种：① 前缀少了命名空间（401，而同一个 host
-    ``docker login`` 成功 —— 登录成功和"仓库路径对不对"无关）；
-    ② **仓库根本不存在**：ACR 要先把仓库建出来，而建仓那步因为一个拼错的变量
-    （``DOCKER_RT_ACR_SECRET``）被静默跳过了。
-    """
-    marker = "error pushing image"
-    if marker not in raw_log:
-        return None
-    # 只看报错那一段：整份日志里有几百行构建输出，别的地方出现 "401" 不该触发。
-    tail = raw_log[raw_log.index(marker) :].lower()
-    if not any(token in tail for token in _AUTH_FAILURE_MARKERS):
-        return None
-
-    lines = [
-        "the registry rejected the push (401/403). kaniko can only report the status "
-        "code, so here is what actually causes it:",
-    ]
-    if destinations:
-        lines.append(f"  * target: {destinations[0]}")
-    prefix = ""
-    try:
-        prefix = registry_push.build_registry()
-    except Exception as exc:  # noqa: BLE001 - 只是写提示
-        logger.debug("cannot resolve the push prefix for the hint: %s", exc)
-    if prefix and not destinations:
-        lines.append(f"  * the repo path must exist and you must have push rights on it — "
-                     f"target: {prefix}/<repo>:<tag>")
-    try:
-        profile = registry_push.registry_profile()
-        namespace = registry_push.registry_namespace(profile)
-        settings = registry_push.acr_settings()
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("cannot resolve the registry profile for the hint: %s", exc)
-        profile, namespace, settings = None, "", None
-    if profile is not None and profile.kind == "acr" and namespace:
-        lines.append(
-            "    ACR paths are <host>/<namespace>/<repo>, and here the namespace "
-            f"is {namespace!r} — e.g. {profile.public_host or profile.host}/{namespace}"
-        )
-        if settings is not None:
-            if not settings.auto_create:
-                lines.append(
-                    "    repository auto-creation is switched off "
-                    "(DOCKER_RT_ACR_AUTO_CREATE_REPO), so the repository must "
-                    "already exist in ACR"
-                )
-            elif not settings.can_create:
-                # 建仓被跳过 ⇒ 仓库很可能压根不存在，而 ACR 对"不存在的仓库"也回 401。
-                lines.append(
-                    "    ACR needs the repository created *first*, and auto-creation "
-                    "was skipped here because of: "
-                    + ", ".join(settings.missing)
-                )
-                lines.append(
-                    "    → create it in the ACR console, or set those variables so "
-                    "docker-rt creates it for you before the build"
-                )
-    # 拼错的变量是"某一步被跳过"的常见根因，值得在报错里再说一次 —— 构建前那条
-    # 警告这时候已经在几百行之外了。
-    try:
-        typos = registry_push.unknown_env_warnings()
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("cannot list unrecognised env vars for the hint: %s", exc)
-        typos = []
-    for typo in typos:
-        lines.append(f"  * {typo}")
-    lines.append(
-        "  * the credentials must be valid for that host (configured: "
-        f"{registry_push.credential_source() or 'none'}). ACR wants its own instance "
-        "username + temporary token — a Docker Hub account will not do."
-    )
-    return "\n".join(lines)
-
-
-# --------------------------------------------------------------------------
-# the build itself
-# --------------------------------------------------------------------------
-
-
-async def _check_push_targets(
-    sandbox: Any, destinations: list[str], *, push: bool
-) -> AsyncIterator[dict[str, Any]]:
-    """Refuse to spend a build on a push that provably cannot work.
-
-    The registry is reached from *inside the cluster*, so it is measured in the
-    sandbox: this host's network says nothing about it. That is precisely what
-    differs between two clusters running the same image and the same code — one
-    dials ``index.docker.io``, another gets a poisoned DNS answer and times out.
-
-    Without this check the only symptom is kaniko's very last log line, emitted
-    after the whole build — which is indistinguishable from "the build hung",
-    and is how a *successful* build kept being read as a stuck one.
-    """
-    mode = push_check_mode()
-    if not push or mode == "off":
-        return
-    hosts = push_registry_hosts(destinations)
-    if not hosts:
-        return
-
-    yield stage(f"Checking the push target from inside the cluster: {', '.join(hosts)}")
-    try:
-        result = await asyncio.wait_for(
-            _run_exec(sandbox, push_probe_script(hosts), timeout=PUSH_PROBE_TIMEOUT_S),
-            _exec_deadline(PUSH_PROBE_TIMEOUT_S),
-        )
-    except Exception as exc:
-        # A broken probe must never fail a build — it can only ever add a warning.
-        logger.warning("push reachability probe failed: %s", exc)
-        yield {
-            "stream": (
-                f"warning: could not check the push target ({_error_text(exc)}); building anyway\n"
-            )
-        }
-        return
-
-    probed = parse_push_probe(result.stdout)
-    if not probed:
-        yield {
-            "stream": (
-                "warning: could not check the push target (the probe returned "
-                f"nothing: {(result.stdout or '').strip()[:120]!r}); building anyway\n"
-            )
-        }
-        return
-
-    for key, info in probed.items():
-        yield stage(
-            f"  {key}: dns={info.get('ip') or 'did not resolve'} "
-            f"tcp={info.get('tcp') or 'unknown'}"
-        )
-
-    unreachable = [key for key, info in probed.items() if info.get("tcp") == "fail"]
-    if not unreachable:
-        return
-
-    detail = ", ".join(
-        f"{probed[key]['host']} (dns={probed[key].get('ip') or 'unresolved'})"
-        for key in unreachable
-    )
-    message = "\n".join(
-        [
-            f"the push target is unreachable from this build sandbox: {detail} — the "
-            "TCP connection never completed, so kaniko would build the whole image "
-            "and then fail on its very last step with the same error.",
-            "  This is a property of the cluster's network/DNS, not of the build.",
-            "  What to change (env vars for the docker-rt daemon):",
-            *[f"    {hint}" for hint in push_fix_hints()],
-        ]
-    )
-    if mode == "fail":
-        yield buildkit.error_event(message)
-        return
-    yield {"stream": f"warning: {message}\n"}
 
 
 #: 自动升配的上限；超了就停，不再猜（配额/成本）。
@@ -1576,9 +1127,8 @@ async def _build_once(
     from .runtime import start_kube_environment
 
     tags = [t for t in (tags or []) if (t or "").strip()]
-    push = buildkit.build_push_enabled()
 
-    problem = build_prerequisites_error(tags, push=push)
+    problem = build_prerequisites_error(tags)
     if problem:
         yield buildkit.error_event(problem)
         return
@@ -1589,16 +1139,10 @@ async def _build_once(
 
     try:
         registry = registry_push.build_registry()
-    except RegistryConfigError as exc:
-        # The prefix is only needed when a short tag will actually be pushed.
-        # A plain build (``DOCKER_RT_BUILD_PUSH`` off) must proceed with no
-        # prefix — short tags then resolve to themselves; failing here made
-        # ``docker build -t app:1`` die on profiled clusters that have a host
-        # but no namespace.
+    except RegistryConfigError:
+        # 构建不再自动推送：前缀解析失败不是构建失败。短 tag 原样保留，
+        # 之后由显式的 `docker push` 决定它落到哪个仓库。
         registry = ""
-        if push and any(not buildkit.looks_fully_qualified(t) for t in tags):
-            yield buildkit.error_event(str(exc))
-            return
 
     aliases, error = resolve_targets(tags, registry=registry)
     if error:
@@ -1612,37 +1156,15 @@ async def _build_once(
     for warning in registry_push.unknown_env_warnings():
         yield {"stream": f"warning: {warning}\n"}
 
-    # Everything below is about **pushing**. When the build does not push there
-    # is no repository to create and no credential to look for, and warning
-    # about them would be noise about an operation the user did not ask for.
-    if push:
-        # Create any ACR repository *before* spending a sandbox.
-        try:
-            ensured = registry_push.ensure_repositories(destinations)
-        except RegistryConfigError as exc:
-            yield buildkit.error_event(str(exc))
-            return
-        if ensured.error:
-            yield buildkit.error_event(ensured.error)
-            return
-        for warning in ensured.warnings:
-            yield {"stream": f"warning: {warning}\n"}
-
-        plan = registry_push.push_plan()
-        for warning in plan.warnings:
-            yield {"stream": f"warning: {warning}\n"}
-
-    # Registry credentials are deliberately **not** resolved here. The build
-    # container runs every Dockerfile instruction as root, so anything the
-    # executor can read a ``RUN`` step can read too — a push credential placed
-    # in this sandbox is a credential handed to the Dockerfile's author. Pushing
-    # happens after the sandbox is gone (see ``registry_push.push_archive``).
+    # The build never pushes: kaniko runs with ``--no-push`` and the archive is
+    # left in the workspace. ``docker push`` is the only thing that publishes it.
+    # Credentials therefore never enter the build sandbox.
 
     # The destinations are worth stating up front: with kaniko, build and output
     # are one process, so "where does this end up" is the question the old
     # one-liner never answered. The argv itself is built later — it depends on
     # which transport the context ends up using (``dir://`` vs ``tar://``).
-    yield stage(f"Building with kaniko — push target: {', '.join(destinations)}")
+    yield stage(f"Building with kaniko — image destination: {', '.join(destinations)}")
     yield stage(f"This image is also archived to {kaniko.tar_path(destinations)}")
 
     # ---- how the context reaches the sandbox -------------------------------
@@ -1882,9 +1404,9 @@ async def _build_once(
 
         # rift is the only exec/data channel into a sandbox. The platform
         # injects rift-client as PID 1 when it creates the Pod; all docker-rt
-        # does here is wait for it to answer Ping. Without this gate the push
-        # probe, the staged-context copy and the final upload all fail with
-        # "rift channel is not ready" after several wasted minutes.
+        # does here is wait for it to answer Ping. Without this gate the
+        # staged-context copy and the final upload fail with "rift channel is
+        # not ready" after several wasted minutes.
         yield stage("Preparing the sandbox exec channel…")
         try:
             await sandbox.connect_rift()
@@ -1894,13 +1416,6 @@ async def _build_once(
                 f"{_error_text(exc)}"
             )
             return
-
-        # Ask the sandbox — not this host — whether the push can ever work, and
-        # do it before the context copy and the build. See _check_push_targets.
-        async for event in _check_push_targets(sandbox, destinations, push=push):
-            yield event
-            if event.get("error"):
-                return
 
         if local_context is not None and staging is not None:
             # The local route's replacement for the byte-size check: prove the
@@ -2370,9 +1885,6 @@ async def _build_once(
             archive = kaniko.tar_path(destinations)
             if await _archive_written(sandbox, archive):
                 yield stage(f"The image was archived to {archive} before the failure")
-            hint = push_rejected_hint(raw_log, destinations)
-            if hint:
-                yield {"stream": f"{hint}\n"}
             context_hint = missing_context_files_hint(raw_log)
             if context_hint:
                 yield {"stream": context_hint}
@@ -2463,25 +1975,13 @@ async def _build_once(
                 )
             }
 
-        # Pushing is a **separate step**, after the archive exists and with
-        # credentials that never entered the build container. See
-        # ``registry_client`` for why that separation is the fix, not a detail.
-        if push:
-            pushed, push_error = await _push_archives(destinations)
-            if push_error:
-                yield buildkit.error_event(push_error)
-                return
-            if pushed:
-                yield stage(f"Pushed {pushed}")
-
-        if not push:
-            # The image is on disk, not in a registry — and the cluster can only
-            # pull from a registry, so `docker run` needs a push first.
-            yield stage(
-                "Not pushed: the archive is in "
-                f"{kaniko.tar_path(destinations)}. Run `docker push <tag>` before "
-                "`docker run` — the cluster pulls images from a registry."
-            )
+        # The image is on disk, not in a registry — and the cluster can only
+        # pull from a registry, so `docker run` needs an explicit push first.
+        yield stage(
+            "Not pushed: the archive is in "
+            f"{kaniko.tar_path(destinations)}. Run `docker push <tag>` before "
+            "`docker run` — the cluster pulls images from a registry."
+        )
         yield {"stream": "Successfully built\n"}
         yield {"docker_rt": {"aliases": aliases, "digest": image_id}}
         succeeded = True
@@ -2803,50 +2303,6 @@ async def _cache_archive_from_sandbox(
         json.dumps(meta, ensure_ascii=False), encoding="utf-8"
     )
     return target, config_digest
-
-
-async def _push_archives(destinations: list[str]) -> tuple[str, str]:
-    """Push every built archive from the daemon; returns ``(digest, error)``.
-
-    This runs **outside** the build container on purpose. The credential must
-    never be visible to a Dockerfile ``RUN`` step, and the only way to guarantee
-    that is not to put it in that container at all (see ``registry_client``).
-    """
-    from . import registry_client
-
-    username, password = registry_push.registry_credentials()
-    last = ""
-    for destination in destinations:
-        try:
-            path, cleanup = await asyncio.to_thread(
-                registry_client.locate_archive,
-                destination,
-                images_dir=kaniko.DEFAULT_IMAGES_DIR,
-            )
-        except registry_client.PushError as exc:
-            return "", str(exc)
-        try:
-            last = await asyncio.to_thread(
-                registry_client.push_archive,
-                path,
-                destination,
-                username=username,
-                password=password,
-                insecure=kaniko.registry_insecure(),
-            )
-        except Exception as exc:  # noqa: BLE001 — report it, keep the archive
-            return "", f"pushing {destination} failed: {exc}"
-        finally:
-            cleanup()
-        try:
-            # Same value `docker push` reports; `docker inspect` lists it as a
-            # RepoDigest, so a build-time push must record it too.
-            await asyncio.to_thread(
-                image_meta.record_push_digest, destination, last
-            )
-        except Exception:  # noqa: BLE001 - metadata is never worth failing a push
-            logger.debug("could not record the push digest", exc_info=True)
-    return last, ""
 
 
 async def _archive_written(sandbox: Any, path: str) -> bool:

@@ -3624,6 +3624,24 @@ async def inspect_image(request: web.Request) -> web.Response:
     )
 
 
+async def check_auth(request: web.Request) -> web.Response:
+    """POST /auth — accept ``docker login``; the CLI stores the credential itself.
+
+    Docker CLI sends the credential here and writes ``config.json`` only after a
+    successful response.  Verification happens at push time, against the real
+    registry, so this endpoint deliberately does not log or retain the secret.
+    """
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 - malformed body is a client error
+        return _err(400, "invalid auth config")
+    if not isinstance(body, dict) or not (
+        body.get("auth") or (body.get("username") and body.get("password"))
+    ):
+        return _err(400, "invalid auth config")
+    return _json({"Status": "Login Succeeded"})
+
+
 async def create_image(request: web.Request) -> web.StreamResponse:
     """POST /images/create — ``docker pull`` stub (records image, streams progress)."""
     store: ContainerStore = request.app["store"]
@@ -3666,17 +3684,15 @@ async def create_image(request: web.Request) -> web.StreamResponse:
 async def push_image(request: web.Request) -> web.StreamResponse:
     """POST /images/{name}/push — ``docker push``.
 
-    Credentials come **only** from ``DOCKER_RT_REGISTRY_USERNAME`` /
-    ``DOCKER_RT_REGISTRY_PASSWORD``. ``X-Registry-Auth`` is deliberately
-    ignored: Docker's own contract is that the *client* reads its
-    ``~/.docker/config.json`` and ships the credential in that header, so
-    honouring it would make an implicit credential from some other machine the
-    source of truth. There is no config-file fallback on this side either.
+    Credentials come **only** from the Docker CLI config file
+    (``~/.docker/config.json`` / ``$DOCKER_CONFIG/config.json``), keyed by the
+    target registry host. ``docker login`` writes that file; ``X-Registry-Auth``
+    is ignored, and there are no credential environment variables.
 
     The push itself happens here, in the daemon, against the archive the build
     left behind. Nothing is injected into a build container.
     """
-    from .backend import context_staging, kaniko, registry_client, registry_push
+    from .backend import context_staging, docker_config, kaniko, registry_client
 
     store: ContainerStore = request.app["store"]
     ref = request.match_info["name"]
@@ -3707,12 +3723,19 @@ async def push_image(request: web.Request) -> web.StreamResponse:
         entry = None
     if entry and entry.get("tag"):
         destination = str(entry["tag"])
-    if not registry_push.credential_source():
+    try:
+        _host, _repo, _tag = registry_client.parse_destination(destination)
+        display = f"{_host}/{_repo}:{_tag}"
+    except Exception:  # noqa: BLE001 - the display name must never fail a push
+        _host = destination.split("/", 1)[0]
+        display = destination
+    username, password = docker_config.credentials_for_host(_host) or ("", "")
+    if not (username and password):
         return _err(
             400,
-            "no push credentials: set DOCKER_RT_REGISTRY_USERNAME and "
-            "DOCKER_RT_REGISTRY_PASSWORD on the daemon (restart it after "
-            "changing them). Credentials are never read from a docker config.",
+            f"not logged in to {_host}: run 'docker login {_host}' so "
+            "~/.docker/config.json (or $DOCKER_CONFIG/config.json) contains "
+            "credentials for this registry",
         )
 
     resp = web.StreamResponse(
@@ -3725,14 +3748,8 @@ async def push_image(request: web.Request) -> web.StreamResponse:
         await resp.write((json.dumps(payload) + "\n").encode())
         await resp.drain()
 
-    try:
-        _host, _repo, _tag = registry_client.parse_destination(destination)
-        display = f"{_host}/{_repo}:{_tag}"
-    except Exception:  # noqa: BLE001 - the display name must never fail a push
-        display = destination
     await emit({"status": f"The push refers to repository [{display}]"})
 
-    username, password = registry_push.registry_credentials()
     cleanup = lambda: None  # noqa: E731
     loop = asyncio.get_running_loop()
     progress_queue: "asyncio.Queue[str]" = asyncio.Queue()
@@ -6743,6 +6760,7 @@ def _add_routes(app: web.Application) -> None:
     _add_route(app, "GET", "/_ping", ping)
     _add_route(app, "HEAD", "/_ping", ping_head)
     _add_route(app, "GET", "/version", version)
+    _add_route(app, "POST", "/auth", check_auth)
     _add_route(app, "GET", "/info", info)
     _add_route(app, "GET", "/containers/json", list_containers)
     _add_route(app, "POST", "/containers/create", create_container)

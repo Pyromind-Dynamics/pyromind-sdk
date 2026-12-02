@@ -138,12 +138,12 @@ def test_listing_fallback_reports_a_missing_tag() -> None:
 
 
 def test_push_refuses_without_credentials(tmp_path: Path) -> None:
-    """No env credentials means no push — and the message names the variables."""
+    """No credentials → the message tells the user to log in to that registry."""
     with pytest.raises(rc.PushError) as excinfo:
         rc.push_archive(_archive(tmp_path), "reg.example.com/ns/app:1")
     message = str(excinfo.value)
-    assert "DOCKER_RT_REGISTRY_USERNAME" in message
-    assert "DOCKER_RT_REGISTRY_PASSWORD" in message
+    assert "not logged in to reg.example.com" in message
+    assert "docker login reg.example.com" in message
 
 
 def test_push_refuses_a_missing_archive(tmp_path: Path) -> None:

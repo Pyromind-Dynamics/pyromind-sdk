@@ -312,12 +312,7 @@ def _install_fake(
         captured.update(kwargs)
         return sandbox
 
-    async def fake_push(destinations: list[str]) -> tuple[str, str]:
-        """No network, no credentials: this stands in for the daemon-side push."""
-        return "sha256:" + "b" * 64, ""
-
     monkeypatch.setattr(runtime, "start_kube_environment", fake_start)
-    monkeypatch.setattr(build_sandbox, "_push_archives", fake_push)
     return captured
 
 
@@ -666,11 +661,9 @@ def test_prerequisites_error_lists_every_missing_item(monkeypatch: pytest.Monkey
 
     _clear(monkeypatch)
     _hide_builder_image(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH", "true")
     message = build_prerequisites_error(["myapp"])
     assert message
     assert "DOCKER_RT_BUILD_IMAGE" in message
-    assert "DOCKER_RT_BUILD_REGISTRY" in message
 
 
 def test_prerequisites_error_passes_with_a_fully_qualified_tag(
@@ -701,42 +694,6 @@ def test_fully_qualified_tag_needs_no_prefix_on_a_profiled_cluster(
     monkeypatch.setenv("DOCKER_RT_REGISTRY_CLUSTER", "us-west-1")
     monkeypatch.setenv("DOCKER_RT_BUILD_PUSH", "true")
     assert build_prerequisites_error(["docker.io/my-user/my-console:dev"]) is None
-
-
-def test_short_tag_still_requires_the_prefix_on_a_profiled_cluster(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The relaxation above must not leak onto short tags, which *do* need it."""
-    from ..backend.build_sandbox import build_prerequisites_error
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:v1-debug")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_CLUSTER", "us-west-1")
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH", "true")
-    message = build_prerequisites_error(["my-console:dev"])
-    assert message
-    assert "DOCKER_RT_REGISTRY_NAMESPACE" in message
-
-    # ...and a namespace (or an explicit prefix) makes it pass.
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_NAMESPACE", "my-user")
-    _set_push_credentials(monkeypatch)
-    assert build_prerequisites_error(["my-console:dev"]) is None
-
-
-def test_one_short_tag_among_fully_qualified_ones_still_requires_the_prefix(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from ..backend.build_sandbox import build_prerequisites_error
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:v1-debug")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_CLUSTER", "us-west-1")
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH", "true")
-    # NB: use a tag with no colon — ``shortone:1`` looks like ``host:port`` and is
-    # (deliberately) classified as fully qualified.
-    message = build_prerequisites_error(["docker.io/my-user/app:1", "shortone"])
-    assert message
-    assert "DOCKER_RT_REGISTRY_NAMESPACE" in message
 
 
 def test_prerequisites_error_rejects_an_unimplemented_executor(
@@ -915,46 +872,6 @@ async def test_build_in_sandbox_fully_qualified_tag_without_a_prefix(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_push_still_reports_the_archive(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A push failure must not look like "nothing was produced".
-
-    kaniko writes the tarball before it pushes, so the image is on disk even when
-    the push fails (which, with ``--skip-push-permission-check``, is now where a
-    broken push target surfaces). The daemon checks and says where it is.
-    """
-    from ..backend import build_sandbox
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:1-debug")
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "reg.example.com/rt")
-    _set_push_credentials(monkeypatch)
-
-    sandbox = _FakeBuildSandbox(
-        stdout="error checking push permission for \"reg.example.com\": i/o timeout\n",
-        returncode=1,
-    )
-    sandbox.exec_output = "yes\n"  # the archive is on disk
-    _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(), tags=["myapp"], namespace="ns"
-        )
-    )
-    text = "".join(event.get("stream") or "" for event in events)
-
-    assert [event for event in events if event.get("error")]
-    assert (
-        "was archived to /workspace/docker_images/reg.example.com_rt_myapp_latest.tar"
-        in text
-    )
-    # The failure still fails the build: the alias must not be registered.
-    assert not any(event.get("docker_rt") for event in events)
-
-
-@pytest.mark.asyncio
 async def test_a_failed_build_does_not_claim_an_archive(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1002,29 +919,6 @@ async def test_build_in_sandbox_missing_builder_image_never_starts_a_sandbox(
     )
     assert events[0]["error"]
     assert "DOCKER_RT_BUILD_IMAGE" in events[0]["error"]
-
-
-@pytest.mark.asyncio
-async def test_build_in_sandbox_short_tag_without_registry_is_rejected(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from ..backend import build_sandbox
-    from ..backend import runtime
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:1-debug")
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH", "true")
-
-    async def boom(**kwargs: Any):  # pragma: no cover - must not run
-        raise AssertionError("must not create a sandbox")
-
-    monkeypatch.setattr(runtime, "start_kube_environment", boom)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(tar_bytes=_context_tar(), tags=["myapp"], namespace="ns")
-    )
-    assert events[0]["error"]
-    assert "DOCKER_RT_BUILD_REGISTRY" in events[0]["error"]
 
 
 @pytest.mark.asyncio
@@ -1124,41 +1018,6 @@ async def test_build_in_sandbox_reports_exec_failure(monkeypatch: pytest.MonkeyP
         "cannot start the build in the sandbox" in (e.get("error") or "") for e in events
     )
     assert sandbox.cleaned
-
-
-@pytest.mark.asyncio
-async def test_build_in_sandbox_aborts_before_the_sandbox_when_acr_repo_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from ..backend import build_sandbox
-    from ..backend import registry_push
-    from ..backend import runtime
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:1-debug")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_CLUSTER", "cn-east-1")
-    # Repository creation is a *push* pre-step: it only runs when pushing.
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH", "true")
-    _set_push_credentials(monkeypatch)
-
-    def fake_ensure(refs: list[str], **_kwargs: Any):
-        return registry_push.EnsureResult(error="cannot create ACR repository 'x': NoPrivilege")
-
-    monkeypatch.setattr(registry_push, "ensure_repositories", fake_ensure)
-
-    async def boom(**kwargs: Any):  # pragma: no cover - must not run
-        raise AssertionError("must not create a sandbox")
-
-    monkeypatch.setattr(runtime, "start_kube_environment", boom)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(),
-            tags=["pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/my-team/app:1"],
-            namespace="ns",
-        )
-    )
-    assert events[0]["error"] == "cannot create ACR repository 'x': NoPrivilege"
 
 
 @pytest.mark.asyncio
@@ -1688,376 +1547,8 @@ def test_describe_sample_reports_rates_not_counters() -> None:
     assert "not found" in missing, missing
 
 
-@pytest.mark.asyncio
-async def test_a_failing_probe_does_not_fail_the_build(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The probe runs mid-build; it must never be able to change the outcome."""
-    from ..backend import build_sandbox
-
-    monkeypatch.setattr(build_sandbox, "SILENCE_PROBE_AFTER_S", 0.0)
-
-    class _ProbeExplodes(_TickingSandbox):
-        async def iter_exec_stream(self, cmd: Any, **kwargs: Any):
-            if "cpu_ticks" in cmd[2]:
-                raise RuntimeError("websocket went away")
-            async for chunk in super().iter_exec_stream(cmd, **kwargs):
-                yield chunk
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:1-debug")
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "reg.example.com/rt")
-    monkeypatch.setenv("DOCKER_RT_BUILD_POLL_INTERVAL_S", "0.001")
-    _set_push_credentials(monkeypatch)
-
-    clock = _Clock()
-    monkeypatch.setattr(build_sandbox, "time", clock)
-    sandbox = _ProbeExplodes(
-        clock,
-        20.0,
-        responses=[
-            _launch(),
-            _poll(""),
-            _poll(f"docker-rt-digest: {GOOD_DIGEST}\n", state="done rc=0"),
-        ],
-    )
-    _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(), tags=["myapp"], namespace="ns"
-        )
-    )
-    text = "".join(event.get("stream") or "" for event in events)
-
-    assert not [event for event in events if event.get("error")], events
-    # The plain heartbeat still gets through...
-    assert "still building" in text, text
-    # ...and the dead probe says so, instead of looking like "nothing to report".
-    assert "probe ran but produced no sample" in text, text
-    assert "RuntimeError" in text, text
-
-
-def test_push_registry_hosts_finds_the_registry_to_dial() -> None:
-    from ..backend.build_sandbox import push_registry_hosts
-
-    # ``docker.io`` is an alias: kaniko dials the index, so the probe must too.
-    assert push_registry_hosts(["docker.io/u/i:t"]) == ["index.docker.io:443"]
-    # A bare ``name:tag`` has no registry at all — that colon is the tag.
-    assert push_registry_hosts(["myimg:latest"]) == ["index.docker.io:443"]
-    assert push_registry_hosts(["reg.example.com:5000/a/b:1"]) == ["reg.example.com:5000"]
-    assert push_registry_hosts(["localhost:5000/x"]) == ["localhost:5000"]
-    # De-duplicated, order preserved.
-    assert push_registry_hosts(["a/r:1", "b/r:1", "a/r:2"]) == ["index.docker.io:443"]
-    assert push_registry_hosts([]) == []
-
-
-def test_push_probe_script_never_hardcodes_one_busybox_path() -> None:
-    """``/bin`` in a build sandbox is the *target* image's, not the executor's.
-
-    kaniko unpacks the image being built over ``/``; the executor's own busybox
-    is at ``/busybox`` (upstream even declares it a ``VOLUME`` so it survives).
-    At probe time ``/bin`` contains only ``sh``, so a hardcoded ``/bin/busybox``
-    would silently produce nothing.
-    """
-    from ..backend.build_sandbox import push_probe_script
-
-    script = push_probe_script(["index.docker.io:443"])
-    assert "for c in busybox /busybox/busybox /bin/busybox" in script
-    assert "run() {" in script
-    # Applets go through the shim, never by bare name.
-    assert "run nc -z -w " in script
-    assert "run awk " in script
-    assert "run nslookup " in script
-    assert "BB=" not in script
-    assert "index.docker.io:443" in script
-
-
-def test_parse_push_probe_never_invents_a_verdict() -> None:
-    from ..backend.build_sandbox import parse_push_probe
-
-    # A probe that produced nothing must never read as "unreachable".
-    assert parse_push_probe("") == {}
-    assert parse_push_probe("/bin/sh: nc: not found\n") == {}
-
-    got = parse_push_probe(
-        "TARGET index.docker.io 443\n"
-        "ADDR 69.171.224.36\n"
-        "TCP index.docker.io 443 fail\n"
-    )
-    assert got["index.docker.io:443"] == {
-        "host": "index.docker.io",
-        "port": "443",
-        "ip": "69.171.224.36",
-        "tcp": "fail",
-    }
-
-
 def _hints_text(lines: list[str]) -> str:
     return "\n".join(lines)
-
-
-def test_push_fix_hints_name_the_clusters_own_registry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """上海集群的报错必须直接给出该设的**具体值**，而不是"换成自家 ACR 吧"。
-
-    用户原话（2026-10-09）："上海集群，推送需要更新哪些环境变量也要提示啊"。
-    集群自己的 registry 本来就在 profile 里，所以这里没有理由让用户自己去猜前缀。
-    """
-    from ..backend.build_sandbox import push_fix_hints
-    from ..backend import registry_push
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("PYROMIND_CLUSTER", "cn-east-1#pre")
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "docker.io/my-user")
-
-    text = _hints_text(push_fix_hints())
-    # 建议值 = profile 配置里的 host + 默认 namespace，测试里不写死
-    acr_profile = registry_push.registry_profile("cn-east-1")
-    own_prefix = (
-        f"{acr_profile.host}/{registry_push.registry_namespace(acr_profile, 'cn-east-1')}"
-    )
-    assert f"DOCKER_RT_BUILD_REGISTRY={own_prefix}" in text
-    # 说清"现在是什么"，否则用户不知道自己错在哪
-    assert "docker.io/my-user" in text
-    assert "DOCKER_RT_REGISTRY_USERNAME" in text
-    assert "DOCKER_RT_REGISTRY_PASSWORD" in text
-    assert "DOCKER_RT_REGISTRY_DOCKERCONFIG" not in text
-    # 两个退路 + 改完要重启
-    assert "DOCKER_RT_BUILD_PUSH=false" in text
-    assert "DOCKER_RT_BUILD_PUSH_CHECK=warn" in text
-    assert "restart" in text
-
-
-def test_push_fix_hints_do_not_re_suggest_the_registry_already_in_use(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """已经推自家 ACR 了就别再让人"换成自家 ACR"。"""
-    from ..backend.build_sandbox import push_fix_hints
-    from ..backend import registry_push
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("PYROMIND_CLUSTER", "cn-east-1#pre")
-    # 用 profile 配置推导的"自家前缀"，测试里不写死 namespace
-    acr_profile = registry_push.registry_profile("cn-east-1")
-    own_prefix = (
-        f"{acr_profile.host}/{registry_push.registry_namespace(acr_profile, 'cn-east-1')}"
-    )
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", own_prefix)
-
-    text = _hints_text(push_fix_hints())
-    assert "DOCKER_RT_BUILD_REGISTRY=" not in text
-    assert "DOCKER_RT_BUILD_PUSH=false" in text
-
-
-def test_push_fix_hints_warn_that_the_credentials_may_belong_elsewhere(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """凭据是**按 registry** 的：账号是 Docker Hub 的，换到 ACR 就得换一份。"""
-    from ..backend.build_sandbox import push_fix_hints
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("PYROMIND_CLUSTER", "cn-east-1#pre")
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "docker.io/jiangwc3439")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_USERNAME", "jiangwc3439")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_PASSWORD", "hunter2")
-
-    text = _hints_text(push_fix_hints())
-    assert "belong to the current target" in text
-    assert "username_password" in text  # registry_push 给的来源标识
-
-
-def test_push_fix_hints_name_only_the_environment_variables(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The hint must not advertise a config-file source that no longer exists.
-
-    ``DOCKER_RT_REGISTRY_DOCKERCONFIG`` and the ``/etc/docker-image`` default were
-    removed on purpose: credentials come from the environment only.
-    """
-    from ..backend.build_sandbox import push_fix_hints
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("PYROMIND_CLUSTER", "cn-east-1#pre")
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "docker.io/jiangwc3439")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_USERNAME", "u")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_PASSWORD", "p")
-
-    text = _hints_text(push_fix_hints())
-    assert "DOCKER_RT_REGISTRY_USERNAME" in text
-    assert "DOCKER_RT_REGISTRY_PASSWORD" in text
-    assert "DOCKER_RT_REGISTRY_DOCKERCONFIG" not in text
-    assert "/etc/docker-image/.dockerconfigjson" not in text
-
-
-def test_push_fix_hints_always_offer_the_escape_hatches(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """就算集群解析不出来（或推的就是自家 registry），退路也必须在。"""
-    from ..backend.build_sandbox import push_fix_hints
-
-    _clear(monkeypatch)  # 完全没有集群信息
-
-    text = _hints_text(push_fix_hints())
-    assert "DOCKER_RT_BUILD_PUSH=false" in text
-    assert "DOCKER_RT_BUILD_PUSH_CHECK=warn" in text
-
-
-def test_push_fix_hints_never_raise(monkeypatch: pytest.MonkeyPatch) -> None:
-    """写不出提示不能把构建带崩 —— 这只该是"多给一行信息"。"""
-    from ..backend import registry_push
-    from ..backend.build_sandbox import push_fix_hints
-
-    _clear(monkeypatch)
-
-    def boom(*args: object, **kwargs: object) -> str:
-        raise RuntimeError("cluster lookup exploded")
-
-    monkeypatch.setattr(registry_push, "current_cluster", boom)
-    text = _hints_text(push_fix_hints())
-    assert "DOCKER_RT_BUILD_PUSH=false" in text
-
-
-@pytest.mark.asyncio
-async def test_an_unreachable_push_target_stops_before_the_build(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Two clusters, same image, same code — one just cannot dial the registry.
-
-    That has to be said before the build, not by kaniko's very last line: waiting
-    for it makes a *successful* build look like a hung one.
-    """
-    from ..backend import build_sandbox
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:1-debug")
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "docker.io/jiangwc3439")
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH", "true")
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH_CHECK", "fail")
-    # 上海集群这个形状：推 Docker Hub，而集群只到得了自家 ACR。
-    monkeypatch.setenv("PYROMIND_CLUSTER", "cn-east-1#pre")
-    _set_push_credentials(monkeypatch)
-
-    sandbox = _FakeBuildSandbox(
-        responses=[
-            # The reachability probe execs *before* the launcher.
-            {
-                "stdout": (
-                    "TARGET index.docker.io 443\n"
-                    "ADDR 69.171.224.36\n"
-                    "TCP index.docker.io 443 fail\n"
-                )
-            },
-        ]
-    )
-    _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(), tags=["myapp"], namespace="ns"
-        )
-    )
-    errors = [event for event in events if event.get("error")]
-    text = "".join(event.get("stream") or "" for event in events)
-
-    assert errors, events
-    assert "unreachable from this build sandbox" in errors[0]["error"], errors[0]
-    assert "index.docker.io" in errors[0]["error"]
-    assert "69.171.224.36" in errors[0]["error"]
-    # 报错里要**直接给出该改的环境变量**，不能只说"换成能通的 registry"。
-    # 建议值 = profile 配置里的 host + 默认 namespace，测试里不写死
-    from ..backend import registry_push
-
-    acr_profile = registry_push.registry_profile("cn-east-1")
-    own_prefix = (
-        f"{acr_profile.host}/"
-        f"{registry_push.registry_namespace(acr_profile, 'cn-east-1')}"
-    )
-    assert (
-        f"DOCKER_RT_BUILD_REGISTRY={own_prefix}" in errors[0]["error"]
-    ), errors[0]
-    assert "DOCKER_RT_REGISTRY_USERNAME" in errors[0]["error"]
-    assert "DOCKER_RT_BUILD_PUSH=false" in errors[0]["error"]
-    assert "DOCKER_RT_BUILD_PUSH_CHECK=warn" in errors[0]["error"]
-    # Fail *before* the expensive part: no context copy, no kaniko.
-    assert "Starting kaniko" not in text, text
-
-
-@pytest.mark.asyncio
-async def test_a_reachable_push_target_lets_the_build_proceed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from ..backend import build_sandbox
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:1-debug")
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "reg.example.com/rt")
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH", "true")
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH_CHECK", "fail")
-    _set_push_credentials(monkeypatch)
-
-    sandbox = _FakeBuildSandbox(
-        responses=[
-            # probe (before the launcher), then launch, then one poll.
-            {
-                "stdout": (
-                    "TARGET reg.example.com 443\n"
-                    "ADDR 10.0.0.1\n"
-                    "TCP reg.example.com 443 ok\n"
-                )
-            },
-            _launch(),
-            _poll(f"docker-rt-digest: {GOOD_DIGEST}\n", state="done rc=0"),
-        ]
-    )
-    _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(), tags=["myapp"], namespace="ns"
-        )
-    )
-    text = "".join(event.get("stream") or "" for event in events)
-
-    assert "tcp=ok" in text, text
-    assert "Starting kaniko" in text, text
-    assert not [event for event in events if event.get("error")], events
-
-
-@pytest.mark.asyncio
-async def test_warn_mode_builds_even_when_the_push_target_is_unreachable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The archive is still worth having, so there has to be a way to say so."""
-    from ..backend import build_sandbox
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:1-debug")
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "docker.io/jiangwc3439")
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH", "true")
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH_CHECK", "warn")
-    _set_push_credentials(monkeypatch)
-
-    sandbox = _FakeBuildSandbox(
-        responses=[
-            {"stdout": "TARGET index.docker.io 443\nTCP index.docker.io 443 fail\n"},
-            _launch(),
-            _poll(f"docker-rt-digest: {GOOD_DIGEST}\n", state="done rc=0"),
-        ]
-    )
-    _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(), tags=["myapp"], namespace="ns"
-        )
-    )
-    text = "".join(event.get("stream") or "" for event in events)
-
-    assert not [event for event in events if event.get("error")], events
-    assert "unreachable from this build sandbox" in text, text
-    assert "Starting kaniko" in text, text
 
 
 @pytest.mark.asyncio
@@ -2139,7 +1630,7 @@ async def test_build_in_sandbox_reports_each_stage(
         "==> kaniko is running",
         "==> kaniko finished after",
         f"==> Built {GOOD_DIGEST}",
-        "push target: reg.example.com/rt/myapp:latest",
+        "image destination: reg.example.com/rt/myapp:latest",
     ):
         assert expected in text, expected
     assert not [event for event in events if event.get("error")], events
@@ -3012,92 +2503,6 @@ async def test_sweep_leaves_a_client_it_was_given_open(
     assert client.closed is False
 
 
-def test_a_host_only_acr_prefix_is_rejected_before_the_build(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """ACR 的推送前缀少了命名空间 → **构建之前**就拒绝，别等构建跑完才 401。
-
-    2026-10-09 用户的真实场景：`DOCKER_RT_BUILD_REGISTRY` 只给了 host，
-    于是推 `…/my-console:dev-5`（少了 `/my-team`），kaniko 91 秒全成功、
-    最后一行 `401 Unauthorized`；同一个 host 的 `docker login` 却是成功的。
-    """
-    from ..backend.build_sandbox import build_prerequisites_error
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:v1-debug")
-    monkeypatch.setenv("PYROMIND_CLUSTER", "cn-east-1#pre")
-    monkeypatch.setenv(
-        "DOCKER_RT_BUILD_REGISTRY", "pyromind-registry.cn-shanghai.cr.aliyuncs.com"
-    )
-    _set_push_credentials(monkeypatch)
-
-    message = build_prerequisites_error(["my-console:dev-5"], push=True)
-    assert message
-    assert "carries no namespace" in message
-    assert "401" in message
-    # 命名空间由**参数**给，代码不替用户填
-    assert "Nothing is appended for you" in message
-
-    # 补上命名空间就该放行
-    monkeypatch.setenv(
-        "DOCKER_RT_BUILD_REGISTRY",
-        "pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/my-team",
-    )
-    assert build_prerequisites_error(["my-console:dev-5"], push=True) is None
-
-
-def test_push_rejected_hint_explains_an_acr_401(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """kaniko 的推送 401 只有状态码，这里要把可能的原因点出来。"""
-    from ..backend.build_sandbox import push_rejected_hint
-    from ..backend import registry_push
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("PYROMIND_CLUSTER", "cn-east-1#pre")
-    monkeypatch.setenv(
-        "DOCKER_RT_BUILD_REGISTRY",
-        "pyromind-registry.cn-shanghai.cr.aliyuncs.com/my-team",
-    )
-    _set_push_credentials(monkeypatch)
-
-    raw = (
-        "INFO[0090] Pushing image to pyromind-registry.cn-shanghai.cr.aliyuncs.com"
-        "/my-team/my-console:dev-5 \n"
-        "error pushing image: failed to push to destination …: unexpected status "
-        "code 401 Unauthorized (HEAD responses have no body, use GET for details)\n"
-    )
-    hint = push_rejected_hint(raw)
-    assert hint
-    assert "401/403" in hint
-    # 说清"仓库路径"和"凭据属于哪个 host"这两件事
-    assert "repo path must exist" in hint
-    # namespace 文案来自 profile 配置默认值，测试里不写死
-    acr_profile = registry_push.registry_profile("cn-east-1")
-    assert (
-        f"the namespace is {registry_push.registry_namespace(acr_profile, 'cn-east-1')!r}"
-        in hint
-    )
-    assert "credentials must be valid for that host" in hint
-    assert "username_password" in hint
-
-
-def test_push_rejected_hint_stays_quiet_otherwise() -> None:
-    """不是推送 401/403 就别插话。"""
-    from ..backend.build_sandbox import push_rejected_hint
-
-    assert push_rejected_hint("") is None
-    # Dockerfile 自己失败：没有推送失败这回事
-    assert push_rejected_hint("INFO[0012] error building image: exit status 1") is None
-    # 推送失败但不是鉴权问题（比如超时）—— 那条由预检/网络提示管，别抢话
-    assert (
-        push_rejected_hint(
-            "error pushing image: … dial tcp 104.244.46.5:443: i/o timeout"
-        )
-        is None
-    )
-
-
 def test_the_prefix_is_used_verbatim_no_namespace_is_ever_appended() -> None:
     """``registry`` 是逐字用的：告诉我们前缀是什么，我们就拼什么。
 
@@ -3128,46 +2533,6 @@ def test_the_prefix_is_used_verbatim_no_namespace_is_ever_appended() -> None:
         ["app:1"], registry="pyromind-registry.cn-shanghai.cr.aliyuncs.com"
     )
     assert aliases["app:1"] == "pyromind-registry.cn-shanghai.cr.aliyuncs.com/app:1"
-
-
-def test_push_rejected_hint_points_at_the_missing_acr_repository(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """ACR 对"仓库不存在"也回 401 —— 建仓被跳过时要把这条说出来。
-
-    2026-10-09 用户的第二类 401：他把 ``DOCKER_RT_ACR_ACCESS_KEY_SECRET`` 写成了
-    ``DOCKER_RT_ACR_SECRET``，建仓那步被静默跳过，构建跑完 216 秒后 ACR 回
-    ``UNAUTHORIZED: authentication required``（仓库 ``my-team/my-console-1`` 不存在）。
-    """
-    from ..backend.build_sandbox import push_rejected_hint
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("PYROMIND_CLUSTER", "cn-east-1#pre")
-    monkeypatch.setenv(
-        "DOCKER_RT_BUILD_REGISTRY",
-        "pyromind-registry.cn-shanghai.cr.aliyuncs.com/my-team",
-    )
-    _set_push_credentials(monkeypatch)
-    # 名字写错了：ID 和实例 ID 都对，只有 secret 那个变量不存在
-    monkeypatch.setenv("DOCKER_RT_ACR_ACCESS_KEY_ID", "LTAIxxxxxxxxxxxxxxxx")
-    monkeypatch.setenv("DOCKER_RT_ACR_INSTANCE_ID", "cri-xxxxxxxxxxxx")
-    monkeypatch.setenv("DOCKER_RT_ACR_SECRET", "typo")
-
-    raw = (
-        "error pushing image: failed to push to destination "
-        "pyromind-registry.cn-shanghai.cr.aliyuncs.com/my-team/my-console-1:dev-5: "
-        "POST https://pyromind-registry.cn-shanghai.cr.aliyuncs.com/v2/my-team/"
-        "my-console-1/blobs/uploads/: UNAUTHORIZED: authentication required\n"
-    )
-    hint = push_rejected_hint(
-        raw, ["pyromind-registry.cn-shanghai.cr.aliyuncs.com/my-team/my-console-1:dev-5"]
-    )
-    assert hint
-    assert "my-team/my-console-1:dev-5" in hint  # 精确指出推的是哪个仓库
-    assert "created *first*" in hint
-    assert "DOCKER_RT_ACR_ACCESS_KEY_SECRET" in hint
-    # 顺带把"你还有个变量是错的"也带上
-    assert "did you mean" in hint or "unrecognised" in hint
 
 
 # --------------------------------------------------------------------------

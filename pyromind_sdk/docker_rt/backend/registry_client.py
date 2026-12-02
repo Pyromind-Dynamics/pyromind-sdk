@@ -13,9 +13,9 @@ moved out of it: kaniko always builds with ``--no-push`` and writes
 ``/workspace/docker_images/<tag>.tar``; this module pushes that archive from the
 daemon, after the sandbox is gone.
 
-Credentials come from ``DOCKER_RT_REGISTRY_USERNAME`` / ``..._PASSWORD`` only
-(see :func:`registry_push._credentials_from_env`). They are never written to a
-file, never passed to a sandbox, and never logged.
+Credentials are supplied by the caller. The push endpoint reads them from the
+Docker CLI config file (``~/.docker/config.json``, via :mod:`docker_config`);
+this module never reads the environment or a credential file itself.
 """
 
 from __future__ import annotations
@@ -553,9 +553,10 @@ def push_archive(
     dropped with this frame.
     """
     if not username or not password:
+        host, _repo, _tag = parse_destination(destination)
         raise PushError(
-            "no push credentials: set DOCKER_RT_REGISTRY_USERNAME and "
-            "DOCKER_RT_REGISTRY_PASSWORD (there is no config-file fallback)"
+            f"not logged in to {host}: run 'docker login {host}' so the Docker "
+            "CLI writes credentials to ~/.docker/config.json"
         )
     path = Path(archive_path)
     if not path.is_file():

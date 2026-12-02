@@ -1,7 +1,8 @@
-"""``POST /images/{name}/push`` — the only place a push credential is used."""
+"""``POST /images/{name}/push`` — credentials come from the Docker config file."""
 
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 from typing import Any
@@ -9,15 +10,32 @@ from typing import Any
 import pytest
 
 
+def _write_docker_config(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    auths: dict[str, tuple[str, str]],
+) -> Path:
+    root = tmp_path / "docker-config"
+    root.mkdir(exist_ok=True)
+    payload = {
+        "auths": {
+            host: {"auth": base64.b64encode(f"{user}:{password}".encode()).decode()}
+            for host, (user, password) in auths.items()
+        }
+    }
+    (root / "config.json").write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setenv("DOCKER_CONFIG", str(root))
+    return root
+
+
 @pytest.mark.asyncio
 async def test_push_without_credentials_returns_a_clear_400(
-    aiohttp_client, monkeypatch: pytest.MonkeyPatch
+    aiohttp_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """No env credentials means no push, and the message names both variables."""
+    """No login for the target registry means no push."""
     from ..aio_server import create_aio_app
 
-    monkeypatch.delenv("DOCKER_RT_REGISTRY_USERNAME", raising=False)
-    monkeypatch.delenv("DOCKER_RT_REGISTRY_PASSWORD", raising=False)
+    _write_docker_config(monkeypatch, tmp_path, {})
 
     app = create_aio_app(run_reconcile=False)
     client = await aiohttp_client(app)
@@ -26,27 +44,28 @@ async def test_push_without_credentials_returns_a_clear_400(
     assert resp.status == 400
     body = await resp.json()
     message = body.get("message") or body.get("error") or ""
-    assert "DOCKER_RT_REGISTRY_USERNAME" in message
-    assert "DOCKER_RT_REGISTRY_PASSWORD" in message
-    # And it must not hint at a config file that no longer exists.
-    assert "DOCKERCONFIG" not in message
+    assert "not logged in to docker.io" in message
+    assert "docker login docker.io" in message
+    assert "DOCKER_RT_REGISTRY_USERNAME" not in message
 
 
 @pytest.mark.asyncio
 async def test_push_streams_progress_and_ignores_the_client_auth_header(
     aiohttp_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """``X-Registry-Auth`` is deliberately ignored.
+    """Credentials are read from the Docker config for the target host.
 
-    Docker's contract is that the *client* reads its own ``~/.docker/config.json``
-    and ships it in that header. Honouring it would make the credential implicit
-    and machine-dependent — exactly what this fix removes.
+    ``X-Registry-Auth`` is ignored: docker-rt reads the same file the CLI wrote
+    at login time, so a header cannot override the logged-in identity.
     """
     from ..aio_server import create_aio_app
     from ..backend import registry_client
 
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_USERNAME", "daemon-user")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_PASSWORD", "daemon-pat")
+    _write_docker_config(
+        monkeypatch,
+        tmp_path,
+        {"https://index.docker.io/v1/": ("daemon-user", "daemon-pat")},
+    )
 
     seen: dict[str, Any] = {}
 
@@ -115,8 +134,11 @@ async def test_push_streams_download_and_upload_progress(
     from ..aio_server import create_aio_app
     from ..backend import registry_client
 
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_USERNAME", "daemon-user")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_PASSWORD", "daemon-pat")
+    _write_docker_config(
+        monkeypatch,
+        tmp_path,
+        {"https://index.docker.io/v1/": ("daemon-user", "daemon-pat")},
+    )
 
     def fake_locate(destination: str, *, images_dir: str, progress=None):
         assert progress is not None
@@ -163,8 +185,11 @@ async def test_push_short_name_uses_the_index_tag_as_destination(
     from ..aio_server import create_aio_app
     from ..backend import context_staging, registry_client
 
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_USERNAME", "daemon-user")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_PASSWORD", "daemon-pat")
+    _write_docker_config(
+        monkeypatch,
+        tmp_path,
+        {"https://index.docker.io/v1/": ("daemon-user", "daemon-pat")},
+    )
     monkeypatch.setattr(
         context_staging,
         "lookup_image_archive",

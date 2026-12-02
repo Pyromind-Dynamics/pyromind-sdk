@@ -263,16 +263,11 @@ def _auth_field(username: str, password: str) -> str:
 
 
 def _credentials_from_env() -> tuple[str, str]:
-    """The **only** credential source: explicit environment variables.
+    """Legacy env accessor for the ACR repository helper below.
 
-    There is deliberately no ``config.json`` reader and no well-known default
-    path. Reading the daemon host's docker config made the credential implicit —
-    a deployment could "happen to work" because somebody once ran
-    ``docker login`` on that machine, and nobody could tell where the credential
-    came from. ``DOCKER_RT_REGISTRY_DOCKERCONFIG`` is gone for the same reason.
-
-    These values never leave this process: they are not written to a file, not
-    passed to a sandbox, and not embedded in a build script.
+    ``docker push`` no longer uses it: push credentials come from the Docker CLI
+    config file via :mod:`docker_config`. This remains only for callers of the
+    legacy ACR repository-creation helper.
     """
     return (
         _env("DOCKER_RT_REGISTRY_USERNAME"),
