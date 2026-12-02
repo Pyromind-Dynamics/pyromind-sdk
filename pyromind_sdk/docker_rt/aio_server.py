@@ -3339,6 +3339,8 @@ def _image_meta_for(tag: str) -> dict[str, Any]:
                 "size": size,
                 "created": meta.get("created"),
                 "config_digest": str(meta.get("config_digest") or ""),
+                "digest": str(meta.get("digest") or ""),
+                "archive": str(meta.get("archive") or ""),
             }
     except Exception:  # noqa: BLE001 - absence of a cache is not an error
         pass
@@ -3351,6 +3353,8 @@ def _image_meta_for(tag: str) -> dict[str, Any]:
             "size": int(entry.get("size") or 0),
             "created": entry.get("created"),
             "config_digest": str(entry.get("config_digest") or ""),
+            "digest": str(entry.get("digest") or ""),
+            "archive": str(entry.get("archive") or ""),
         }
     return {}
 
@@ -3411,6 +3415,47 @@ def _image_config_digests() -> dict[str, str]:
     except Exception:  # noqa: BLE001
         pass
     return out
+
+
+async def _resolve_known_image(request: web.Request, ref: str) -> str | None:
+    """名字 / 短 ID / 完整 ID → 已知镜像名；找不到返回 ``None``。"""
+    store: ContainerStore = request.app["store"]
+    default = request.app["default_image"]
+    names = {default} | store.known_images()
+    lookup = store.resolve_image(ref) or ref
+    digests = (
+        await asyncio.to_thread(_image_config_digests)
+        if _looks_like_image_id(lookup)
+        else None
+    )
+    resolved = images_mod.resolve_image_name(lookup, names, config_digests=digests)
+    if resolved is None:
+        # 守护进程重启后内存 store 是空的，但归档仍在本地缓存/索引里。
+        for loader in (_local_cache_images, _image_index_tags):
+            try:
+                names |= set(await asyncio.to_thread(loader))
+            except Exception:  # noqa: BLE001 - absence of storage is not a 500
+                pass
+        resolved = images_mod.resolve_image_name(
+            lookup, names, config_digests=digests
+        )
+    return resolved
+
+
+def _image_entry_for_tag(tag: str) -> dict[str, Any] | None:
+    """tag 对应的归档条目（本地缓存优先，workspace 索引兜底）。"""
+    meta = _image_meta_for(tag)
+    archive = str(meta.get("archive") or "")
+    if not archive:
+        return None
+    return {
+        "tag": tag,
+        "archive": archive,
+        "digest": str(meta.get("digest") or ""),
+        "config_digest": str(meta.get("config_digest") or ""),
+        "size": int(meta.get("size") or 0),
+        "created": meta.get("created"),
+    }
 
 
 def _drop_image_files(
@@ -3558,33 +3603,11 @@ async def list_images(request: web.Request) -> web.Response:
 
 async def inspect_image(request: web.Request) -> web.Response:
     """GET /images/{name}/json — required by docker-py ``images.list()``."""
-    store: ContainerStore = request.app["store"]
-    default = request.app["default_image"]
-    names = {default} | store.known_images()
     ref = request.match_info["name"]
     # A build alias (short tag) must resolve to the real registry tag: the
     # image id is derived from the name, so answering under the alias would
     # invent a second id for the same image.
-    lookup = store.resolve_image(ref) or ref
-    digests = (
-        await asyncio.to_thread(_image_config_digests)
-        if _looks_like_image_id(lookup)
-        else None
-    )
-    resolved = images_mod.resolve_image_name(lookup, names, config_digests=digests)
-    if resolved is None:
-        # The image may only exist as an archive (the daemon restarted since it
-        # was built), so `docker images` lists it while the in-memory store no
-        # longer knows it. Resolve against the same local-cache + index sources
-        # the listing uses.
-        for loader in (_local_cache_images, _image_index_tags):
-            try:
-                names |= set(await asyncio.to_thread(loader))
-            except Exception:  # noqa: BLE001 - absence of storage is not a 500
-                pass
-        resolved = images_mod.resolve_image_name(
-            lookup, names, config_digests=digests
-        )
+    resolved = await _resolve_known_image(request, ref)
     if resolved is None:
         return _err(404, f"No such image: {ref}")
     from .backend import image_meta
@@ -3798,31 +3821,73 @@ async def push_image(request: web.Request) -> web.StreamResponse:
     return resp
 
 
+async def tag_image(request: web.Request) -> web.Response:
+    """POST /images/{name}/tag — ``docker tag``；只记录名字，不复制归档。"""
+    from .backend import context_staging
+
+    store: ContainerStore = request.app["store"]
+    ref = request.match_info["name"]
+    q = request.rel_url.query
+    target, error = images_mod.parse_target_reference(
+        q.get("repo") or q.get("repository") or "",
+        q.get("tag") or "",
+    )
+    if target is None:
+        return _err(400, error or "invalid reference format")
+
+    resolved = await _resolve_known_image(request, ref)
+    if resolved is None:
+        return _err(404, f"No such image: {ref}")
+    if context_staging.tags_equivalent(resolved, target):
+        # Docker treats re-tagging to the same reference as a no-op.
+        return _empty(201)
+
+    entry = await asyncio.to_thread(_image_entry_for_tag, resolved)
+    if entry is not None:
+        try:
+            await asyncio.to_thread(
+                context_staging.add_image_tag,
+                source_entry=entry,
+                target_tag=target,
+            )
+        except Exception:  # noqa: BLE001 - 对外只给通用文案
+            logger.exception(
+                "docker tag could not record %s -> %s", resolved, target
+            )
+            return _err(500, "could not record the image tag")
+        try:
+            await asyncio.to_thread(
+                context_staging.append_image_meta_tags,
+                archive=str(entry.get("archive") or ""),
+                tags=[target],
+                entry=entry,
+            )
+        except Exception:  # noqa: BLE001 - index 已经记录成功，侧车只影响重建
+            logger.warning(
+                "docker tag recorded in the index but not the meta sidecar: "
+                "%s -> %s",
+                resolved,
+                target,
+                exc_info=True,
+            )
+
+    store.register_image(target)
+    await _events(request).emit(
+        type="image",
+        action="tag",
+        actor_id=target,
+        attributes={"name": target},
+    )
+    return _empty(201)
+
+
 async def delete_image(request: web.Request) -> web.Response:
     """DELETE /images/{name} — stub remove for docker-py / SWE-bench cleanup."""
     store: ContainerStore = request.app["store"]
-    default = request.app["default_image"]
-    local_cache = await asyncio.to_thread(_local_cache_images)
-    names = {default} | store.known_images() | set(local_cache)
     ref = request.match_info["name"]
     # Resolve build aliases to the real registry tag first, so rmi removes the
     # archive/index entry instead of a shortcut that owns no bytes.
-    lookup = store.resolve_image(ref) or ref
-    digests = (
-        await asyncio.to_thread(_image_config_digests)
-        if _looks_like_image_id(lookup)
-        else None
-    )
-    resolved = images_mod.resolve_image_name(lookup, names, config_digests=digests)
-    if resolved is None:
-        index_names: set[str] = set()
-        try:
-            index_names = await asyncio.to_thread(_image_index_tags)
-        except Exception:  # noqa: BLE001 - absence of storage is not a 500
-            pass
-        resolved = images_mod.resolve_image_name(
-            lookup, names | index_names, config_digests=digests
-        )
+    resolved = await _resolve_known_image(request, ref)
     if resolved is None:
         # Idempotent: missing image is fine for cleanup (force=True callers).
         force = request.rel_url.query.get("force", "false").lower() in {
@@ -3834,6 +3899,7 @@ async def delete_image(request: web.Request) -> web.Response:
             return _json([])
         return _err(404, f"No such image: {ref}")
 
+    local_cache = await asyncio.to_thread(_local_cache_images)
     from .backend import context_staging, kaniko
 
     store.unregister_image(resolved)
@@ -6415,12 +6481,20 @@ async def resize_container(request: web.Request) -> web.Response:
 async def build_image(request: web.Request) -> web.StreamResponse:
     """POST /build — stream Docker-style progress; build in a k8s sandbox."""
     from .backend.build_sandbox import build_in_sandbox
-    from .backend.buildkit import parse_buildargs_query, parse_labels_query
+    from .backend.buildkit import (
+        BUILD_TAG_REQUIRED_MESSAGE,
+        parse_buildargs_query,
+        parse_labels_query,
+    )
 
     store: ContainerStore = request.app["store"]
     namespace = request.app.get("namespace") or DEFAULT_NAMESPACE
     q = request.rel_url.query
-    tags = list(q.getall("t") or [])
+    tags = [t.strip() for t in q.getall("t", []) if (t or "").strip()]
+    if not tags:
+        # 在读取 context 之前失败：没有任何 tag 的构建必然被拒绝，没必要先收完
+        # 一个可能几百 MB 的 tar。CLI 路径已由 wrapper 预检拦住，这里兜底所有客户端。
+        return _err(400, BUILD_TAG_REQUIRED_MESSAGE)
     dockerfile = q.get("dockerfile") or "Dockerfile"
     buildargs = parse_buildargs_query(q.get("buildargs"))
     labels = parse_labels_query(q.get("labels"))
@@ -6692,6 +6766,7 @@ def _add_routes(app: web.Application) -> None:
     _add_route(app, "DELETE", "/images/{name:.+}", delete_image)
     _add_route(app, "POST", "/images/create", create_image)
     _add_route(app, "POST", "/images/{name:.+}/push", push_image)
+    _add_route(app, "POST", "/images/{name:.+}/tag", tag_image)
     _add_route(app, "POST", "/build", build_image)
     _add_route(app, "GET", "/volumes", list_volumes)
     _add_route(app, "POST", "/volumes/create", create_volume)

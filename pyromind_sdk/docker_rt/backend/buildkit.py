@@ -25,6 +25,18 @@ _TAG_SAFE = re.compile(r"[^a-zA-Z0-9._/:@-]+")
 
 _TRUTHY = {"1", "true", "yes", "on"}
 
+# docker build 缺少 -t 时的统一文案（daemon 与 CLI wrapper 共用）。
+# 多行而不是单行：标准镜像名的四段含义需要逐行解释，压成一行后基本读不懂。
+BUILD_TAG_REQUIRED_MESSAGE = (
+    "at least one image tag (-t) is required.\n"
+    "Use: docker build -t <registry>/<namespace>/<image>:<tag> .\n"
+    "Example: docker.io/namespace_1/sandbox_example:test-01\n"
+    "  docker.io=registry (the final repository to push to)\n"
+    "  namespace_1=namespace (repository namespace)\n"
+    "  sandbox_example=image name\n"
+    "  test-01=tag"
+)
+
 # --------------------------------------------------------------------------
 # 仓库名规范化（上海 ACR 的规则比通用 Docker 规则严）
 # --------------------------------------------------------------------------

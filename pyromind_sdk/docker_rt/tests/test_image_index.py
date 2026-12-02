@@ -375,3 +375,162 @@ def test_write_meta_without_a_cluster_uses_the_default(
 
     assert seen["cluster"] == "us-west-1#pre"
     assert cs.image_meta_object_name("docker.io/ns/app:1") in storage.objects
+
+
+def test_add_image_tag_keeps_sibling_tags_on_the_same_archive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    storage = _Storage()
+    _wire(monkeypatch, storage)
+    cs.write_image_index([], complete=True)
+    cs.upsert_image_index(
+        tags=["docker.io/ns/app:1"], archive="docker_images/app.tar", size=10, created=5
+    )
+
+    entry = cs.lookup_image_archive("docker.io/ns/app:1")
+    assert entry is not None
+    cs.add_image_tag(source_entry=entry, target_tag="docker.io/ns/app:2")
+
+    doc = cs.read_image_index()
+    assert doc is not None
+    assert [item["tag"] for item in doc["images"]] == [
+        "docker.io/ns/app:1",
+        "docker.io/ns/app:2",
+    ]
+    assert doc["complete"] is True
+
+
+def test_add_image_tag_moves_an_existing_target_but_keeps_other_tags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    storage = _Storage()
+    _wire(monkeypatch, storage)
+    cs.upsert_image_index(
+        tags=["docker.io/ns/a:1"], archive="docker_images/a.tar", size=10
+    )
+    cs.upsert_image_index(
+        tags=["docker.io/ns/b:1", "docker.io/ns/b:keep"],
+        archive="docker_images/b.tar",
+        size=20,
+    )
+
+    entry = cs.lookup_image_archive("docker.io/ns/a:1")
+    assert entry is not None
+    cs.add_image_tag(source_entry=entry, target_tag="docker.io/ns/b:1")
+
+    doc = cs.read_image_index()
+    assert doc is not None
+    by_tag = {item["tag"]: item for item in doc["images"]}
+    assert by_tag["docker.io/ns/b:1"]["archive"] == "docker_images/a.tar"
+    assert by_tag["docker.io/ns/b:keep"]["archive"] == "docker_images/b.tar"
+    assert by_tag["docker.io/ns/a:1"]["archive"] == "docker_images/a.tar"
+
+
+def test_add_image_tag_without_an_index_marks_it_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    storage = _Storage()
+    _wire(monkeypatch, storage)
+    entry = {
+        "tag": "src:1",
+        "archive": "docker_images/src.tar",
+        "digest": "sha256:d",
+        "config_digest": "sha256:c",
+        "size": 3,
+        "created": 4,
+    }
+
+    cs.add_image_tag(source_entry=entry, target_tag="dst:1")
+
+    doc = cs.read_image_index()
+    assert doc is not None
+    assert doc["complete"] is False
+    assert [item["tag"] for item in doc["images"]] == ["dst:1"]
+    assert doc["images"][0]["archive"] == "docker_images/src.tar"
+
+
+def test_rebuilding_an_archive_keeps_tags_added_by_docker_tag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    storage = _Storage()
+    _wire(monkeypatch, storage)
+    cs.upsert_image_index(
+        tags=["docker.io/ns/app:1"], archive="docker_images/app.tar", size=10, created=5
+    )
+    entry = cs.lookup_image_archive("docker.io/ns/app:1")
+    assert entry is not None
+    cs.add_image_tag(source_entry=entry, target_tag="docker.io/ns/app:2")
+
+    cs.upsert_image_index(
+        tags=["docker.io/ns/app:1"],
+        archive="docker_images/app.tar",
+        digest="sha256:new",
+        size=20,
+        created=99,
+    )
+
+    doc = cs.read_image_index()
+    assert doc is not None
+    by_tag = {item["tag"]: item for item in doc["images"]}
+    assert set(by_tag) == {"docker.io/ns/app:1", "docker.io/ns/app:2"}
+    assert by_tag["docker.io/ns/app:2"]["digest"] == "sha256:new"
+    assert by_tag["docker.io/ns/app:2"]["size"] == 20
+    assert by_tag["docker.io/ns/app:2"]["created"] == 99
+
+
+def test_append_image_meta_tags_merges_without_losing_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    storage = _Storage(
+        {
+            "docker_images/app.tar.meta.json": json.dumps(
+                {
+                    "tags": ["docker.io/ns/app:1"],
+                    "digest": "sha256:old",
+                    "config_digest": "sha256:cfg",
+                    "size": 7,
+                    "created": 2,
+                }
+            ).encode()
+        }
+    )
+    _wire(monkeypatch, storage)
+
+    cs.append_image_meta_tags(
+        archive="docker_images/app.tar",
+        tags=["docker.io/ns/app:2"],
+        entry={"digest": "sha256:new", "size": 99, "created": 9},
+    )
+
+    meta = json.loads(storage.objects["docker_images/app.tar.meta.json"])
+    assert meta["tags"] == ["docker.io/ns/app:1", "docker.io/ns/app:2"]
+    assert meta["digest"] == "sha256:old"
+    assert meta["size"] == 7
+    assert meta["created"] == 2
+    assert meta["archive"] == "docker_images/app.tar"
+
+
+def test_append_image_meta_tags_recreates_a_missing_sidecar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    storage = _Storage()
+    _wire(monkeypatch, storage)
+
+    cs.append_image_meta_tags(
+        archive="docker_images/app.tar",
+        tags=["ns/app:2"],
+        entry={
+            "digest": "sha256:d",
+            "config_digest": "sha256:c",
+            "size": 9,
+            "created": 3,
+        },
+    )
+
+    meta = json.loads(storage.objects["docker_images/app.tar.meta.json"])
+    assert meta["tags"] == ["ns/app:2"]
+    assert meta["digest"] == "sha256:d"
+    assert meta["config_digest"] == "sha256:c"
+    assert meta["size"] == 9
+    assert meta["created"] == 3
+    assert meta["archive"] == "docker_images/app.tar"

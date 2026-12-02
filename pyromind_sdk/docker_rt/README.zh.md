@@ -80,7 +80,7 @@ PyroMind 后端（默认后端）没有 Kubernetes API 端口转发端点，因�
 | `docker network` | CLI 包装器**拦截全部子命令**，提示用 `-p` 或 Pod IP 互连。底层 API 仅保留给 docker-py 等直接调用方。 |
 | `docker buildx` | CLI 包装器**拦截全部子命令**（含 `ls` / `create`），提示改用 `docker build`。 |
 | BuildKit | `docker build` 强制 `DOCKER_BUILDKIT=0`，走经典构建器路径。 |
-| 其他未实现的 Docker 命令 | `docker commit`、`docker push`、`docker tag`、`docker save`、`docker load`、`docker pause`、`docker top`、`docker stats`、`docker diff`、`docker system df`、`docker login`、`docker swarm` 等没有对应的 Engine API 路由，返回 404。 |
+| 其他未实现的 Docker 命令 | `docker commit`、`docker save`、`docker load`、`docker pause`、`docker top`、`docker stats`、`docker diff`、`docker system df`、`docker login`、`docker swarm` 等没有对应的 Engine API 路由，返回 404。 |
 
 此外不支持：UDP 端口映射、特权容器执行、Docker detach-key 处理，以及 `inspect` 中的进程 ID。
 
@@ -109,6 +109,27 @@ PyroMind 后端（默认后端）没有 Kubernetes API 端口转发端点，因�
 ```
 
 构建上下文会**自动**送达 Sandbox，不需要任何配置。当 docker-rt 自身运行在集群内时——从 JupyterLab Web 终端启动即属于此种情况——daemon 与构建 Sandbox 挂载着同一个共享 workspace 文件系统，上下文会被直接解包到该文件系统，kaniko 从这个目录构建：不上传、Sandbox 内也不再复制（daemon 日志显示 `Unpacking the build context into … (shared workspace filesystem — no upload)`）。其他环境（本机、普通 SSH 会话）保持原来的存储上传路径不变。
+
+`-t` 必填。缺少时立即失败——CLI wrapper 在上传 context 之前拦截，daemon 对其余客户端兜底：
+
+```text
+docker.io/namespace_1/sandbox_example:test-01
+  docker.io=registry（最终推送的仓库地址）
+  namespace_1=namespace（仓库命名空间）
+  sandbox_example=镜像名称
+  test-01=tag
+```
+
+### 给镜像打标签
+
+`docker tag <source> <target>` 只是给已有镜像增加一个名字，不复制归档、也不推送。source 必须已存在（构建过、pull 过或能列出）；target 未写 tag 时补 `:latest`。标签会写入 workspace 镜像索引和归档侧车，daemon 重启或索引重建后仍然保留。要让新名字可被集群拉取，需要再推送：
+
+```bash
+docker tag myapp:dev docker.io/namespace_1/sandbox_example:test-01
+docker push docker.io/namespace_1/sandbox_example:test-01
+```
+
+仓库名必须小写、tag 必须符合 Docker 字符规则；非法 target 返回 400，source 不存在返回 404 `No such image`。
 
 ### 推送到镜像仓库
 

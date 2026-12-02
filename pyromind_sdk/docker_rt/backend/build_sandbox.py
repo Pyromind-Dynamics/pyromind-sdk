@@ -521,7 +521,7 @@ def build_prerequisites_error(
         )
 
     if not tags:
-        problems.append("at least one image tag (-t) is required")
+        problems.append(buildkit.BUILD_TAG_REQUIRED_MESSAGE)
 
     if push is None:
         push = buildkit.build_push_enabled()
@@ -1575,7 +1575,7 @@ async def _build_once(
     """
     from .runtime import start_kube_environment
 
-    tags = [t for t in (tags or []) if (t or "").strip()] or ["docker-rt-build:latest"]
+    tags = [t for t in (tags or []) if (t or "").strip()]
     push = buildkit.build_push_enabled()
 
     problem = build_prerequisites_error(tags, push=push)

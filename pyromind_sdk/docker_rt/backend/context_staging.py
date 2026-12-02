@@ -657,6 +657,60 @@ def write_image_meta(
     )
 
 
+def append_image_meta_tags(
+    *,
+    archive: str,
+    tags: list[str],
+    entry: dict[str, Any] | None = None,
+    cluster: str | None = None,
+) -> bool:
+    """把新 tag 并进某个归档的 ``<archive>.meta.json`` 侧车。
+
+    索引只是缓存：index.json 丢失或重建时，扫描会按侧车的 tags 恢复条目。
+    ``docker tag`` 不复制归档，所以新 tag 只能记在这里和 index.json 中。
+    读取失败按“侧车缺失”处理并用调用方给的 ``entry`` 重建；写入异常向上抛。
+    """
+    key = f"{archive}{IMAGE_META_SUFFIX}"
+    storage, bucket = connect_storage(
+        cluster if cluster is not None else storage_cluster()
+    )
+    payload: dict[str, Any] = {}
+    try:
+        raw = _read_object_bytes(storage, bucket, key)
+        doc = json.loads(raw.decode("utf-8") or "{}")
+        if isinstance(doc, dict):
+            payload = doc
+    except FileNotFoundError:
+        payload = {}
+    except Exception as exc:  # noqa: BLE001 - 读失败按缺失处理，写入仍需继续
+        logger.warning("could not read image meta %s: %s", key, exc)
+        payload = {}
+
+    current = [str(t) for t in payload.get("tags") or [] if t]
+    for tag in tags:
+        if not tag:
+            continue
+        if any(tags_equivalent(tag, existing) for existing in current):
+            continue
+        current.append(tag)
+    payload["tags"] = current
+    if entry:
+        for field in ("digest", "config_digest", "size", "created"):
+            if field not in payload and entry.get(field) is not None:
+                payload[field] = entry[field]
+    payload.setdefault("archive", archive)
+
+    from . import workspace_storage
+
+    workspace_storage.upload_bytes(
+        storage,
+        bucket,
+        key,
+        json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+    )
+    return True
+
+
 def _read_object_bytes(
     storage: Any, bucket: str, name: str, *, size: int | None = None
 ) -> bytes:
@@ -1091,16 +1145,67 @@ def upsert_image_index(
     with _INDEX_LOCK:
         doc = read_image_index(cluster)
         wanted_set = set(wanted)
-        images = [
-            item
-            for item in (doc or {}).get("images") or []
-            if str(item.get("archive")) != archive
-            and str(item.get("tag")) not in wanted_set
-        ]
+        size_int = int(size or 0)
+        images: list[dict[str, Any]] = []
+        for item in (doc or {}).get("images") or []:
+            item_tag = str(item.get("tag") or "")
+            if item_tag in wanted_set:
+                continue
+            if str(item.get("archive")) == archive:
+                # 同一归档被重新构建：不能把 docker tag 出来的别名一起删掉，
+                # 保留这些 tag，并把元数据刷新成本次构建的结果。
+                refreshed = dict(item)
+                refreshed.update(
+                    {
+                        "digest": digest or str(item.get("digest") or ""),
+                        "config_digest": config_digest
+                        or str(item.get("config_digest") or ""),
+                        "size": size_int or int(item.get("size") or 0),
+                        "size_human": human_size(
+                            size_int or int(item.get("size") or 0)
+                        ),
+                        "created": stamp,
+                    }
+                )
+                images.append(refreshed)
+                continue
+            images.append(item)
         images.extend(entries)
         images.sort(key=lambda item: str(item.get("tag") or ""))
         complete = bool(doc.get("complete", True)) if doc is not None else False
         return _write_image_index(images, complete=complete, cluster=cluster)
+
+
+def add_image_tag(
+    *,
+    source_entry: dict[str, Any],
+    target_tag: str,
+    cluster: str | None = None,
+) -> dict[str, Any]:
+    """给一个已有归档在 index.json 里增加 tag（``docker tag``）。
+
+    不能复用 :func:`upsert_image_index`：它按 archive 删除旧条目，会把同一个
+    归档上的其它 tag 一起清掉。这里只移除与目标 tag 等价的旧条目（原生
+    “移动 tag”语义），复制源条目并只改 tag。
+    """
+    entry = dict(source_entry)
+    entry["tag"] = target_tag
+    entry["size"] = int(entry.get("size") or 0)
+    entry["size_human"] = human_size(entry["size"])
+
+    wanted = _tag_variants(target_tag)
+    with _INDEX_LOCK:
+        doc = read_image_index(cluster)
+        images = [
+            item
+            for item in (doc or {}).get("images") or []
+            if not (_tag_variants(str(item.get("tag") or "")) & wanted)
+        ]
+        images.append(entry)
+        images.sort(key=lambda item: str(item.get("tag") or ""))
+        complete = bool(doc.get("complete", True)) if doc is not None else False
+        _write_image_index(images, complete=complete, cluster=cluster)
+    return entry
 
 
 def list_workspace_images(

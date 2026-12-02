@@ -4111,3 +4111,38 @@ async def test_build_without_push_ignores_an_unresolvable_push_prefix(
 
     assert not [event for event in events if event.get("error")], events
     assert any(event.get("docker_rt") for event in events)
+
+
+def test_prerequisites_error_requires_at_least_one_tag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ..backend.build_sandbox import build_prerequisites_error
+
+    _clear(monkeypatch)
+    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:v1-debug")
+
+    message = build_prerequisites_error([])
+
+    assert message
+    assert "at least one image tag (-t) is required" in message
+    assert "docker.io/namespace_1/sandbox_example:test-01" in message
+
+
+@pytest.mark.asyncio
+async def test_build_without_a_tag_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ..backend import build_sandbox
+
+    _clear(monkeypatch)
+    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:v1-debug")
+
+    events = await _collect(
+        build_sandbox.build_in_sandbox(
+            tar_bytes=_context_tar(), tags=[""], namespace="ns"
+        )
+    )
+
+    assert events
+    first = events[0]
+    assert first["error"] == first["errorDetail"]["message"]
+    assert "at least one image tag (-t) is required" in first["error"]
+    assert "docker-rt-build:latest" not in str(events)

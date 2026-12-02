@@ -80,7 +80,7 @@ These are unimplemented. docker-rt never succeeds silently — the CLI wrapper e
 | `docker network` | The CLI wrapper **blocks every subcommand**, pointing at `-p` or Pod IPs. The underlying API remains for direct callers such as docker-py. |
 | `docker buildx` | The CLI wrapper **blocks every subcommand** (including `ls` / `create`); it points at `docker build`. |
 | BuildKit | `docker build` forces `DOCKER_BUILDKIT=0` and uses the classic builder path. |
-| Other Docker commands | `docker commit`, `docker push`, `docker tag`, `docker save`, `docker load`, `docker pause`, `docker top`, `docker stats`, `docker diff`, `docker system df`, `docker login`, `docker swarm` and similar commands have no Engine API route and return 404. |
+| Other Docker commands | `docker commit`, `docker save`, `docker load`, `docker pause`, `docker top`, `docker stats`, `docker diff`, `docker system df`, `docker login`, `docker swarm` and similar commands have no Engine API route and return 404. |
 
 Also unavailable: UDP publishing, privileged execution, Docker detach-key handling, and process IDs in `inspect`.
 
@@ -109,6 +109,27 @@ The build uses Storage as temporary file storage; the final result is stored at:
 ```
 
 The build context reaches the sandbox automatically, with nothing to configure. When docker-rt itself runs inside the cluster — started from a JupyterLab web terminal is the recognised case — the daemon and the sandbox share the same workspace filesystem, so the context is unpacked straight onto it and kaniko builds from that directory: nothing is uploaded, nothing is copied inside the sandbox (the daemon log says `Unpacking the build context into … (shared workspace filesystem — no upload)`). Every other environment (your laptop, a plain SSH session) keeps the workspace-storage upload exactly as before.
+
+`-t` is required. A build without it fails immediately — the CLI wrapper rejects it before the context is uploaded, and the daemon rejects any other client:
+
+```text
+docker.io/namespace_1/sandbox_example:test-01
+  docker.io=registry (the final repository to push to)
+  namespace_1=namespace (repository namespace)
+  sandbox_example=image name
+  test-01=tag
+```
+
+### Tag an image
+
+`docker tag <source> <target>` adds a name to an existing image; it does not copy the archive and does not push. The source must already be known (built, pulled, or listed), and the target defaults to `:latest` when no tag is given. The tag is recorded in the workspace image index and its metadata sidecar, so it survives a daemon restart or an index rebuild. Push the new name to make it pullable:
+
+```bash
+docker tag myapp:dev docker.io/namespace_1/sandbox_example:test-01
+docker push docker.io/namespace_1/sandbox_example:test-01
+```
+
+Repository names must be lowercase and tags must follow Docker's character rules; an invalid target returns 400, and an unknown source returns 404 `No such image`.
 
 ### Push to a registry
 
