@@ -7,6 +7,7 @@ This module provides a client for managing sandboxes via the PyroMind API.
 import os
 import time
 import traceback
+import logging
 from typing import (
     Any,
     Dict,
@@ -35,6 +36,14 @@ from ..exec_stream import (
     fetch_exec_stream_token,
     iter_exec_stream,
 )
+from ..rift.config import load_rift_config
+from ..rift.exec_stream import (
+    RiftExecAuthRejected,
+    RiftExecUnavailable,
+    iter_rift_exec,
+)
+
+logger = logging.getLogger("pyromind_sdk.client.exec")
 
 _DEFAULT_EXEC_TIMEOUT_S = 600
 # Server-side cap of GET /sandboxes/internal_ips (see list_aux's[:200] rule).
@@ -74,6 +83,39 @@ class SandboxClient(PyroMindClient):
     Provides methods for creating, listing, getting, deleting sandboxes,
     executing actions, and managing VNC connections.
     """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # sandbox_id -> SandboxResponse；只为取 rift_enabled/rift_password，
+        # 鉴权失败时作废重取。
+        self._rift_detail_cache: Dict[str, SandboxResponse] = {}
+
+    def _rift_exec_target(
+        self, sandbox_id: str, rift_gateway: str
+    ) -> tuple[Optional[tuple[Any, str]], str]:
+        """解析 rift 执行目标；返回 ``((cfg, password), "")`` 或 ``(None, reason)``。
+
+        任何拿不到凭据/网关的情况都不报错：exec 默认走 rift，但老沙箱与
+        未配置网关的集群按 legacy 静默回退 middleware。
+        """
+        if not rift_gateway:
+            return None, "gateway_not_configured"
+        try:
+            detail = self._rift_detail_cache.get(sandbox_id)
+            if detail is None:
+                detail = self.get_sandbox(sandbox_id)
+                self._rift_detail_cache[sandbox_id] = detail
+        except Exception as exc:  # noqa: BLE001 - 回退 middleware 即可
+            return None, f"credential_lookup_failed: {type(exc).__name__}"
+        if getattr(detail, "rift_enabled", None) is False:
+            return None, "legacy_sandbox"
+        password = str(getattr(detail, "rift_password", "") or "").strip()
+        if not password:
+            return None, "no_rift_credential"
+        cfg = load_rift_config(rift_gateway, use_env_override=False)
+        if not cfg.gateway:
+            return None, "gateway_not_configured"
+        return (cfg, password), ""
 
     def _convert_sandbox_data(self, sandbox_data: dict, default_id: str = "") -> dict:
         """
@@ -115,6 +157,8 @@ class SandboxClient(PyroMindClient):
             "port_mappings": sandbox_data.get("port_mappings"),
             "uid": sandbox_data.get("uid"),
             "mount_public_dir": sandbox_data.get("mount_public_dir"),
+            "rift_password": sandbox_data.get("rift_password"),
+            "rift_enabled": sandbox_data.get("rift_enabled"),
         }
         
         # Convert screen_size to screen_resolution if present
@@ -490,6 +534,8 @@ class SandboxClient(PyroMindClient):
         stdout_chunks: List[str] = []
         stderr_chunks: List[str] = []
         returncode = -1
+        channel = "middleware"
+        fallback_reason = ""
         effective_timeout = (
             request.timeout
             if request.timeout is not None
@@ -512,12 +558,16 @@ class SandboxClient(PyroMindClient):
                     if chunk.returncode is not None
                     else -1
                 )
+                channel = chunk.channel or "middleware"
+                fallback_reason = chunk.fallback_reason or ""
 
         return SandboxExecResponse(
             output="".join(stdout_chunks),
             stderr="".join(stderr_chunks),
             returncode=returncode,
             exception_info="",
+            channel=channel,
+            fallback_reason=fallback_reason,
         )
 
     def exec_command_stream(
@@ -527,8 +577,15 @@ class SandboxClient(PyroMindClient):
         cwd: str = "",
         timeout: Optional[int] = None,
         tty: bool = False,
+        *,
+        use_rift: bool = True,
     ) -> Iterator[SandboxExecStreamChunk]:
         """Execute a command and yield stdout/stderr chunks as they arrive.
+
+        默认走 rift-gateway（per-sandbox 密码 WS 隧道）；exec 请求发出前的任何
+        失败（网关未配置、老沙箱无凭据、传输不可达、密码被拒）都静默回退
+        middleware exec-stream，并打一行脱敏 WARNING。已经发出请求后再断流
+        只报错，绝不回退（避免命令双跑）。
 
         Unlike :meth:`exec_command`, this method does not wait for the command
         to finish before returning output. The final yielded chunk has
@@ -548,21 +605,65 @@ class SandboxClient(PyroMindClient):
         """
         if isinstance(command, str):
             command = command.strip()
-        token, api_base_url = fetch_exec_stream_token(
+        cwd = cwd.strip() if cwd else ""
+        token, api_base_url, rift_gateway = fetch_exec_stream_token(
             self.exchange_base_url, sandbox_id, self.api_key, self.cluster
         )
+
+        target, fallback_reason = (
+            self._rift_exec_target(sandbox_id, rift_gateway)
+            if use_rift
+            else (None, "")
+        )
+        while target is not None:
+            cfg, password = target
+            try:
+                yield from iter_rift_exec(
+                    cfg=cfg,
+                    credential=password,
+                    sandbox_id=sandbox_id,
+                    command=command,
+                    cwd=cwd,
+                    timeout=timeout,
+                    tty=tty,
+                )
+                return
+            except RiftExecAuthRejected as exc:
+                # 密码可能被 resume/edit 轮换：作废缓存重取一次。
+                fallback_reason = exc.reason
+                self._rift_detail_cache.pop(sandbox_id, None)
+                target, _reason = self._rift_exec_target(
+                    sandbox_id, rift_gateway
+                )
+                if target is not None and target[1] == password:
+                    target = None
+            except RiftExecUnavailable as exc:
+                fallback_reason = exc.reason
+                target = None
+
+        # 静默回退：不往输出里塞提示，只留一行 WARNING 与结构化字段。
+        if use_rift:
+            logger.warning(
+                "sandbox exec fallback: sandbox=%s reason=%s",
+                sandbox_id,
+                fallback_reason or "unknown",
+            )
         url = build_exec_stream_websocket_url(api_base_url, sandbox_id)
-        yield from iter_exec_stream(
+        for chunk in iter_exec_stream(
             url=url,
             token=token,
             command=command,
-            cwd=cwd.strip() if cwd else "",
+            cwd=cwd,
             timeout=timeout,
             tty=tty,
             refresh_token=lambda: fetch_exec_stream_token(
                 self.exchange_base_url, sandbox_id, self.api_key, self.cluster
             )[0],
-        )
+        ):
+            update = {"channel": "middleware"}
+            if chunk.type == "exit":
+                update["fallback_reason"] = fallback_reason
+            yield chunk.model_copy(update=update)
 
     # ===================== File Operations (custom sandbox) =====================
 

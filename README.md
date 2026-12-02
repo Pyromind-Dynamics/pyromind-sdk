@@ -55,8 +55,7 @@ pyromind_sdk/
 ├── cli.py                            # Unified `pyromind` CLI
 ├── python_function_to_yaml_cli.py    # Python-to-YAML CLI
 ├── test_run_workflow_cli.py          # Workflow submission CLI
-├── exec_stream.py                    # Streaming sandbox exec helpers
-└── terminal.py                       # Interactive sandbox terminal
+└── exec_stream.py                    # Streaming sandbox exec helpers
 ```
 
 ## Requirements
@@ -168,7 +167,7 @@ The following tables are a complete index of the public service methods. Request
 | `get_internal_ip()` / `get_internal_ips()` | Get one or more cluster-internal IP addresses. |
 | `wait_for_sandbox_status()` | Wait until a sandbox reaches a target status. |
 | `update()` / `pause()` / `resume()` / `delete()` | Change configuration or manage lifecycle. |
-| `exec_command()` / `exec_command_stream()` | Run a command once or consume streamed stdout, stderr, and exit chunks. |
+| `exec_command()` / `exec_command_stream()` | Run a command once or consume streamed stdout, stderr, and exit chunks. Defaults to the rift data plane; on an unreachable rift it falls back to the middleware exec-stream silently and logs one WARNING. The response/exit chunk carries `channel` and `fallback_reason`. |
 | `read_file()` / `write_file()` / `delete_file()` | Read, upload, or remove files in a sandbox. |
 | `execute_action()` / `execute_batch_actions()` / `get_vnc()` | Async client only: desktop actions and VNC connection information. |
 
@@ -219,10 +218,29 @@ The async client exposes this service as `client.instances`.
 | Method | Purpose |
 | --- | --- |
 | `get_user_info()` | Get account information, optionally including credit information. |
+| `get_user_clusters()` | List the cluster codes enabled for the account. |
 | `get_access_key()` / `get_storage_info()` | Get an access key or storage credentials. |
 | `add_key()` / `list_keys()` | Add and list SSH public keys. |
 
+### Storage API (`client.storage_api`)
+
+| Method | Purpose |
+| --- | --- |
+| `file_shares` / `shares` | Access same-cluster file share tasks. |
+| `transfers` / `transfer` | Access cross-cluster file transfer tasks. |
+| `submit()` / `list_page()` / `list()` | Submit and list cross-cluster transfers. |
+| `cancel()` / `delete()` / `clear_finished()` | Cancel, delete, or clear finished transfers. |
+
 `ProfileClient` is available only on the synchronous top-level client.
+
+### Storage API (`client.storage_api`)
+
+| Method | Purpose |
+| --- | --- |
+| `file_shares` / `shares` | Access same-cluster file share tasks. |
+| `transfers` / `transfer` | Access cross-cluster file transfer tasks. |
+| `submit()` / `list_page()` / `list()` | Submit and list cross-cluster transfers. |
+| `cancel()` / `delete()` / `clear_finished()` | Cancel, delete, or clear finished transfers. |
 
 ### Storage (`StorageClient`)
 
@@ -260,6 +278,58 @@ docker rm -f demo
 
 `docker-rt-context` switches the Docker CLI to the `docker-rt` endpoint. The daemon requires the Docker CLI and access to the configured cluster. Common lifecycle and exec commands are supported; image builds and port forwarding have additional behavior and constraints. `docker logs`, `docker events`, `docker compose`, `docker buildx`, and `docker network` are all intercepted by the CLI wrapper with a clear message, and BuildKit is unavailable. For the full matrix and the reason behind each gap, see the dedicated [`docker-rt` documentation](pyromind_sdk/docker_rt/README.md).
 
+### Command channel (rift)
+
+`docker exec`, interactive `docker exec -it` and `docker attach` **default to**
+the rift data plane; `docker cp` only has the rift channel. Pod Running is only a
+prerequisite: the **platform injects `rift-client` when it creates the sandbox
+Pod** (initContainer binary + per-sandbox token Secret), where it runs as PID 1
+(`--supervise`) and execs the user process. `docker-rt` uploads nothing; it waits
+until rift-client answers Ping and only then reports the container as
+Running/Up. exec calls go through the **rift gateway** (WebSocket tunnel on 8082)
+to the sandbox Service on port `7500` — this is not a runtime switch:
+
+```text
+docker exec              -> docker-rt -> rift gateway (auth) -> Service:7500 -> rift-client
+docker exec  (unreachable) -> docker-rt -> middleware exec-stream / terminal (silent, WARNING log)
+docker cp                -> docker-rt -> rift gateway (auth) -> Service:7500 -> rift-client
+```
+
+Requirements and behaviour:
+
+- Set `DOCKER_RT_RIFT_GATEWAY` to a reachable gateway (or `PYROMIND_CLUSTER`,
+  which resolves it from the SDK cluster map). Use
+  `DOCKER_RT_RIFT_GATEWAY_TLS=true` for a public-CA TLS endpoint, or
+  `DOCKER_RT_RIFT_GATEWAY_CA=/path/ca.pem` for a private CA. The gateway itself
+  is configured with `RIFT_AUTH_URL` pointing at the platform authorizer.
+  Without a gateway, exec falls back to the middleware channel; cp fails with
+  `[RIFT_UNAVAILABLE]`.
+- The rift-client Go sources and the injection image live in the standalone
+  `rift-client` repo; the SDK ships only the Python gRPC stubs and the proto.
+- `docker start` does not return until rift-client answers Ping
+  (`DOCKER_RT_RIFT_PING_ATTEMPTS` × `DOCKER_RT_RIFT_PING_INTERVAL`); if the
+  channel never comes up, start fails and the container is not reported as
+  Running. A live channel is re-checked every
+  `DOCKER_RT_RIFT_HEALTH_INTERVAL` seconds.
+- Fallback is silent for the caller and never re-runs a command: if the exec
+  request was already sent and the stream then breaks, the error is surfaced
+  instead of switching transports. Every fallback logs one redacted WARNING
+  (`reason=rift_not_ready` / `legacy_sandbox` / `rift_unavailable: ...`).
+- Sandboxes created **before** platform-side injection have no rift-client and
+  use the middleware channel (legacy fallback); `docker stop` + `docker start`
+  resumes the Pod and the platform refreshes the token Secret on resume.
+- The gateway compares the sandbox's per-sandbox rift password (from the
+  platform `get_sandbox` detail, never the account access key) against the
+  sandbox `Pipe` and forwards the same password as `x-rift-token`; the pod
+  reads it from the mounted Secret file (`0444`, so non-root image users can
+  read it too) and compares it in constant time. No public key, KV or signing
+  is involved.
+- Feishu alerts for an unreachable `rift-client` are emitted by the gateway
+  (it counts consecutive failures per sandbox), not by the local daemon.
+
+See [`pyromind_sdk/rift/README.md`](pyromind_sdk/rift/README.md)
+for the full environment-variable table.
+
 ## Custom workflow nodes
 
 The SDK can load node definitions from YAML and convert Python functions to node configuration. For example:
@@ -279,12 +349,11 @@ See [node SDK documentation](pyromind_sdk/README_CN.md) and the [examples](pyrom
 
 The client workflow package validates and converts workflow payloads between standard and lightweight representations. Its public helpers include `validate_workflow`, `validate_standard_format`, `to_workflow_lite`, `to_workflow_standard`, `WorkflowLiteConverter`, and `LayoutGenerator`.
 
-The `pyromind` command provides three user-facing tools:
+The `pyromind` command provides two user-facing tools:
 
 | Command | Purpose |
 | --- | --- |
 | `pyromind python-to-yaml <file> <function> --node-name <name>` | Statically analyze a Python function and print or write a YAML node definition. |
-| `pyromind terminal <sandbox-id>` | Open an interactive terminal in a running custom sandbox. Requires API key and cluster settings. |
 | `pyromind docker-rt` | Start the Docker-compatible runtime described below. |
 
 For example, write a node definition to a file:

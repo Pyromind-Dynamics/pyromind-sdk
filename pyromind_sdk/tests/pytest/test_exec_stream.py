@@ -20,11 +20,11 @@ from pyromind_sdk.exec_stream import (
 def test_build_exec_stream_url_uses_the_exchanged_base_url() -> None:
     url = build_exec_stream_websocket_url(
         "https://pre-api.pyromind.ai/api/v1",
-        "sb-demo",
+        "sb-0123456789ab",
     )
 
     assert url == (
-        "wss://pre-api.pyromind.ai/api/v1/sandboxes/sb-demo/exec-stream"
+        "wss://pre-api.pyromind.ai/api/v1/sandboxes/sb-0123456789ab/exec-stream"
     )
 
 
@@ -54,6 +54,8 @@ def test_exec_stream_sends_the_auth_frame_before_the_request(
     second = json.loads(ws.sent[1])
     assert first == {"type": "auth", "token": "test-token"}
     assert second["command"] == ["echo", "hi"]
+
+
 
 
 def test_iter_exec_stream_yields_events(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -143,7 +145,7 @@ def _install_fake_ws(monkeypatch: pytest.MonkeyPatch, ws: _FakeWS) -> None:
         async def __aexit__(self, *exc) -> bool:
             return False
 
-        async def _connect(self, url, heartbeat=None, **kwargs):
+        async def _connect(self, url, heartbeat=None, headers=None):
             return ws
 
     fake = types.SimpleNamespace(
@@ -428,3 +430,20 @@ def test_loss_context_reports_elapsed_time_and_bytes(
     assert "connection lost" in message
     assert "received 7 stdout / 0 stderr bytes" in message
     assert "after " in message
+
+
+def test_exec_stream_keepalive_is_well_under_common_idle_timeouts():
+    """The app-level ping must beat intermediaries' ~30s WebSocket idle kill.
+
+    The middleware itself allows 300s and closes with an explicit
+    EXEC_IDLE_TIMEOUT frame; a silent "connection lost" at ~31s comes from a
+    proxy/LB in front of it. 60s was too slow (bootstrap probes died mid-way).
+    """
+    import inspect
+
+    from pyromind_sdk.exec_stream import _iter_exec_stream_events
+
+    default = inspect.signature(
+        _iter_exec_stream_events
+    ).parameters["ping_interval_s"].default
+    assert default <= 15.0

@@ -13,9 +13,16 @@ from typing import Any, Iterable
 from ..backend.buildkit import normalize_for_registry
 
 
-def image_id(name: str) -> str:
-    digest = hashlib.sha256(name.encode()).hexdigest()
-    return f"sha256:{digest}"
+def image_id(name: str, config_digest: str = "") -> str:
+    """The image ID: the config digest when known, else the legacy tag hash."""
+    if config_digest:
+        # Docker Id 统一带 sha256: 前缀；sidecar/索引里偶有裸 hex。
+        return (
+            config_digest
+            if config_digest.startswith("sha256:")
+            else f"sha256:{config_digest}"
+        )
+    return f"sha256:{hashlib.sha256(name.encode()).hexdigest()}"
 
 
 def _strip_sha256(value: str) -> str:
@@ -30,33 +37,45 @@ def _repo_tag(name: str) -> str:
 
 
 def to_image_summary(
-    name: str, *, created: int | None = None, size: int = 0
+    name: str,
+    *,
+    created: int | None = None,
+    size: int = 0,
+    config_digest: str = "",
+    repo_digests: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     return {
         "Containers": -1,
         "Created": created or int(time.time()),
-        "Id": image_id(name),
+        "Id": image_id(name, config_digest),
         "Labels": None,
         "ParentId": "",
-        "RepoDigests": [],
+        "RepoDigests": list(repo_digests or []),
         "RepoTags": [_repo_tag(name)],
         "SharedSize": -1,
         "Size": int(size or 0),
     }
 
 
-def to_image_inspect(name: str, *, created: float | None = None) -> dict[str, Any]:
+def to_image_inspect(
+    name: str,
+    *,
+    created: float | None = None,
+    size: int = 0,
+    config_digest: str = "",
+    repo_digests: Iterable[str] | None = None,
+) -> dict[str, Any]:
     """Stub ImageInspect used by docker-py ``images.list()`` → ``inspect_image``."""
     ts = created if created is not None else time.time()
     created_iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%S.%fZ"
     )
-    iid = image_id(name)
+    iid = image_id(name, config_digest)
     tag = _repo_tag(name)
     return {
         "Id": iid,
         "RepoTags": [tag],
-        "RepoDigests": [],
+        "RepoDigests": list(repo_digests or []),
         "Parent": "",
         "Comment": "",
         "Created": created_iso,
@@ -64,8 +83,8 @@ def to_image_inspect(name: str, *, created: float | None = None) -> dict[str, An
         "Author": "",
         "Architecture": "amd64",
         "Os": "linux",
-        "Size": 0,
-        "VirtualSize": 0,
+        "Size": int(size or 0),
+        "VirtualSize": int(size or 0),
         "GraphDriver": {"Name": "docker-rt", "Data": None},
         "RootFS": {"Type": "layers", "Layers": []},
         "Metadata": {"LastTagTime": "0001-01-01T00:00:00Z"},
@@ -125,8 +144,14 @@ def _ref_variants(ref: str) -> set[str]:
     return out
 
 
-def resolve_image_name(ref: str, names: Iterable[str]) -> str | None:
-    """Resolve a name, tag, or ``sha256:…`` id against known image names."""
+def resolve_image_name(
+    ref: str, names: Iterable[str], *, config_digests: dict[str, str] | None = None
+) -> str | None:
+    """Resolve a name, tag, or ``sha256:…`` id against known image names.
+
+    ``config_digests`` 是 tag → config digest；列表接口报出的 ``Id`` 就是
+    config digest，只按 tag 哈希匹配会让 ``docker inspect <Id>`` 落到 404。
+    """
     known = list(names)
     if not ref:
         return None
@@ -143,18 +168,30 @@ def resolve_image_name(ref: str, names: Iterable[str]) -> str | None:
         for n in known:
             if normalized == n or normalized == _repo_tag(n):
                 return n
-    # Full or bare content digest
+    # Full or bare content digest. 每个 tag 可能有两个 Id：旧版 tag 哈希与
+    # config digest（列表接口下发的是后者），两种都要能解析回来。
     bare = _strip_sha256(ref)
+    digests = config_digests or {}
+    ids_by_tag: dict[str, set[str]] = {}
     for n in known:
-        digest = image_id(n)
-        if ref == digest or bare == _strip_sha256(digest):
+        candidates = {image_id(n)}
+        digest = ""
+        for spelling in _ref_variants(n) | {n}:
+            digest = digests.get(spelling, "")
+            if digest:
+                break
+        if digest:
+            candidates.add(image_id(n, digest))
+        ids_by_tag[n] = candidates
+    for n, ids in ids_by_tag.items():
+        if ref in ids or any(bare == _strip_sha256(i) for i in ids):
             return n
     # Short id prefix (docker CLI often uses 12 hex chars)
     if len(bare) >= 12 and all(c in "0123456789abcdef" for c in bare.lower()):
         hits = [
             n
-            for n in known
-            if _strip_sha256(image_id(n)).startswith(bare.lower())
+            for n, ids in ids_by_tag.items()
+            if any(_strip_sha256(i).startswith(bare.lower()) for i in ids)
         ]
         if len(hits) == 1:
             return hits[0]

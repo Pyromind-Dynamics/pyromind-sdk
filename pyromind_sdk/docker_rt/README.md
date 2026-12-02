@@ -35,8 +35,10 @@ docker-rt exists so that tools written for Docker keep working unchanged. The on
 | Area | Commands | Notes |
 | --- | --- | --- |
 | System | `version`, `info`, `ps`, `inspect` | `inspect` returns the Docker shape by default; `DOCKER_RT_INSPECT_MODE=sandbox` returns the raw sandbox object. |
-| Lifecycle | `run`, `create`, `start`, `stop`, `kill`, `restart`, `rm`, `rename`, `wait` | `run -d` returns once the sandbox is running; foreground mode attaches and waits for the command to finish. |
+| Lifecycle | `run`, `create`, `start`, `stop`, `kill`, `restart`, `rm`, `rename`, `wait` | `run -d` returns once the sandbox is running; foreground mode attaches a terminal (see the attach note below). |
 | Exec and attach | `exec`, `exec -i`, `exec -it`, `attach`, terminal resize | `exec` uses the command stream and reports an exit code; `-it` uses the terminal channel. |
+
+> **Foreground run / attach semantics**: a foreground `docker run` finishes like Docker when the attach session ends — the exit code is returned to the CLI and the **sandbox is stopped** (resumable with `docker start`); `--rm` removes the container. `docker attach` / `docker start -a` target an already-running container and disconnecting does not stop it. `docker run IMG` without a command keeps the container alive with a `sleep infinity` placeholder (like `-d`; run commands via `docker exec`). A foreground run with a command keeps the same placeholder as PID 1 and runs the command once through the attach session's exec, so a short-lived command cannot crash-loop the Pod. True PID1 stdio attach needs a new capability in the rift protocol and is not provided yet.
 | Files | `cp` in both directions | A single transfer is limited by `DOCKER_RT_CP_MAX_BYTES` (1 GiB by default). |
 | Images | `images`, `inspect`, `pull`, `rmi`, `build` | `pull` and `rmi` only touch registry bookkeeping; see below. |
 | Volumes | `volume create`, `ls`, `inspect`, `rm` | Named volume data is persisted in the workspace and survives sandbox removal. |
@@ -106,6 +108,8 @@ The build uses Storage as temporary file storage; the final result is stored at:
 /workspace/docker_images/<image-tag>.tar
 ```
 
+The build context reaches the sandbox automatically, with nothing to configure. When docker-rt itself runs inside the cluster — started from a JupyterLab web terminal is the recognised case — the daemon and the sandbox share the same workspace filesystem, so the context is unpacked straight onto it and kaniko builds from that directory: nothing is uploaded, nothing is copied inside the sandbox (the daemon log says `Unpacking the build context into … (shared workspace filesystem — no upload)`). Every other environment (your laptop, a plain SSH session) keeps the workspace-storage upload exactly as before.
+
 ### Push to a registry
 
 Builds do **not** push by default (`DOCKER_RT_BUILD_PUSH=false`); after a successful build, push the archive explicitly with `docker push <tag>`. Short image names require a registry prefix and credentials with push permission:
@@ -136,7 +140,7 @@ The result is `/workspace/docker_images/myapp_dev.tar`, stored in the remote Pyr
 | Symptom | What to check |
 | --- | --- |
 | Sandbox cannot pull an image | Verify the target cluster can reach the registry and that the image is accessible to the platform. |
-| Build cannot start | Check that the builder image is pullable and has a shell and `sleep`; raise builder memory if the sandbox is OOM-killed (`DOCKER_RT_BUILD_SANDBOX_MEMORY`). |
+| Build cannot start | Check that the builder image is pullable and has a shell and `sleep`. The sandbox is 16Gi/8cpu by default (`DOCKER_RT_BUILD_SANDBOX_MEMORY` / `_CPU`; the platform requires CPU:memory = 1:2); if it dies before reporting an exit code it is retried once with doubled resources (`build sandbox died before reporting an exit code … Retried with 32Gi`). A **failed** build keeps its sandbox for inspection (`DOCKER_RT_BUILD_SANDBOX_KEEP=true` by default; successful builds are always cleaned up). |
 | Build hangs while fetching dependencies / DNS failures | The build runs on the cluster's network; every networked address in the Dockerfile must be reachable from the cluster — see "China region cluster differences". |
 | Build completes but push fails | Check registry reachability and credentials, and that the prefix includes a namespace (see "China region cluster differences"). The image archive may still exist in `/workspace/docker_images/`. |
 | `docker exec` fails with `[EXEC_STREAM_LOST]` / `[EXEC_STREAM_RELAY_FAILED]` | The platform reported the reason: the exec stream died before the command announced an exit status. The message carries the diagnosis and how many bytes had been delivered: `0 stdout / 0 stderr` almost certainly means the command never started; delivered bytes mean it ran and only the tail was lost — do **not** re-run blindly, retry only idempotent commands. |
@@ -179,7 +183,7 @@ The daemon protects its API **only** with the transport. There is no token and n
 | `DOCKER_RT_BUILD_CONTEXT_MODE` | `storage` | How the build context reaches the cluster: `storage` (the only default — staged through workspace storage, then copied locally inside the sandbox) or `upload` (the old direct upload, opt-in for environments without storage). **There is no automatic fallback**: a misconfigured storage fails the build instead of quietly taking the slow route. |
 | `PYROMIND_STORAGE_ACCESS_KEY` | unset | The storage **access key**. Independent of the platform `PYROMIND_API_KEY`; when missing or wrong the build fails with `storage connection failed`. |
 | `PYROMIND_STORAGE_SECRET_KEY` | unset | The storage **secret key**, paired with the access key above. `/storage_info` no longer returns it; set it yourself. |
-| `PYROMIND_STORAGE_ENDPOINT` | per cluster (automatic) | Storage endpoint, taken from `CLUSTER_RESOURCE` (every cluster has one). Normally no need to set it. |
+| `PYROMIND_STORAGE_ENDPOINT` | per cluster (automatic) | Storage endpoint. Builds/pushes get it from `/storage_info`; `StorageClient` falls back to `CLUSTER_STORAGE_ENDPOINTS`. Normally no need to set it. |
 | `DOCKER_RT_REGISTRY_USERNAME` / `DOCKER_RT_REGISTRY_PASSWORD` | unset | Registry credentials. |
 | `DOCKER_RT_REGISTRY_DOCKERCONFIG` | removed | No longer read. Credentials come only from `DOCKER_RT_REGISTRY_USERNAME` + `DOCKER_RT_REGISTRY_PASSWORD`; there is no config-file fallback. |
 | `DOCKER_RT_REGISTRY_NAMESPACE` | Cluster profile | Namespace for short tags. |

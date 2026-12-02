@@ -35,8 +35,10 @@ docker-rt 的目标是让为 Docker 编写的工具无需改动即可运行。�
 | 类别 | 命令 | 说明 |
 | --- | --- | --- |
 | 系统信息 | `version`、`info`、`ps`、`inspect` | `inspect` 默认返回 Docker 结构；`DOCKER_RT_INSPECT_MODE=sandbox` 可改为沙箱原始结构。 |
-| 生命周期 | `run`、`create`、`start`、`stop`、`kill`、`restart`、`rm`、`rename`、`wait` | `run -d` 在 Sandbox 运行后返回；前台模式连接并等待命令结束。 |
+| 生命周期 | `run`、`create`、`start`、`stop`、`kill`、`restart`、`rm`、`rename`、`wait` | `run -d` 在 Sandbox 运行后返回；前台模式连接终端（见下条 attach 语义）。 |
 | Exec 与 attach | `exec`、`exec -i`、`exec -it`、`attach`、终端尺寸调整 | `exec` 走命令流并返回退出码；`-it` 走终端通道。 |
+
+> **前台 run / attach 语义**：`docker run`（前台）在 attach 会话结束时按 Docker 语义收尾——退出码回给 CLI、**沙箱被停掉**（可 `docker start` 恢复），`--rm` 会删除容器。`docker attach` / `docker start -a` 连的是已在运行的容器，断开**不会**结束它。`docker run IMG` 未给命令时，容器主进程用 `sleep infinity` 占位（同 `-d` 留在后台，跑命令用 `docker exec`）。前台 run 带命令时 PID1 同样用占位，命令只由 attach 会话里的 exec 执行一次，避免短命命令把 Pod 拖进重启/失败。真正的 PID1 stdio attach 需要 rift 协议新增能力，暂未提供。
 | 文件 | 双向 `cp` | 单次传输上限由 `DOCKER_RT_CP_MAX_BYTES` 控制（默认 1 GiB）。 |
 | 镜像 | `images`、`inspect`、`pull`、`rmi`、`build` | `pull` / `rmi` 只操作登记记录，见下文。 |
 | 卷 | `volume create`、`ls`、`inspect`、`rm` | 命名卷数据持久化在 workspace 中，Sandbox 删除后仍然保留。 |
@@ -106,6 +108,8 @@ PyroMind 后端（默认后端）没有 Kubernetes API 端口转发端点，因�
 /workspace/docker_images/<image-tag>.tar
 ```
 
+构建上下文会**自动**送达 Sandbox，不需要任何配置。当 docker-rt 自身运行在集群内时——从 JupyterLab Web 终端启动即属于此种情况——daemon 与构建 Sandbox 挂载着同一个共享 workspace 文件系统，上下文会被直接解包到该文件系统，kaniko 从这个目录构建：不上传、Sandbox 内也不再复制（daemon 日志显示 `Unpacking the build context into … (shared workspace filesystem — no upload)`）。其他环境（本机、普通 SSH 会话）保持原来的存储上传路径不变。
+
 ### 推送到镜像仓库
 
 构建完成后**不会**自动推送（`DOCKER_RT_BUILD_PUSH=false`）；需要时用 `docker push <tag>` 显式推送。使用短镜像名时，需要配置仓库前缀以及具备推送权限的凭据：
@@ -136,7 +140,7 @@ docker build -t myapp:dev .
 | 现象 | 检查项 |
 | --- | --- |
 | Sandbox 无法拉取镜像 | 确认目标集群可访问镜像仓库，且平台有权限读取该镜像。 |
-| 构建无法启动 | 检查构建器镜像是否可拉取、是否包含 shell 和 `sleep`；若 Sandbox 因 OOM 被终止，可提高内存（`DOCKER_RT_BUILD_SANDBOX_MEMORY`）。 |
+| 构建无法启动 | 检查构建器镜像是否可拉取、是否包含 shell 和 `sleep`；构建沙箱默认 16Gi/8cpu（`DOCKER_RT_BUILD_SANDBOX_MEMORY` / `_CPU`，平台要求 CPU:memory = 1:2），若它在报出退出码之前死亡，会自动把资源翻倍重试一次（`build sandbox died before reporting an exit code … Retried with 32Gi`）。**失败**的构建默认保留沙箱便于排查（`DOCKER_RT_BUILD_SANDBOX_KEEP=true`），成功的构建始终清理。 |
 | 构建卡在拉取依赖、域名解析失败 | 构建使用集群网络，Dockerfile 中的联网地址必须集群可达，见「中国区集群使用差异」。 |
 | 构建完成但推送失败 | 检查仓库连通性与凭据，并确认前缀包含命名空间（见「中国区集群使用差异」）。镜像归档可能仍保存在 `/workspace/docker_images/`。 |
 | `docker exec` 报 `[EXEC_STREAM_LOST]` / `[EXEC_STREAM_RELAY_FAILED]` | 平台已给出原因：exec 流在命令给出退出码之前中断。消息中包含诊断信息与已投递字节数：`0 stdout / 0 stderr` 基本说明命令未启动；已有字节输出说明命令已执行、仅丢失尾部——**不要盲目重试**，仅对幂等命令重试。 |
@@ -179,7 +183,7 @@ daemon 的 API **只靠传输层**做访问控制，没有 token、也没有 TLS
 | `DOCKER_RT_BUILD_CONTEXT_MODE` | `storage` | 构建上下文如何进集群：`storage`（唯一默认，经 workspace storage 中转，集群内本地 `cp`）或 `upload`（旧的直传，仅供没有 storage 的环境**显式**选用）。**没有自动回退**：storage 配置错误会直接让构建失败，而不是悄悄走慢速直传。 |
 | `PYROMIND_STORAGE_ACCESS_KEY` | 未设置 | storage 的 **access key**。与平台 `PYROMIND_API_KEY` 无关，是用户从 storage 侧拿到的独立凭据；没填或不对时构建直接报 `storage connection failed`。 |
 | `PYROMIND_STORAGE_SECRET_KEY` | 未设置 | storage 的 **secret key**，与上面的 access key 成对。`/storage_info` 不再返回，需要用户自行填写。 |
-| `PYROMIND_STORAGE_ENDPOINT` | 按集群自动 | storage 端点，取自 `CLUSTER_RESOURCE`（每个集群都有），通常不需要设置。 |
+| `PYROMIND_STORAGE_ENDPOINT` | 按集群自动 | storage 端点。构建/推送时由 `/storage_info` 下发；`StorageClient` 回退到 `CLUSTER_STORAGE_ENDPOINTS`。通常不需要设置。 |
 | `DOCKER_RT_REGISTRY_USERNAME` / `DOCKER_RT_REGISTRY_PASSWORD` | 未设置 | 仓库凭据。 |
 | `DOCKER_RT_REGISTRY_DOCKERCONFIG` | 已移除 | 不再读取。凭证只来自 `DOCKER_RT_REGISTRY_USERNAME` + `DOCKER_RT_REGISTRY_PASSWORD`，没有任何 config 文件回退。 |
 | `DOCKER_RT_REGISTRY_NAMESPACE` | 集群配置 | 短标签使用的命名空间。 |

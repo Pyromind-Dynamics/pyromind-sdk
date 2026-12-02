@@ -17,11 +17,13 @@ from typing import (
     Optional,
     Union,
 )
+from urllib.parse import quote
 
 import aiohttp
 
 from .client.models import SandboxExecStreamChunk
 from .client.trace import TRACE_ID_HEADER, ensure_trace_id
+from .common.utils import ensure_valid_sandbox_id
 from .log_redaction import redact_text
 from .token import (
     PURPOSE_WS_EXEC,
@@ -69,7 +71,14 @@ def build_exec_stream_websocket_url(api_base_url: str, sandbox_id: str) -> str:
         if base.startswith(http_scheme):
             base = ws_scheme + base[len(http_scheme):]
             break
-    return f"{base}/sandboxes/{sandbox_id}/exec-stream"
+    # id 先做「格式+长度」校验再进路径：调用方传入的值不该能改变 URL 结构。
+    safe_id = quote(
+        ensure_valid_sandbox_id(
+            sandbox_id, action="exec-stream", error_cls=SandboxExecStreamError
+        ),
+        safe="",
+    )
+    return f"{base}/sandboxes/{safe_id}/exec-stream"
 
 
 def fetch_exec_stream_token(
@@ -77,9 +86,16 @@ def fetch_exec_stream_token(
     sandbox_id: str,
     api_key: str,
     cluster: Optional[str] = None,
-) -> tuple[str, str]:
-    """Exchange on the portal; returns ``(token, cluster_direct_base_url)``."""
-    token, _ttl, api_base_url = fetch_token(
+) -> tuple[str, str, str]:
+    """Exchange on the portal.
+
+    Returns ``(token, cluster_direct_base_url, rift_gateway)``；``rift_gateway``
+    为空表示该集群没有下发数据面入口，exec 必须回退 middleware。
+    """
+    ensure_valid_sandbox_id(
+        sandbox_id, action="exec-stream", error_cls=SandboxExecStreamError
+    )
+    token, _ttl, api_base_url, rift_gateway = fetch_token(
         base_url,
         api_key,
         purpose=PURPOSE_WS_EXEC,
@@ -87,7 +103,7 @@ def fetch_exec_stream_token(
         resource_id=sandbox_id,
         cluster=cluster,
     )
-    return token, api_base_url
+    return token, api_base_url, rift_gateway
 
 
 async def async_fetch_exec_stream_token(
@@ -95,9 +111,12 @@ async def async_fetch_exec_stream_token(
     sandbox_id: str,
     api_key: str,
     cluster: Optional[str] = None,
-) -> tuple[str, str]:
+) -> tuple[str, str, str]:
     """Async variant of :func:`fetch_exec_stream_token`."""
-    token, _ttl, api_base_url = await async_fetch_token(
+    ensure_valid_sandbox_id(
+        sandbox_id, action="exec-stream", error_cls=SandboxExecStreamError
+    )
+    token, _ttl, api_base_url, rift_gateway = await async_fetch_token(
         base_url,
         api_key,
         purpose=PURPOSE_WS_EXEC,
@@ -105,7 +124,7 @@ async def async_fetch_exec_stream_token(
         resource_id=sandbox_id,
         cluster=cluster,
     )
-    return token, api_base_url
+    return token, api_base_url, rift_gateway
 
 
 def _binary_event_from_frame(data: bytes) -> Optional[Dict[str, Any]]:
@@ -178,7 +197,7 @@ async def _iter_exec_stream_events(
     timeout: Optional[int] = None,
     tty: bool = False,
     stop_event: Optional[threading.Event] = None,
-    ping_interval_s: float = 60.0,
+    ping_interval_s: float = 10.0,
     stdin_close: Optional[threading.Event] = None,
 ) -> AsyncIterator[Dict[str, Any]]:
     # Output-only channel: the server refused stdin support here (see the

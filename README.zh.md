@@ -56,7 +56,6 @@ pyromind_sdk/
 ├── python_function_to_yaml_cli.py    # Python 转 YAML 命令行工具
 ├── test_run_workflow_cli.py          # 工作流提交命令行工具
 ├── exec_stream.py                    # 沙箱流式执行辅助工具
-└── terminal.py                       # 沙箱交互式终端
 ```
 
 ## 环境要求
@@ -168,7 +167,7 @@ with PyroMindAPIClient(
 | `get_internal_ip()` / `get_internal_ips()` | 获取一个或多个集群内网 IP。 |
 | `wait_for_sandbox_status()` | 等待沙箱到达指定状态。 |
 | `update()` / `pause()` / `resume()` / `delete()` | 更新配置或管理沙箱生命周期。 |
-| `exec_command()` / `exec_command_stream()` | 一次性执行命令，或消费 stdout、stderr 和退出事件流。 |
+| `exec_command()` / `exec_command_stream()` | 一次性执行命令，或消费 stdout、stderr 和退出事件流。默认走 rift 数据面；不可达时静默回退 middleware exec-stream 并打一行 WARNING，响应/exit 块带 `channel` 与 `fallback_reason`。 |
 | `read_file()` / `write_file()` / `delete_file()` | 读取、上传或删除沙箱内文件。 |
 | `execute_action()` / `execute_batch_actions()` / `get_vnc()` | 仅异步客户端：执行桌面动作、批量动作和获取 VNC 连接信息。 |
 
@@ -219,10 +218,29 @@ with PyroMindAPIClient(
 | 方法 | 用途 |
 | --- | --- |
 | `get_user_info()` | 获取账户信息，可选择包含积分信息。 |
+| `get_user_clusters()` | 列出账户已开通的集群编码。 |
 | `get_access_key()` / `get_storage_info()` | 获取访问密钥或存储凭据。 |
 | `add_key()` / `list_keys()` | 添加和列出 SSH 公钥。 |
 
+### 存储 API (`client.storage_api`)
+
+| 方法 | 用途 |
+| --- | --- |
+| `file_shares` / `shares` | 访问同集群文件分享任务。 |
+| `transfers` / `transfer` | 访问跨集群文件传输任务。 |
+| `submit()` / `list_page()` / `list()` | 提交和列出跨集群传输任务。 |
+| `cancel()` / `delete()` / `clear_finished()` | 取消、删除或清理已结束的传输任务。 |
+
 `ProfileClient` 仅在同步顶层客户端中提供。
+
+### 存储 API (`client.storage_api`)
+
+| 方法 | 用途 |
+| --- | --- |
+| `file_shares` / `shares` | 访问同集群文件分享任务。 |
+| `transfers` / `transfer` | 访问跨集群文件传输任务。 |
+| `submit()` / `list_page()` / `list()` | 提交和列出跨集群传输任务。 |
+| `cancel()` / `delete()` / `clear_finished()` | 取消、删除或清理已结束的传输任务。 |
 
 ### 存储 (`StorageClient`)
 
@@ -260,6 +278,48 @@ docker rm -f demo
 
 `docker-rt-context` 会将 Docker CLI 切换到 `docker-rt` 端点。守护进程需要 Docker CLI，并且必须能访问配置的集群。常见容器生命周期和 exec 命令均可使用；镜像构建和端口转发有额外行为与限制。`docker logs`、`docker events`、`docker compose`、`docker buildx`、`docker network` 这些命令在 docker-rt 下会直接被 CLI 包装器拦截并给出提示，BuildKit 也不可用。完整清单与每项不可用的原因请参阅专门的 [`docker-rt` 文档](pyromind_sdk/docker_rt/README.md)。
 
+### 命令通道（rift）
+
+`docker exec`、交互式 `docker exec -it` 与 `docker attach` **默认走** rift 数据面；
+`docker cp` 只有 rift 一条通道。Pod Running 只是前置条件：**平台在创建沙箱 Pod 时
+注入 `rift-client`**（initContainer 拷二进制 + per-sandbox token Secret），它以
+PID 1（`--supervise`）运行并 exec 用户进程。`docker-rt` 不上传任何东西，只等
+rift-client Ping 通之后才把容器标成 Running/Up。exec 经 **rift gateway**（8082 的
+WebSocket 隧道）转发到沙箱 Service 的 `7500` 端口——不是运行时开关：
+
+```text
+docker exec              -> docker-rt -> rift gateway（鉴权）-> Service:7500 -> rift-client
+docker exec  （连不上）   -> docker-rt -> middleware exec-stream / 终端（静默，记 WARNING）
+docker cp                -> docker-rt -> rift gateway（鉴权）-> Service:7500 -> rift-client
+```
+
+要求与行为：
+
+- 设置 `DOCKER_RT_RIFT_GATEWAY` 指向可达的 gateway（或设 `PYROMIND_CLUSTER`，由
+  SDK 集群表解析）：公网 CA 用 `DOCKER_RT_RIFT_GATEWAY_TLS=true`，自签/私有 CA 用
+  `DOCKER_RT_RIFT_GATEWAY_CA=/path/ca.pem`。gateway 侧用 `RIFT_AUTH_URL` 指向平台
+  鉴权接口。没有 gateway 时，exec 回退 middleware，cp 以 `[RIFT_UNAVAILABLE]` 失败。
+- rift-client 的 Go 源码与注入镜像在独立仓库 `rift-client`；SDK 只带 Python gRPC
+  stubs 与 proto。
+- `docker start` 在 rift-client Ping 通之前不会返回
+  （`DOCKER_RT_RIFT_PING_ATTEMPTS` × `DOCKER_RT_RIFT_PING_INTERVAL`），始终不通则
+  start 失败、容器不会显示为 Running；已就绪的通道按
+  `DOCKER_RT_RIFT_HEALTH_INTERVAL` 周期复检。
+- 回退对调用方静默，且绝不重跑：exec 请求已经发出后再断流只报错、不换传输。
+  每次回退都打一行脱敏 WARNING（`reason=rift_not_ready` / `legacy_sandbox` /
+  `rift_unavailable: ...`）。
+- **平台注入上线之前**创建的沙箱没有 rift-client，走 middleware 通道（legacy 回退）；
+  `docker stop` + `docker start` 恢复 Pod，平台会在 resume 时刷新 token Secret。
+- Gateway 用该 sandbox 自己的 rift 密码（取自平台 `get_sandbox` 的 `rift_password`，
+  不是用户 access key）与沙箱 `Pipe` 里的值比对，并把同一个密码作为
+  `x-rift-token` 转发；Pod 内从挂载的 Secret 文件读取（`0444`，非 root 镜像用户也能
+  读）并做常量时间比较。不涉及公钥、KV 或签名。
+- `rift-client` 不可达的飞书告警由 **gateway** 发出（按 sandbox 统计连续失败），本机
+  daemon 不发通知。
+
+完整环境变量表见
+[`pyromind_sdk/rift/README.md`](pyromind_sdk/rift/README.md)。
+
 ## 自定义工作流节点
 
 SDK 支持从 YAML 加载节点定义，也可以将 Python 函数转换为节点配置。例如：
@@ -284,7 +344,6 @@ YAML 格式、节点校验及更多用法见[节点 SDK 文档](pyromind_sdk/REA
 | 命令 | 用途 |
 | --- | --- |
 | `pyromind python-to-yaml <file> <function> --node-name <name>` | 静态分析 Python 函数，并输出或写入 YAML 节点定义。 |
-| `pyromind terminal <sandbox-id>` | 连接运行中的 custom 沙箱交互式终端，需要 API Key 和集群配置。 |
 | `pyromind docker-rt` | 启动下文所述的 Docker 兼容运行时。 |
 
 例如，将节点定义写入文件：
