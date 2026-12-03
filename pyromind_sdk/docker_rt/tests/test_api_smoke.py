@@ -216,7 +216,7 @@ async def test_start_waits_until_sandbox_is_running(
 
 
 @pytest.mark.asyncio
-async def test_start_fails_and_cleans_up_failed_sandbox(
+async def test_start_failure_keeps_the_sandbox_for_inspection(
     aiohttp_client,
 ):
     from ..aio_server import create_aio_app
@@ -227,6 +227,7 @@ async def test_start_fails_and_cleans_up_failed_sandbox(
         pod_name = "failed-sandbox"
         sandbox_id = None
         sandbox_status = "failed"
+        fail_reason = "ImagePullBackOff: Back-off pulling image"
         is_terminal = False
         exit_code = 1
 
@@ -252,10 +253,71 @@ async def test_start_fails_and_cleans_up_failed_sandbox(
     start = await client.post(f"/containers/{cid}/start")
 
     assert start.status == 500
-    assert sandbox.cleaned is True
+    # 失败文案必须带平台的 fail_reason，不能只回一个 "failed"。
+    assert "ImagePullBackOff" in (await start.json())["message"]
+    # 失败不删 sandbox：现场留给 describe/logs，只有 docker rm 才清理。
+    assert sandbox.cleaned is False
     record = app["store"].get(cid)
     assert record is not None
     assert record.state == ContainerState.DEAD
+    assert record.kube_env is sandbox
+    assert "ImagePullBackOff" in record.error
+
+    rm = await client.delete(f"/containers/{cid}")
+    assert rm.status == 204
+    assert sandbox.cleaned is True
+    assert app["store"].get(cid) is None
+
+
+@pytest.mark.asyncio
+async def test_start_timeout_keeps_the_sandbox_for_inspection(
+    aiohttp_client,
+    monkeypatch,
+):
+    from ..aio_server import create_aio_app
+    from .. import aio_server as mod
+    from ..backend.store import ContainerState
+
+    monkeypatch.setenv("DOCKER_RT_CONTAINER_READY_POLL_INTERVAL", "0.01")
+
+    class PendingSandbox:
+        pod_name = "pending-sandbox"
+        sandbox_id = "sb-pending"
+        sandbox_status = "creating"
+        fail_reason = ""
+        is_terminal = False
+        exit_code = 0
+
+        def __init__(self):
+            self.cleaned = False
+
+        def refresh_phase(self):
+            return "Pending"
+
+        def cleanup(self):
+            self.cleaned = True
+
+    sandbox = PendingSandbox()
+    app = create_aio_app(run_reconcile=False)
+    mod.start_kube_environment = lambda **kw: sandbox  # type: ignore
+    client = await aiohttp_client(app)
+
+    resp = await client.post(
+        "/containers/create?name=timeout-start",
+        json={"Image": "ubuntu:22.04", "Cmd": ["sleep", "2h"]},
+    )
+    cid = (await resp.json())["Id"]
+    app["store"].get(cid).ready_timeout = 0.05
+
+    start = await client.post(f"/containers/{cid}/start")
+
+    assert start.status == 500
+    assert "timed out" in (await start.json())["message"]
+    assert sandbox.cleaned is False
+    record = app["store"].get(cid)
+    assert record is not None
+    assert record.state == ContainerState.DEAD
+    assert record.kube_env is sandbox
 
 
 @pytest.mark.asyncio

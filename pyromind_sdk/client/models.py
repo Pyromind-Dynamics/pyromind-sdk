@@ -8,7 +8,12 @@ from typing import Optional, List, Dict, Any, Literal, Union
 from datetime import datetime, timedelta
 from enum import Enum
 from math import isfinite
+import json
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+#: Maximum serialized size of ``SandboxRequest.command`` (UTF-8 JSON, 60KB).
+SANDBOX_COMMAND_MAX_BYTES = 60 * 1024
 
 
 # Common Models
@@ -289,7 +294,7 @@ class SandboxRequest(BaseModel):
         default=None,
         description=(
             "CUSTOM only: container command (docker run IMG cmd), overrides "
-            "the image Cmd. Applied when the sandbox is created."
+            "the image Cmd. Serialized size is limited to 60KB."
         ),
     )
     entrypoint: Optional[List[str]] = Field(
@@ -300,6 +305,26 @@ class SandboxRequest(BaseModel):
             "Entrypoint and voids the image Cmd."
         ),
     )
+
+    @field_validator("command", "entrypoint", mode="before")
+    @classmethod
+    def _validate_argv_size(cls, value, info):
+        """Reject argv whose serialized form exceeds 60KB (SDK fast-fail)."""
+        if value is None or not isinstance(value, (list, tuple)):
+            return value
+        payload = json.dumps(
+            [str(item) for item in value],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        size = len(payload.encode("utf-8"))
+        if size > SANDBOX_COMMAND_MAX_BYTES:
+            label = info.field_name
+            raise ValueError(
+                f"sandbox {label} exceeds 60KB limit "
+                f"({size} bytes; max {SANDBOX_COMMAND_MAX_BYTES})"
+            )
+        return value
 
     @field_validator("name", mode="before")
     @classmethod

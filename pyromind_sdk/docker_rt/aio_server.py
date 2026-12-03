@@ -1398,6 +1398,29 @@ def _status_word_from_phase(phase: Any) -> str | None:
     return None
 
 
+_MAX_FAIL_REASON_CHARS = 500
+
+
+def _sandbox_fail_reason(kube_env: Any) -> str:
+    """取平台记录的启动失败原因；压成单行并限长（Docker 错误只回一行）。"""
+    reason = getattr(kube_env, "fail_reason", "") or ""
+    if not isinstance(reason, str):
+        return ""
+    reason = " ".join(reason.split())
+    if len(reason) > _MAX_FAIL_REASON_CHARS:
+        reason = reason[:_MAX_FAIL_REASON_CHARS] + "..."
+    return reason
+
+
+def _sandbox_start_failure(kube_env: Any) -> str:
+    """构造 ``docker start`` 失败文案，带上平台的 fail_reason。"""
+    status = getattr(kube_env, "sandbox_status", None) or "failed"
+    reason = _sandbox_fail_reason(kube_env)
+    if reason:
+        return f"sandbox failed to start: {status} ({reason})"
+    return f"sandbox failed to start: {status}"
+
+
 async def _wait_container_ready(record: Any, *, timeout: float) -> str:
     """Wait until the backend sandbox is running or reaches a terminal phase.
 
@@ -2413,28 +2436,26 @@ async def _start_record(
                 )
             except Exception as exc:
                 record.error = format_exception_message(exc)
-                try:
-                    await call_environment_method(record.kube_env, "cleanup")
-                except Exception:
-                    logger.exception("resume cleanup failed")
-                record.kube_env = None
-                record.pod_name = None
+                # 失败现场必须保留：删掉 sandbox 后 describe/事件/原因全都查不到。
+                # 与 `docker start` 语义一致，由 `docker rm` 负责清理。
                 await store.set_state(record, ContainerState.DEAD)
-                logger.error("resume readiness wait failed: %s", record.error)
+                logger.error(
+                    "resume readiness wait failed; keeping sandbox %s for "
+                    "inspection (`docker rm` to delete): %s",
+                    record.sandbox_id or record.id[:12],
+                    record.error,
+                )
                 logger.debug("resume readiness detail", exc_info=True)
                 return _err(500, format_exception_message(exc))
             if ready_status == "failed":
-                record.error = (
-                    f"sandbox failed to start: "
-                    f"{getattr(record.kube_env, 'sandbox_status', 'failed')}"
-                )
-                try:
-                    await call_environment_method(record.kube_env, "cleanup")
-                except Exception:
-                    logger.exception("resume cleanup failed")
-                record.kube_env = None
-                record.pod_name = None
+                record.error = _sandbox_start_failure(record.kube_env)
                 await store.set_state(record, ContainerState.DEAD)
+                logger.error(
+                    "sandbox failed to start; keeping sandbox %s for inspection "
+                    "(`docker rm` to delete): %s",
+                    record.sandbox_id or record.id[:12],
+                    record.error,
+                )
                 return _err(500, record.error)
             if ready_status == "stopped":
                 record.finished_at = time.time()
@@ -2553,30 +2574,27 @@ async def _start_record(
                 )
             except Exception as exc:
                 record.error = format_exception_message(exc)
-                try:
-                    await call_environment_method(kube_env, "cleanup")
-                except Exception:
-                    logger.exception("start cleanup failed")
-                record.kube_env = None
-                record.pod_name = None
+                # 失败现场必须保留：删掉 sandbox 后 describe/事件/原因全都查不到。
+                # 与 `docker start` 语义一致，由 `docker rm` 负责清理。
                 await store.set_state(record, ContainerState.DEAD)
-                logger.error("start readiness wait failed: %s", record.error)
+                logger.error(
+                    "start readiness wait failed; keeping sandbox %s for "
+                    "inspection (`docker rm` to delete): %s",
+                    record.sandbox_id or record.id[:12],
+                    record.error,
+                )
                 logger.debug("start readiness detail", exc_info=True)
                 return _err(500, format_exception_message(exc))
 
             if ready_status == "failed":
-                record.error = (
-                    f"sandbox failed to start: "
-                    f"{getattr(kube_env, 'sandbox_status', 'failed')}"
-                )
-                logger.error("sandbox failed to start: %s", record.error)
-                try:
-                    await call_environment_method(kube_env, "cleanup")
-                except Exception:
-                    logger.exception("start cleanup failed")
-                record.kube_env = None
-                record.pod_name = None
+                record.error = _sandbox_start_failure(kube_env)
                 await store.set_state(record, ContainerState.DEAD)
+                logger.error(
+                    "sandbox failed to start; keeping sandbox %s for inspection "
+                    "(`docker rm` to delete): %s",
+                    record.sandbox_id or record.id[:12],
+                    record.error,
+                )
                 return _err(500, record.error)
 
             if ready_status == "stopped":
