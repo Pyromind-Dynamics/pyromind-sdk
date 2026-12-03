@@ -9,10 +9,7 @@ Because it is the one thing that reliably runs after an abrupt daemon death, it
 also sweeps everything that death left behind — the daemon's own cleanup runs in
 a ``finally``, which ``kill -9`` skips:
 
-* the build contexts staged in the user's storage —
-  ``backend.context_staging.sweep_stale_staging``;
-* the build contexts staged **on the shared workspace filesystem** (the
-  no-upload route a JupyterLab-terminal daemon takes) —
+* the build contexts staged on the shared workspace filesystem —
   ``backend.context_staging.sweep_local_stale_staging``;
 * the build **sandboxes**, which are the more expensive leftovers because they
   keep running — ``backend.build_sandbox.sweep_stale_build_sandboxes``.
@@ -41,31 +38,6 @@ def wait_for_pid(pid: int, *, poll_interval: float = 0.5) -> None:
             # Process exists but is owned by another user; keep waiting.
             pass
         time.sleep(poll_interval)
-
-
-def sweep_leftover_builds(pid: int) -> None:
-    """Best-effort: drop staged build contexts the dead daemon left in storage.
-
-    Runs *after* the context has been restored, and never raises — restoring the
-    Docker context is this process's job, and an unreachable storage backend (or
-    an account with staging turned off) must not interfere with it.
-    """
-    try:
-        from .backend import context_staging
-
-        swept = context_staging.sweep_stale_staging(dead_pid=pid)
-    except Exception as exc:  # noqa: BLE001
-        print(
-            f"docker-rt watcher could not sweep staged build contexts: {exc}",
-            file=sys.stderr,
-        )
-        return
-    if swept:
-        print(
-            f"docker-rt watcher removed {len(swept)} leftover staged build "
-            f"context(s): {', '.join(swept)}",
-            file=sys.stderr,
-        )
 
 
 def sweep_leftover_local_builds(pid: int) -> None:
@@ -145,10 +117,8 @@ def watch_and_restore(pid: int) -> int:
     except Exception as exc:
         print(f"docker-rt watcher failed to restore context: {exc}", file=sys.stderr)
         rc = 1
-    # Cheapest first: the storage sweep is a couple of storage calls, the local
-    # sweep a directory walk, the sandbox sweep a list plus a delete per
-    # leftover.
-    _best_effort(lambda: sweep_leftover_builds(pid))
+    # Cheapest first: the local sweep is a directory walk, the sandbox sweep a
+    # list plus a delete per leftover.
     _best_effort(lambda: sweep_leftover_local_builds(pid))
     _best_effort(sweep_leftover_sandboxes)
     return rc

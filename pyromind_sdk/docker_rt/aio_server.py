@@ -3479,21 +3479,16 @@ def _drop_image_files(
                 logger.warning("docker rmi could not delete %s: %s", path, exc)
     if not archive_keys:
         return
-    try:
-        storage, bucket = context_staging.connect_storage(
-            context_staging.storage_cluster()
-        )
-    except Exception as exc:  # noqa: BLE001 - local removal already succeeded
-        logger.warning("docker rmi could not reach workspace storage: %s", exc)
-        return
+    root = context_staging.staging_workspace()
     for key in archive_keys:
         for object_name in (key, key + context_staging.IMAGE_META_SUFFIX):
+            path = os.path.join(root, object_name)
             try:
-                storage.delete_file(object_name, bucket_name=bucket)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "docker rmi could not delete %s/%s: %s", bucket, object_name, exc
-                )
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("docker rmi could not delete %s: %s", path, exc)
 
 
 async def list_images(request: web.Request) -> web.Response:
@@ -3515,16 +3510,9 @@ async def list_images(request: web.Request) -> web.Response:
     """
     from .backend import context_staging, build_sandbox, image_meta
 
-    # 没有 storage 凭据时直接报错：本地缓存只覆盖当前 daemon 构建过的镜像，
-    # 静默返回它会掩盖“workspace 归档都看不到”的配置问题。
-    if not context_staging.storage_credentials_configured():
-        return _err(
-            500,
-            "Workspace storage is not configured: set "
-            "PYROMIND_STORAGE_ACCESS_KEY and PYROMIND_STORAGE_SECRET_KEY "
-            "before running docker images.",
-        )
-
+    # Storage is optional: JupyterLab builds keep the archive on the shared
+    # workspace and the daemon's local cache; the workspace index is only a
+    # convenience for other machines. Without it, list what this daemon knows.
     store: ContainerStore = request.app["store"]
     summaries: list[dict[str, Any]] = []
     seen: set[str] = set()

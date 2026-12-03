@@ -27,8 +27,6 @@ def image_state(monkeypatch, tmp_path):
     from ..backend import build_sandbox, context_staging, image_meta
 
     state: dict[str, object] = {"images": [], "meta_calls": []}
-    monkeypatch.setenv("PYROMIND_STORAGE_ACCESS_KEY", "test-ak")
-    monkeypatch.setenv("PYROMIND_STORAGE_SECRET_KEY", "test-sk")
     monkeypatch.setattr(build_sandbox, "image_cache_dir", lambda: tmp_path)
     monkeypatch.setattr(image_meta, "forget", lambda *args, **kwargs: None)
 

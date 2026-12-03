@@ -87,7 +87,7 @@ Also unavailable: UDP publishing, privileged execution, Docker detach-key handli
 
 ## Differences from the official Docker CLI
 
-1. **Builds run inside a sandbox in the cluster.** Every step of `docker build` uses the cluster's outbound network and storage: the build context is relayed through workspace storage to the build sandbox, and the final result is archived to `/workspace/docker_images/<image-tag>.tar`. The archive is written whether or not the image is pushed; rebuilding the same destination replaces its archive.
+1. **Builds run inside a sandbox in the cluster.** Every step of `docker build` uses the cluster's outbound network. docker-rt runs in JupyterLab, so the daemon and the sandbox share `/workspace`: the context is copied straight there and the final result is archived to `/workspace/docker_images/<image-tag>.tar`. The archive is written whether or not the image is pushed; rebuilding the same destination replaces its archive.
 2. **An archive is not a runnable image.** An archive-only build does not make the image available to `docker run` — the cluster still pulls images from a registry.
 3. **`docker compose`, `docker network` and `docker buildx` are not available.** The CLI wrapper blocks every subcommand of these three; use `docker run` / `exec` / `cp`, and connect workloads with `-p` or Pod IPs.
 
@@ -103,13 +103,13 @@ On the `cn-east-1` (Shanghai) cluster, builds and pushes have the following extr
 
 ### Build
 
-The build uses Storage as temporary file storage; the final result is stored at:
+docker-rt builds in **JupyterLab**: the context is copied directly to the shared workspace (`/workspace`) and the final archive stays there:
 
 ```text
 /workspace/docker_images/<image-tag>.tar
 ```
 
-The build context reaches the sandbox automatically, with nothing to configure. When docker-rt itself runs inside the cluster — started from a JupyterLab web terminal is the recognised case — the daemon and the sandbox share the same workspace filesystem, so the context is unpacked straight onto it and kaniko builds from that directory: nothing is uploaded, nothing is copied inside the sandbox (the daemon log says `Unpacking the build context into … (shared workspace filesystem — no upload)`). Every other environment (your laptop, a plain SSH session) keeps the workspace-storage upload exactly as before.
+The build context reaches the sandbox automatically. docker-rt builds from a **JupyterLab** terminal: the daemon and the sandbox share the same `/workspace` filesystem, so the context is unpacked straight onto it and kaniko builds from that directory — nothing is uploaded and nothing is copied inside the sandbox (the log says `Unpacking the build context into … (shared workspace filesystem — no upload)`). There is no object-storage upload path.
 
 `-t` is required. A build without it fails immediately — the CLI wrapper rejects it before the context is uploaded, and the daemon rejects any other client:
 
@@ -154,7 +154,7 @@ Short tags are expanded with `DOCKER_RT_BUILD_REGISTRY` or the cluster's configu
 docker build -t myapp:dev .
 ```
 
-The result is `/workspace/docker_images/myapp_dev.tar`, stored in the remote PyroMind workspace and not downloaded automatically to your machine. Retrieve it through a workspace mount or the storage client, then load it with a local Docker Engine (`docker load` is not implemented by docker-rt).
+The result is `/workspace/docker_images/myapp_dev.tar`, stored in the shared workspace and not downloaded automatically to your machine. Retrieve it through a workspace mount, then load it with a local Docker Engine (`docker load` is not implemented by docker-rt).
 
 ## Troubleshooting
 
@@ -193,16 +193,12 @@ The daemon protects its API **only** with the transport. There is no token and n
 
 ### Build and push
 
-> The build context is staged through workspace storage, which needs its own credential pair: `PYROMIND_STORAGE_ACCESS_KEY` + `PYROMIND_STORAGE_SECRET_KEY`. These are separate from the platform API credential (`PYROMIND_API_KEY`) and are not interchangeable.
+> Builds require a **Jupyter Pod** — `HOSTNAME` must match the Jupyter pod naming rule (`jupyter` / `jupyterlab`, optionally followed by `-<pod suffix>`) — and a writable `/workspace`; the context is copied directly there. There are **no storage credentials**: the workspace index and metadata sidecars are plain files under `/workspace/docker_images`, and neither `PYROMIND_STORAGE_ACCESS_KEY` nor `PYROMIND_STORAGE_SECRET_KEY` is read.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `DOCKER_RT_BUILD_REGISTRY` | Cluster profile | Registry prefix (with namespace) used to expand short tags. |
 | `DOCKER_RT_BUILD_IMAGE` | Cluster-specific | Builder sandbox image; must include shell and `sleep` (the `-debug` variant). |
-| `DOCKER_RT_BUILD_CONTEXT_MODE` | `storage` | How the build context reaches the cluster: `storage` (the only default — staged through workspace storage, then copied locally inside the sandbox) or `upload` (the old direct upload, opt-in for environments without storage). **There is no automatic fallback**: a misconfigured storage fails the build instead of quietly taking the slow route. |
-| `PYROMIND_STORAGE_ACCESS_KEY` | unset | The storage **access key**. Independent of the platform `PYROMIND_API_KEY`; when missing or wrong the build fails with `storage connection failed`. |
-| `PYROMIND_STORAGE_SECRET_KEY` | unset | The storage **secret key**, paired with the access key above. `/storage_info` no longer returns it; set it yourself. |
-| `PYROMIND_STORAGE_ENDPOINT` | per cluster (automatic) | Storage endpoint. Builds/pushes get it from `/storage_info`; `StorageClient` falls back to `CLUSTER_STORAGE_ENDPOINTS`. Normally no need to set it. |
 | `DOCKER_RT_REGISTRY_NAMESPACE` | Cluster profile | Namespace for short tags. |
 
 ### Ports

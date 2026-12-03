@@ -22,12 +22,10 @@ The control flow (see ``docker_rt/README.md`` for the operator-facing view)::
       → exec ["sh", "-c", status]  ↺ until done        # short polls, incremental log
       → read digest → register short-name alias → cleanup()
 
-When the daemon itself runs inside the cluster — started from a JupyterLab web
-terminal is the recognised case, see :mod:`.jupyter_env` — the "stage" step
-writes the context straight onto the shared workspace filesystem instead of
-uploading it to object storage, so it never travels over the network at all.
-Everything after that step is shared with the upload route; see
-:mod:`.context_staging`.
+docker-rt runs from a JupyterLab web terminal (see :mod:`.jupyter_env`), where
+the daemon and the build sandbox share ``/workspace``: the "stage" step writes
+the context straight onto that filesystem, so nothing is uploaded and nothing
+travels over the network. See :mod:`.context_staging`.
 
 The build is **detached**, and that is load-bearing rather than incidental: the
 sandbox agent rejects any single exec asking for more than 600 s, so one call
@@ -323,8 +321,8 @@ async def sweep_stale_build_sandboxes(*, client: Any | None = None) -> list[str]
     The normal path — the daemon's ``finally`` calling ``sandbox.cleanup()`` —
     covers every way a *build* can end, but only while the process is alive to
     run it. After a ``kill -9`` nothing deletes it, and unlike the staged
-    context (see :func:`context_staging.sweep_stale_staging`) it is not just
-    wasted storage: the sandbox keeps running.
+    context (see :func:`context_staging.sweep_local_stale_staging`) it is not
+    just wasted disk: the sandbox keeps running.
 
     The rule is the whole of it: a sandbox whose name starts with
     :data:`BUILD_SANDBOX_NAME_STEM` is ours, and ours are disposable — the only
@@ -603,17 +601,6 @@ def start_script(
     )
 
 
-def _single_file_tar(name: str, payload: bytes) -> bytes:
-    """A tar containing exactly one file — what ``put_archive`` expects."""
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tar:
-        info = tarfile.TarInfo(name=name)
-        info.size = len(payload)
-        info.mode = 0o644
-        tar.addfile(info, io.BytesIO(payload))
-    return buf.getvalue()
-
-
 #: 客户端**可能**发来已经压过的 build context —— moby 的 daemon 就是靠 magic 嗅探再解压的
 #: （``archive.DecompressStream``），所以我们也必须这么做。不这么做的话我们会把它**再压一层**，
 #: 于是 kaniko 解开外层后拿到一个压缩流，tar 直接报
@@ -671,17 +658,6 @@ def decompress_build_context(blob: bytes) -> bytes:
             f"the build context looks {kind}-compressed but cannot be unpacked: {_error_text(exc)}"
         ) from exc
     raise ValueError(f"unsupported build-context compression: {kind}")
-
-
-def pack_build_context(tar_bytes: bytes) -> bytes:
-    """Gzip the Docker build context — kaniko's ``tar://`` scheme needs gzip.
-
-    客户端可能**已经压过**（见 :func:`context_compression`）；那就先解开再压。
-    直接压两层的话，kaniko 只会报 ``archive/tar: invalid tar header``。
-    """
-    return gzip.compress(
-        decompress_build_context(tar_bytes), compresslevel=1, mtime=0
-    )
 
 
 def context_warn_bytes() -> int:
@@ -1083,7 +1059,9 @@ async def build_in_sandbox(
         if next_memory is None or next_cpu is None:
             yield buildkit.error_event(
                 "build sandbox died before reporting an exit code "
-                f"(likely OOM-killed; limit {memory})"
+                f"(likely OOM-killed; limit {memory}).\n"
+                "If the build is being killed by OOM, set "
+                "DOCKER_RT_BUILD_SANDBOX_MEMORY to a higher value."
             )
             return
         dead = signal.get("sandbox")
@@ -1096,7 +1074,8 @@ async def build_in_sandbox(
             "stream": (
                 "build sandbox died before reporting an exit code "
                 f"(likely OOM-killed; limit {memory}).\n"
-                f"Retried with {next_memory}.\n"
+                f"Retried with {next_memory}; if it is killed again by OOM, set "
+                "DOCKER_RT_BUILD_SANDBOX_MEMORY to a higher value.\n"
             )
         }
         memory, cpu = next_memory, next_cpu
@@ -1177,132 +1156,49 @@ async def _build_once(
     #   ``<prefix>/<build-id>/context/`` and kaniko builds out of that
     #   directory through the mount. Nothing is uploaded, nothing is copied
     #   inside the sandbox, and no archive is ever produced.
-    # * **anywhere else**: gzip the context and upload it to the user's
-    #   workspace storage, then let the sandbox copy it in (the storage route).
+    #   This is the only supported route; there is no object-storage upload.
     #
     # ``stager`` outlives ``staging``: whatever we put on the filesystem still
     # has to be removed, even when the mount turns out to be unusable.
     staging: context_staging.StagingPlan | None = None
     stager: Any | None = None
-    packed: bytes | None = None
     local_context: str | None = None
 
-    use_local = (
-        context_staging.staging_enabled()
-        and context_staging.local_staging_requested()
-    )
-    if use_local and not context_staging.local_workspace_ready():
-        # Only reachable if someone forced the local route by hand; ``auto``
-        # cannot get here because local_staging_requested() already checked.
+    if not context_staging.local_workspace_ready():
         yield buildkit.error_event(
-            "DOCKER_RT_BUILD_CONTEXT_MODE=local, but this daemon does not run "
-            "inside the cluster: no jupyter-lab process in its parent chain, "
-            f"and/or {context_staging.staging_workspace()} is not a writable "
-            "directory. Unset it to go back to the automatic behaviour"
+            "docker-rt builds require a Jupyter Pod (HOSTNAME matches the "
+            "Jupyter pod naming rule) and a writable "
+            f"{context_staging.staging_workspace()}: the build context is copied "
+            "there directly. Storage upload is no longer supported."
         )
         return
 
-    if use_local:
-        plan = context_staging.plan_staging(archive=kaniko.context_archive_name())
-        stager = context_staging.LocalStager(plan)
-        unpack_started = time.monotonic()
-        try:
-            yield stage(
-                f"Unpacking the build context into {stager.describe()} "
-                "(shared workspace filesystem — no upload)…"
-            )
-            unpack_task = asyncio.ensure_future(
-                asyncio.to_thread(stager.unpack, decompress_build_context(tar_bytes))
-            )
-            async for event in _heartbeat(
-                unpack_task, label="the build context to be unpacked"
-            ):
-                yield event
-            await unpack_task
-        except Exception as exc:
-            if context_staging.staging_mode() == "local":
-                # The operator ruled the other routes out; honour that.
-                yield buildkit.error_event(
-                    f"cannot unpack the build context: {_error_text(exc)}"
-                )
-                return
-            logger.warning("local context staging unavailable: %s", exc)
-            yield stage(
-                "Could not unpack the build context into the shared workspace "
-                f"({_error_text(exc)}); falling back to the workspace storage route"
-            )
-            stager = None
-        else:
-            staging = plan
-            local_context = plan.staged_context
-            yield stage(
-                f"Build context unpacked in {time.monotonic() - unpack_started:.1f}s"
-            )
-
-    if staging is None:
-        # Pack once, before spending a sandbox: it is the slowest purely-local
-        # step, and its failure should not cost a sandbox. The local route
-        # skips this entirely — its context is already in place.
-        try:
-            pack_started = time.monotonic()
-            yield stage(
-                f"Packing the build context ({human_size(len(tar_bytes))} as received)…"
-            )
-            arrived_as = context_compression(tar_bytes)
-            if arrived_as:
-                # 这条很重要：否则"客户端压过"这件事在日志里完全看不出来，
-                # 而它的症状（archive/tar: invalid tar header）看起来像我们自己坏了。
-                yield stage(
-                    f"  the client sent it {arrived_as}-compressed; unwrapping it, "
-                    "then re-gzipping for kaniko"
-                )
-            packed = pack_build_context(tar_bytes)
-        except Exception as exc:
-            yield buildkit.error_event(f"cannot pack the build context: {_error_text(exc)}")
-            return
+    plan = context_staging.plan_staging(archive=kaniko.context_archive_name())
+    stager = context_staging.LocalStager(plan)
+    unpack_started = time.monotonic()
+    try:
         yield stage(
-            f"Build context packed: {human_size(len(packed))} gzipped "
-            f"in {time.monotonic() - pack_started:.1f}s"
+            f"Unpacking the build context into {stager.describe()} "
+            "(shared workspace filesystem — no upload)…"
         )
-
-        # A failed local unpack falls through to the direct upload rather than
-        # retrying storage: both end on the same filesystem, so the independent
-        # fallback is the sandbox-local one.
-        if not use_local and context_staging.staging_enabled():
-            stager = context_staging.StorageStager(
-                context_staging.plan_staging(archive=kaniko.context_archive_name())
-            )
-            upload_started = time.monotonic()
-            try:
-                yield stage(f"Staging the build context at {stager.describe()}…")
-                upload_task = asyncio.ensure_future(
-                    asyncio.to_thread(stager.upload, packed)
-                )
-                async for event in _heartbeat(
-                    upload_task, label="the build context to upload"
-                ):
-                    yield event
-                await upload_task
-            except Exception as exc:
-                if context_staging.staging_required():
-                    # ``storage`` mode is the operator ruling the direct upload
-                    # out; a failed stage is a failure, not an invitation to
-                    # take the route they rejected.
-                    yield buildkit.error_event(
-                        f"cannot stage the build context: {_error_text(exc)}"
-                    )
-                    return
-                logger.warning("context staging unavailable: %s", exc)
-                yield stage(
-                    f"Workspace staging unavailable ({_error_text(exc)}); uploading directly"
-                )
-                stager = None
-            else:
-                staging = stager.plan
-                yield stage(
-                    f"Build context staged in "
-                    f"{time.monotonic() - upload_started:.1f}s"
-                )
+        unpack_task = asyncio.ensure_future(
+            asyncio.to_thread(stager.unpack, decompress_build_context(tar_bytes))
+        )
+        async for event in _heartbeat(
+            unpack_task, label="the build context to be unpacked"
+        ):
+            yield event
+        await unpack_task
+    except Exception as exc:
+        yield buildkit.error_event(
+            f"cannot unpack the build context: {_error_text(exc)}"
+        )
+        return
+    staging = plan
+    local_context = plan.staged_context
+    yield stage(
+        f"Build context unpacked in {time.monotonic() - unpack_started:.1f}s"
+    )
 
     signal = signal if signal is not None else {}
     sandbox = None
@@ -1340,49 +1236,16 @@ async def _build_once(
                 entrypoint=["sleep", "infinity"],
             )
 
-        def _mounts_for(plan: context_staging.StagingPlan | None) -> list[dict[str, Any]]:
-            """The archive directory, plus the staged context when there is one.
-
-            The images mount is never the entry dropped on a retry: the archive
-            is the build's output. The staged context has no fallback route —
-            without this mount the build cannot be fed at all.
-            """
-            mounts = [images_mount_spec()]
-            if plan is not None:
-                mounts.append(context_staging.mount_spec(plan))
-            return mounts
+        def _mounts_for(plan: context_staging.StagingPlan) -> list[dict[str, Any]]:
+            return [images_mount_spec(), context_staging.mount_spec(plan)]
 
         try:
             sandbox = await _create_sandbox_with(_mounts_for(staging))
         except Exception as exc:
-            if staging is None:
-                yield buildkit.error_event(
-                    f"cannot create build sandbox ({build_executor()}): {_error_text(exc)}"
-                )
-                return
-            if context_staging.staging_required():
-                # ``storage`` mode is the operator ruling the direct upload out;
-                # a mount that cannot be created is a staging failure, not an
-                # invitation to fall back to the route they rejected.
-                yield buildkit.error_event(
-                    f"cannot mount the staged build context ({_error_text(exc)})"
-                )
-                return
-            # The staging mount is the one part of this that depends on the
-            # cluster's storage layout; the direct upload is known to work, so
-            # give the build a second chance rather than failing on the
-            # optimisation. The images mount stays: without it there is nowhere
-            # for the archive to go.
-            logger.warning("build sandbox with a staged-context mount failed: %s", exc)
-            yield stage(f"Cannot mount the staged context ({_error_text(exc)}); retrying without it")
-            staging = None
-            try:
-                sandbox = await _create_sandbox_with(_mounts_for(None))
-            except Exception as exc2:
-                yield buildkit.error_event(
-                    f"cannot create build sandbox ({build_executor()}): {_error_text(exc2)}"
-                )
-                return
+            yield buildkit.error_event(
+                f"cannot create build sandbox ({build_executor()}): {_error_text(exc)}"
+            )
+            return
         signal["sandbox"] = sandbox
         yield stage(
             f"Build sandbox {getattr(sandbox, 'sandbox_id', '?')} created; "
@@ -1417,199 +1280,8 @@ async def _build_once(
             )
             return
 
-        if local_context is not None and staging is not None:
-            # The local route's replacement for the byte-size check: prove the
-            # mount really exposes the unpacked context before kaniko starts.
-            # A wrong subPath (or a sandbox that cannot see the shared
-            # filesystem) must fall back here, not surface later as a confusing
-            # COPY error that reads like a broken Dockerfile.
-            check_started = time.monotonic()
-            yield stage(f"Checking the unpacked context at {local_context}…")
-            check_task = asyncio.ensure_future(
-                asyncio.wait_for(
-                    _run_exec(
-                        sandbox,
-                        context_staging.verify_context_script(staging),
-                        timeout=STAGE_IN_TIMEOUT_S,
-                    ),
-                    _exec_deadline(STAGE_IN_TIMEOUT_S),
-                )
-            )
-            checked: _ExecResult | None = None
-            try:
-                async for event in _heartbeat(
-                    check_task, label="the unpacked context to be verified"
-                ):
-                    yield event
-                checked = await check_task
-            except Exception as exc:
-                logger.warning("unpacked context check failed: %s", exc)
-                # 脚本是"先校验、再打标记"的顺序：标记已经到了就说明目录没问题，
-                # 只是 exit 帧丢了（见 _run_exec 里的注释）。
-                checked = _partial_result(exc)
-            entries = (
-                context_staging.parse_context_entries(checked.stdout) if checked else None
-            )
-            if checked is None:
-                reason = "the check did not complete"
-            elif entries is not None:
-                # 条目标记只在目录存在且非空后打印，是唯一可信证据；退出码会被
-                # 网关抖动错报成 1（2026-11-27 实测），不能拿它判死。
-                reason = ""
-            elif checked.returncode != 0:
-                reason = checked.stderr.strip() or f"exit code {checked.returncode}"
-            else:
-                reason = "the check reported nothing"
-            if reason:
-                if context_staging.staging_mode() == "local":
-                    yield buildkit.error_event(
-                        f"cannot use the unpacked build context ({reason})"
-                    )
-                    return
-                logger.warning("unpacked context unusable (%s)", reason)
-                yield stage(f"Unpacked context unusable ({reason}); uploading directly")
-                staging = None
-                local_context = None
-                try:
-                    packed = pack_build_context(tar_bytes)
-                except Exception as exc:
-                    yield buildkit.error_event(
-                        f"cannot pack the build context: {_error_text(exc)}"
-                    )
-                    return
-            else:
-                yield stage(
-                    f"Build context in place ({entries} entries) after "
-                    f"{time.monotonic() - check_started:.1f}s"
-                )
-        elif staging is not None:
-            copy_started = time.monotonic()
-            yield stage(f"Copying the staged context into {kaniko.build_workdir()}…")
-            copy_task = asyncio.ensure_future(
-                asyncio.wait_for(
-                    _run_exec(
-                        sandbox,
-                        context_staging.stage_in_script(
-                            staging,
-                            workdir=kaniko.build_workdir(),
-                            expected_size=len(packed or b""),
-                        ),
-                        timeout=STAGE_IN_TIMEOUT_S,
-                    ),
-                    _exec_deadline(STAGE_IN_TIMEOUT_S),
-                )
-            )
-            copied: _ExecResult | None = None
-            recovered = False
-            try:
-                async for event in _heartbeat(
-                    copy_task, label="the staged context to be copied"
-                ):
-                    yield event
-                copied = await copy_task
-            except Exception as exc:
-                logger.warning("staged context copy failed: %s", exc)
-                # The script is ordered "copy → verify the size → clean up →
-                # print the marker", so a marker in the bytes that did arrive
-                # proves the copy finished and only the exit frame was lost
-                # (2026-10-23: exactly 30 stdout bytes = the marker line, and the
-                # build re-uploaded 650 KiB for nothing). Anything less than the
-                # full marker still falls back to the direct upload.
-                copied = _partial_result(exc)
-                recovered = copied is not None
-            staged_bytes = (
-                context_staging.parse_staged_size(copied.stdout) if copied else None
-            )
-            # The size check is deliberate: a mount that is not actually writable
-            # or not actually the workspace produces a short file, and a
-            # truncated context.tar.gz would only surface much later as an
-            # unrelated kaniko error.
-            #
-            # 尺寸标记是**唯一可信的成功证据**：脚本只在 cp、尺寸比对、rm 都
-            # 走完以后才打印它。退出码反而不可靠——2026-11-27 实测：pre 网关
-            # 抖动时，同一条把活干完的 exec 会偶发回 exit 1（甚至 -1），
-            # 只看退出码会把成功的拷贝判死。
-            size_marker_ok = (
-                staged_bytes is not None and staged_bytes == len(packed or b"")
-            )
-            detail = copied.stderr.strip() or copied.stdout.strip() if copied else ""
-            if copied is None:
-                reason = "the copy did not complete"
-            elif size_marker_ok:
-                # 标记+尺寸都过：以它们为准，退出码不作数。
-                reason = ""
-            elif staged_bytes is None:
-                # 只报 "exit code N" 时无从下手：rift exec 的 stderr 偶尔会丢尾部，
-                # 部分 shell/命令把错误写到 stdout。两个通道都带上（截断尾部）。
-                reason = "the copy reported no size"
-                if detail:
-                    reason += f": {detail[-400:]}"
-            elif copied.returncode != 0 and detail:
-                reason = detail[-400:]
-            else:
-                reason = f"size mismatch ({staged_bytes} of {len(packed)} bytes)"
-            if reason:
-                # 失败时把 exec 的完整结果落日志：事后 staging 目录会被 cleanup
-                # 删掉，只有这两个通道能说明"到底哪一步退出了"（2026-11-27 现场
-                # 只看到 exit code 1、stderr 为空，无法定位）。
-                logger.warning(
-                    "stage-in failed: rc=%s stdout=%r stderr=%r",
-                    getattr(copied, "returncode", None),
-                    ((copied.stdout or "")[-400:] if copied else ""),
-                    ((copied.stderr or "")[-400:] if copied else ""),
-                )
-                # Same reasoning as the refused mount above: a staged context
-                # that did not survive the copy is a failure. Re-uploading it
-                # would hide a broken mount behind a build that happens to work.
-                yield buildkit.error_event(
-                    f"cannot use the staged build context ({reason})"
-                )
-                return
-            else:
-                if recovered:
-                    yield stage(
-                        "The copy's exit frame was lost, but the size marker had "
-                        f"already arrived ({staged_bytes} bytes) — continuing"
-                    )
-                elif copied.returncode != 0:
-                    yield stage(
-                        f"stage-in reported exit {copied.returncode} after the "
-                        f"{staged_bytes}-byte size marker (gateway/stream blip) — "
-                        "continuing"
-                    )
-                yield stage(
-                    f"Build context copied in {time.monotonic() - copy_started:.1f}s"
-                )
-
-        if staging is None:
-            if packed is None:  # only possible if a fallback lost the bytes
-                yield buildkit.error_event("the build context was never packed")
-                return
-            upload_started = time.monotonic()
-            try:
-                context_tar = _single_file_tar(kaniko.context_archive_name(), packed)
-                yield stage(
-                    f"Uploading the build context ({human_size(len(context_tar))}) "
-                    f"into {kaniko.build_workdir()}…"
-                )
-                upload_task = asyncio.ensure_future(
-                    sandbox.put_archive(kaniko.build_workdir(), context_tar)
-                )
-                async for event in _heartbeat(
-                    upload_task, label="the build context to upload"
-                ):
-                    yield event
-                await upload_task
-            except Exception as exc:
-                yield buildkit.error_event(f"cannot upload build context: {_error_text(exc)}")
-                return
-            yield stage(
-                f"Build context uploaded after {time.monotonic() - upload_started:.1f}s"
-            )
-
-        # The argv is built here because it depends on the transport: a local
-        # context is read in place (``dir://…``), the storage route reads the
-        # archive kaniko unpacks itself (``tar://…``).
+        # The argv is built here: the context directory is read in place by
+        # kaniko (``dir://…``), no archive or upload step exists.
         script = start_script(
             destinations=destinations,
             dockerfile=dockerfile,

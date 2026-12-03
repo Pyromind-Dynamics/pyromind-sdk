@@ -124,19 +124,6 @@ def test_parse_destination_rejects_an_empty_ref() -> None:
         rc.parse_destination("")
 
 
-def test_listing_fallback_reports_a_missing_tag() -> None:
-    """`docker push repo` means `:latest`; missing means Docker's tag error."""
-    from .test_image_index import _Storage
-
-    storage = _Storage({"docker_images/docker.io_ns_app_dev0.tar": b"x"})
-    with pytest.raises(rc.ArchiveNotFound) as excinfo:
-        rc._find_archive_by_listing(
-            storage, "bucket", "docker_images/", "docker.io/ns/app:latest"
-        )
-
-    assert "dev0" in str(excinfo.value)
-
-
 def test_push_refuses_without_credentials(tmp_path: Path) -> None:
     """No credentials → the message tells the user to log in to that registry."""
     with pytest.raises(rc.PushError) as excinfo:
@@ -309,68 +296,81 @@ def test_archive_name_detection_survives_cli_normalization() -> None:
     assert not rc.is_archive_name("app")
 
 
-def test_locate_archive_downloads_from_workspace(
+def test_locate_archive_finds_the_workspace_file_from_the_index(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The archive is not local, so it is streamed out of the workspace."""
+    """The JupyterLab workspace is a local directory; the index names the file."""
     from ..backend import build_sandbox, context_staging
-    from .test_image_index import _Storage
 
     cache = tmp_path / "cache"
     cache.mkdir()
     monkeypatch.setattr(build_sandbox, "image_cache_dir", lambda: cache)
-    monkeypatch.setattr(context_staging, "storage_cluster", lambda: "test")
-    objects = {
-        "docker_images/reg.example.com_ns_app_1.tar": b"tar-bytes" * 100,
-    }
-    storage = _Storage(objects)
-    monkeypatch.setattr(
-        context_staging, "connect_storage", lambda cluster=None: (storage, "b")
-    )
+    workspace = tmp_path / "workspace"
+    images = workspace / "docker_images"
+    images.mkdir(parents=True)
+    monkeypatch.setenv("DOCKER_RT_BUILD_STAGING_WORKSPACE", str(workspace))
     context_staging._INDEX_CACHE.clear()
-    messages: list[str] = []
+
+    archive = images / "app.tar"
+    archive.write_bytes(b"tar-bytes" * 100)
+    context_staging.upsert_image_index(
+        tags=["reg.example.com/ns/app:1"],
+        archive="docker_images/app.tar",
+        size=archive.stat().st_size,
+    )
 
     path, cleanup = rc.locate_archive(
         "reg.example.com/ns/app:1",
-        images_dir=str(tmp_path / "mount"),
-        progress=messages.append,
+        images_dir=str(tmp_path / "empty-mount"),
     )
 
+    assert path == archive
     assert path.read_bytes() == b"tar-bytes" * 100
-    assert any(message.startswith("Downloading") for message in messages)
-    # The gateway read is slow; the archive must be kept for the next push.
-    cached = cache / "reg.example.com_ns_app_1.tar"
-    assert cached.read_bytes() == b"tar-bytes" * 100
-    meta = json.loads((cache / (cached.name + ".meta.json")).read_text())
-    assert meta["tags"] == ["reg.example.com/ns/app:1"]
     cleanup()
-    assert not path.exists()
-    assert cached.exists()
+    assert archive.exists()
 
 
-def test_locate_archive_falls_back_to_a_directory_scan(
+def test_locate_archive_finds_a_renamed_file_on_the_mount(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A different namespace/canonical name still finds the one matching tar."""
-    from ..backend import build_sandbox, context_staging
-    from .test_image_index import _Storage
+    """A mount file whose name differs still matches by its sidecar tag."""
+    from ..backend import build_sandbox
 
     cache = tmp_path / "cache"
     cache.mkdir()
     monkeypatch.setattr(build_sandbox, "image_cache_dir", lambda: cache)
-    monkeypatch.setattr(context_staging, "storage_cluster", lambda: "test")
-    storage = _Storage({"docker_images/ns_app_1.tar": b"legacy"})
-    monkeypatch.setattr(
-        context_staging, "connect_storage", lambda cluster=None: (storage, "b")
+    mount = tmp_path / "mount"
+    mount.mkdir()
+    (mount / "ns_app_1.tar").write_bytes(b"legacy")
+    (mount / "ns_app_1.tar.meta.json").write_text(
+        json.dumps({"tags": ["docker.io/library/app:1"]}), encoding="utf-8"
     )
-    context_staging._INDEX_CACHE.clear()
 
     path, cleanup = rc.locate_archive(
-        "docker.io/library/app:1", images_dir=str(tmp_path / "mount")
+        "docker.io/library/app:1", images_dir=str(mount)
     )
 
     assert path.read_bytes() == b"legacy"
     cleanup()
+
+
+def test_locate_archive_reports_no_local_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ..backend import build_sandbox, context_staging
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setattr(build_sandbox, "image_cache_dir", lambda: cache)
+    monkeypatch.setenv("DOCKER_RT_BUILD_STAGING_WORKSPACE", str(tmp_path / "ws"))
+    context_staging._INDEX_CACHE.clear()
+
+    with pytest.raises(rc.ArchiveNotFound) as excinfo:
+        rc.locate_archive(
+            "reg.example.com/ns/app:1", images_dir=str(tmp_path / "mount")
+        )
+
+    assert "no local archive" in str(excinfo.value)
 
 
 def test_locate_archive_uses_the_cache_sidecar_for_a_renamed_archive(

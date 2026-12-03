@@ -87,7 +87,7 @@ PyroMind 后端（默认后端）没有 Kubernetes API 端口转发端点，因�
 
 ## 与官方 Docker CLI 的差异
 
-1. **构建在集群 Sandbox 内执行。** `docker build` 的每一步都使用集群的出网能力和集群的存储：构建上下文经 workspace storage 中转给构建 Sandbox，构建完成后最终结果归档存储在 `/workspace/docker_images/<image-tag>.tar`。无论是否推送镜像都会写入归档，重复构建覆盖同名归档。
+1. **构建在集群 Sandbox 内执行。** `docker build` 的每一步都使用集群的出网能力。docker-rt 运行在 JupyterLab 中，daemon 与 Sandbox 共享 `/workspace`：context 直接拷贝到该目录，构建结果归档到 `/workspace/docker_images/<image-tag>.tar`。无论是否推送镜像都会写入归档，重复构建覆盖同名归档。
 2. **归档不是可运行的镜像。** 仅生成归档不会让镜像可被 `docker run` 使用——集群运行镜像仍需从镜像仓库拉取。
 3. **`docker compose`、`docker network`、`docker buildx` 不可用。** CLI 包装器会拦截这三个命令的全部子命令；改用 `docker run` / `exec` / `cp`，负载互联使用 `-p` 或 Pod IP。
 
@@ -103,13 +103,13 @@ PyroMind 后端（默认后端）没有 Kubernetes API 端口转发端点，因�
 
 ### 构建
 
-构建使用 Storage 作为临时文件存储，构建完成后最终结果存储地址为：
+docker-rt 在 **JupyterLab** 内构建：context 直接拷贝到共享 workspace（`/workspace`），最终归档也保留在那里：
 
 ```text
 /workspace/docker_images/<image-tag>.tar
 ```
 
-构建上下文会**自动**送达 Sandbox，不需要任何配置。当 docker-rt 自身运行在集群内时——从 JupyterLab Web 终端启动即属于此种情况——daemon 与构建 Sandbox 挂载着同一个共享 workspace 文件系统，上下文会被直接解包到该文件系统，kaniko 从这个目录构建：不上传、Sandbox 内也不再复制（daemon 日志显示 `Unpacking the build context into … (shared workspace filesystem — no upload)`）。其他环境（本机、普通 SSH 会话）保持原来的存储上传路径不变。
+构建上下文会**自动**送达 Sandbox。docker-rt 在 **JupyterLab** 终端中构建：daemon 与 Sandbox 共享同一个 `/workspace` 文件系统，上下文直接解包到该目录，kaniko 从这里读取——不上传、Sandbox 内也不再复制（日志显示 `Unpacking the build context into … (shared workspace filesystem — no upload)`）。不存在对象存储上传路径。
 
 `-t` 必填。缺少时立即失败——CLI wrapper 在上传 context 之前拦截，daemon 对其余客户端兜底：
 
@@ -154,7 +154,7 @@ docker push registry.example.com/team/myapp:dev
 docker build -t myapp:dev .
 ```
 
-产物为 `/workspace/docker_images/myapp_dev.tar`，位于远端 PyroMind workspace，不会自动下载到本机；可通过 workspace 挂载或 storage 客户端取回，再用本地 Docker Engine 导入（`docker load` 未由 docker-rt 实现）。
+产物为 `/workspace/docker_images/myapp_dev.tar`，位于共享 workspace，不会自动下载到本机；可通过 workspace 挂载取回，再用本地 Docker Engine 导入（`docker load` 未由 docker-rt 实现）。
 
 ## 故障排查
 
@@ -193,16 +193,12 @@ daemon 的 API **只靠传输层**做访问控制，没有 token、也没有 TLS
 
 ### 构建与推送
 
-> 构建上下文经 workspace storage 中转，需要**一对独立的 storage 凭据**：`PYROMIND_STORAGE_ACCESS_KEY` + `PYROMIND_STORAGE_SECRET_KEY`。它们与平台 API 凭据 `PYROMIND_API_KEY` 是两套值，不能互相替代。
+> 构建要求运行在 **Jupyter Pod** 内（`HOSTNAME` 符合 Jupyter pod 命名规则：`jupyter` / `jupyterlab`，可带 `-<pod 后缀>`）且 `/workspace` 可写；context 直接拷贝到该目录。**不需要 storage 凭据**：workspace 索引和元数据侧车就是 `/workspace/docker_images` 下的普通文件，`PYROMIND_STORAGE_ACCESS_KEY` / `PYROMIND_STORAGE_SECRET_KEY` 不会被读取。
 
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
 | `DOCKER_RT_BUILD_REGISTRY` | 集群配置 | 补全短镜像标签时使用的仓库前缀（含命名空间）。 |
 | `DOCKER_RT_BUILD_IMAGE` | 随集群选择 | 临时构建 Sandbox 使用的镜像；必须包含 shell 和 `sleep`（`-debug` 版本）。 |
-| `DOCKER_RT_BUILD_CONTEXT_MODE` | `storage` | 构建上下文如何进集群：`storage`（唯一默认，经 workspace storage 中转，集群内本地 `cp`）或 `upload`（旧的直传，仅供没有 storage 的环境**显式**选用）。**没有自动回退**：storage 配置错误会直接让构建失败，而不是悄悄走慢速直传。 |
-| `PYROMIND_STORAGE_ACCESS_KEY` | 未设置 | storage 的 **access key**。与平台 `PYROMIND_API_KEY` 无关，是用户从 storage 侧拿到的独立凭据；没填或不对时构建直接报 `storage connection failed`。 |
-| `PYROMIND_STORAGE_SECRET_KEY` | 未设置 | storage 的 **secret key**，与上面的 access key 成对。`/storage_info` 不再返回，需要用户自行填写。 |
-| `PYROMIND_STORAGE_ENDPOINT` | 按集群自动 | storage 端点。构建/推送时由 `/storage_info` 下发；`StorageClient` 回退到 `CLUSTER_STORAGE_ENDPOINTS`。通常不需要设置。 |
 | `DOCKER_RT_REGISTRY_NAMESPACE` | 集群配置 | 短标签使用的命名空间。 |
 
 ### 端口
