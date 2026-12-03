@@ -418,6 +418,13 @@ class SandboxResponse(BaseModel):
             "terminal/exec-stream WebSockets for exec and cp."
         ),
     )
+    fail_reason: Optional[str] = Field(
+        default=None,
+        description=(
+            "Why the sandbox failed to start, from the platform's "
+            "last_event_reason feature."
+        ),
+    )
 
 
 
