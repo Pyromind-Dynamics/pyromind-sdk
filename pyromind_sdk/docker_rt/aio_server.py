@@ -3465,6 +3465,24 @@ def _image_entry_for_tag(tag: str) -> dict[str, Any] | None:
     meta = _image_meta_for(tag)
     archive = str(meta.get("archive") or "")
     if not archive:
+        # 索引可能还没有生成（daemon 刚启动、首次 listing 前），或本地缓存侧车
+        # 缺 archive 字段。扫一次 workspace 再按 tag 匹配，否则 docker tag 只会
+        # 登记内存名字，push 时报 tag does not exist。
+        from .backend import context_staging
+
+        try:
+            entries = context_staging.list_workspace_images()
+        except Exception:  # noqa: BLE001 - absence of storage is not an error
+            entries = []
+        for item in entries:
+            item_archive = str(item.get("archive") or "")
+            if not item_archive:
+                continue
+            if context_staging.tags_equivalent(tag, str(item.get("tag") or "")):
+                meta = item
+                archive = item_archive
+                break
+    if not archive:
         return None
     return {
         "tag": tag,

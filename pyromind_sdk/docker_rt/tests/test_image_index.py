@@ -223,6 +223,45 @@ def test_add_image_tag_keeps_siblings_and_moves_a_target(monkeypatch, tmp_path) 
     assert by_tag["docker.io/ns/a:1"]["archive"] == "docker_images/a.tar"
 
 
+def test_tags_equivalent_only_folds_docker_hub_prefixes() -> None:
+    # Docker Hub 的三种官方写法互通
+    assert cs.tags_equivalent("app:1", "docker.io/library/app:1")
+    assert cs.tags_equivalent("app:1", "library/app:1")
+    assert cs.tags_equivalent("docker.io/ns/app:1", "ns/app:1")
+    # 不同命名空间只是最后一段同名，不能当成同一个 tag
+    assert not cs.tags_equivalent("app:1", "ns/app:1")
+    assert not cs.tags_equivalent("alice/app:1", "bob/app:1")
+
+
+def test_lookup_does_not_cross_namespaces(monkeypatch, tmp_path) -> None:
+    """push ``alice/app`` 不能被模糊匹配到 ``library/app`` 的归档。"""
+    _wire(monkeypatch, tmp_path)
+    cs.write_image_index([], complete=True)
+    cs.upsert_image_index(
+        tags=["docker.io/library/app:1"], archive="docker_images/app.tar"
+    )
+
+    assert cs.lookup_image_archive("alice/app:1") is None
+    assert cs.lookup_image_archive("docker.io/library/app:1") is not None
+
+
+def test_add_image_tag_keeps_same_name_in_another_namespace(monkeypatch, tmp_path) -> None:
+    """``docker tag library/app`` → ``alice/app`` 不能覆盖或替换原条目。"""
+    _wire(monkeypatch, tmp_path)
+    cs.write_image_index([], complete=True)
+    cs.upsert_image_index(
+        tags=["docker.io/library/app:1"], archive="docker_images/app.tar"
+    )
+
+    entry = cs.lookup_image_archive("docker.io/library/app:1")
+    assert entry is not None
+    cs.add_image_tag(source_entry=entry, target_tag="alice/app:1")
+
+    by_tag = {item["tag"]: item for item in cs.read_image_index()["images"]}
+    assert by_tag["docker.io/library/app:1"]["archive"] == "docker_images/app.tar"
+    assert by_tag["alice/app:1"]["archive"] == "docker_images/app.tar"
+
+
 def test_append_image_meta_tags_merges_and_recreates(monkeypatch, tmp_path) -> None:
     images = _wire(monkeypatch, tmp_path)
     _archive(images, "docker.io/ns/app:1")

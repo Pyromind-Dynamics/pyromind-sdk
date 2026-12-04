@@ -385,7 +385,7 @@ def test_locate_archive_uses_the_cache_sidecar_for_a_renamed_archive(
     archive = cache / "renamed.tar"
     archive.write_bytes(b"cached")
     (cache / "renamed.tar.meta.json").write_text(
-        json.dumps({"tags": ["docker.io/ns/app:1"]}), encoding="utf-8"
+        json.dumps({"tags": ["app:1"]}), encoding="utf-8"
     )
 
     found, cleanup = rc.locate_archive(

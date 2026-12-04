@@ -126,6 +126,63 @@ async def test_tag_resolves_the_source_by_full_and_short_image_id(
 
 
 @pytest.mark.asyncio
+async def test_tag_same_repo_name_in_another_namespace_is_not_a_noop(
+    aiohttp_client, image_state
+) -> None:
+    """``docker tag library/app alice/app`` 是有效的重命名，不能静默 no-op。"""
+    from ..aio_server import create_aio_app
+
+    source = "gemini-web-to-api:test-99"
+    target = "jiangwc3439/gemini-web-to-api:test-99"
+    image_state["images"] = [_entry(source)]
+    app = create_aio_app(run_reconcile=False)
+    app["store"].register_image(source)
+    client = await aiohttp_client(app)
+
+    resp = await client.post(
+        "/images/gemini-web-to-api:test-99/tag"
+        "?repo=jiangwc3439/gemini-web-to-api&tag=test-99"
+    )
+
+    assert resp.status == 201, await resp.text()
+    tags = [str(item["tag"]) for item in image_state["images"]]
+    assert tags == [source, target]
+    assert image_state["meta_calls"][-1]["tags"] == [target]
+
+
+@pytest.mark.asyncio
+async def test_tag_uses_a_workspace_scan_when_the_index_is_not_ready(
+    aiohttp_client, image_state, monkeypatch
+) -> None:
+    """daemon 刚启动、索引还没生成时，docker tag 仍要落到归档条目。"""
+    from ..aio_server import create_aio_app
+    from ..backend import context_staging
+
+    source = "gemini-web-to-api:test-99"
+    target = "jiangwc3439/gemini-web-to-api:test-99"
+    scanned = [_entry(source, archive="docker_images/app.tar")]
+    monkeypatch.setattr(
+        context_staging,
+        "list_workspace_images",
+        lambda *args, **kwargs: list(scanned),
+    )
+
+    app = create_aio_app(run_reconcile=False)
+    app["store"].register_image(source)
+    client = await aiohttp_client(app)
+
+    resp = await client.post(
+        "/images/gemini-web-to-api:test-99/tag"
+        "?repo=jiangwc3439/gemini-web-to-api&tag=test-99"
+    )
+
+    assert resp.status == 201, await resp.text()
+    tags = [str(item["tag"]) for item in image_state["images"]]
+    assert target in tags
+    assert image_state["meta_calls"][-1]["tags"] == [target]
+
+
+@pytest.mark.asyncio
 async def test_tag_of_an_unknown_image_is_a_404(aiohttp_client, image_state) -> None:
     from ..aio_server import create_aio_app
 

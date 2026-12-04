@@ -219,3 +219,62 @@ async def test_push_short_name_uses_the_index_tag_as_destination(
         "destination": "docker.io/ns/app:1",
         "pushed": "docker.io/ns/app:1",
     }, text
+
+
+@pytest.mark.asyncio
+async def test_push_explicit_namespace_keeps_the_requested_destination(
+    aiohttp_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``docker push alice/app:1`` 不能被模糊匹配成 ``library/app:1`` 的归档。"""
+    from ..aio_server import create_aio_app
+    from ..backend import context_staging, registry_client
+
+    _write_docker_config(
+        monkeypatch,
+        tmp_path,
+        {"https://index.docker.io/v1/": ("daemon-user", "daemon-pat")},
+    )
+    monkeypatch.setattr(
+        context_staging,
+        "read_image_index",
+        lambda cluster=None: {
+            "version": 1,
+            "complete": True,
+            "images": [
+                {
+                    "tag": "gemini-web-to-api:test-99",
+                    "archive": "docker_images/app.tar",
+                },
+                {
+                    "tag": "alice/gemini-web-to-api:test-99",
+                    "archive": "docker_images/app.tar",
+                },
+            ],
+        },
+    )
+
+    seen: dict[str, str] = {}
+
+    def fake_locate(destination: str, *, images_dir: str, progress=None):
+        seen["destination"] = destination
+        return tmp_path / "image.tar", lambda: None
+
+    def fake_push(path, destination, **kwargs):
+        seen["pushed"] = destination
+        return "sha256:" + "e" * 64
+
+    monkeypatch.setattr(registry_client, "locate_archive", fake_locate)
+    monkeypatch.setattr(registry_client, "push_archive", fake_push)
+
+    app = create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    resp = await client.post(
+        "/images/docker.io/alice/gemini-web-to-api/push?tag=test-99"
+    )
+
+    text = await resp.text()
+    assert resp.status == 200, text
+    assert seen == {
+        "destination": "alice/gemini-web-to-api:test-99",
+        "pushed": "alice/gemini-web-to-api:test-99",
+    }, text

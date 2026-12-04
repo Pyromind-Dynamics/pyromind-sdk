@@ -538,6 +538,12 @@ def read_image_index(cluster: str | None = None) -> dict[str, Any] | None:
 
 
 def _tag_variants(ref: str) -> set[str]:
+    """同一引用的等价写法：只折叠 Docker Hub 的 ``docker.io/`` 与 ``library/`` 前缀。
+
+    不能按最后一段做等价：``alice/app:1``、``bob/app:1``、``app:1`` 是三个不同的
+    tag。折叠成同一组会让 ``docker tag`` 静默变成 no-op，push 时又退回归档里记录的
+    旧名字（例如把 ``jiangwc3439/app`` 推成 ``docker.io/library/app``）。
+    """
     raw = (ref or "").strip()
     if not raw:
         return set()
@@ -547,8 +553,17 @@ def _tag_variants(ref: str) -> set[str]:
     out = {raw}
     repo, _, tag = raw.rpartition(":")
     if repo.startswith("docker.io/"):
-        out.add(f"{repo[len('docker.io/'):]}:{tag}")
-    out.add(f"{repo.rsplit('/', 1)[-1]}:{tag}")
+        rest = repo[len("docker.io/"):]
+        out.add(f"{rest}:{tag}")
+        if rest.startswith("library/"):
+            out.add(f"{rest[len('library/'):]}:{tag}")
+    elif repo.startswith("library/"):
+        out.add(f"{repo[len('library/'):]}:{tag}")
+        out.add(f"docker.io/{repo}:{tag}")
+    elif "/" not in repo:
+        # 单段短名按 Docker 规则等价于 Docker Hub 官方命名空间
+        out.add(f"library/{repo}:{tag}")
+        out.add(f"docker.io/library/{repo}:{tag}")
     return out
 
 
