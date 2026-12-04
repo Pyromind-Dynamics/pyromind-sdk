@@ -1398,6 +1398,29 @@ def _status_word_from_phase(phase: Any) -> str | None:
     return None
 
 
+_MAX_FAIL_REASON_CHARS = 500
+
+
+def _sandbox_fail_reason(kube_env: Any) -> str:
+    """取平台记录的启动失败原因；压成单行并限长（Docker 错误只回一行）。"""
+    reason = getattr(kube_env, "fail_reason", "") or ""
+    if not isinstance(reason, str):
+        return ""
+    reason = " ".join(reason.split())
+    if len(reason) > _MAX_FAIL_REASON_CHARS:
+        reason = reason[:_MAX_FAIL_REASON_CHARS] + "..."
+    return reason
+
+
+def _sandbox_start_failure(kube_env: Any) -> str:
+    """构造 ``docker start`` 失败文案，带上平台的 fail_reason。"""
+    status = getattr(kube_env, "sandbox_status", None) or "failed"
+    reason = _sandbox_fail_reason(kube_env)
+    if reason:
+        return f"sandbox failed to start: {status} ({reason})"
+    return f"sandbox failed to start: {status}"
+
+
 async def _wait_container_ready(record: Any, *, timeout: float) -> str:
     """Wait until the backend sandbox is running or reaches a terminal phase.
 
@@ -2413,28 +2436,26 @@ async def _start_record(
                 )
             except Exception as exc:
                 record.error = format_exception_message(exc)
-                try:
-                    await call_environment_method(record.kube_env, "cleanup")
-                except Exception:
-                    logger.exception("resume cleanup failed")
-                record.kube_env = None
-                record.pod_name = None
+                # 失败现场必须保留：删掉 sandbox 后 describe/事件/原因全都查不到。
+                # 与 `docker start` 语义一致，由 `docker rm` 负责清理。
                 await store.set_state(record, ContainerState.DEAD)
-                logger.error("resume readiness wait failed: %s", record.error)
+                logger.error(
+                    "resume readiness wait failed; keeping sandbox %s for "
+                    "inspection (`docker rm` to delete): %s",
+                    record.sandbox_id or record.id[:12],
+                    record.error,
+                )
                 logger.debug("resume readiness detail", exc_info=True)
                 return _err(500, format_exception_message(exc))
             if ready_status == "failed":
-                record.error = (
-                    f"sandbox failed to start: "
-                    f"{getattr(record.kube_env, 'sandbox_status', 'failed')}"
-                )
-                try:
-                    await call_environment_method(record.kube_env, "cleanup")
-                except Exception:
-                    logger.exception("resume cleanup failed")
-                record.kube_env = None
-                record.pod_name = None
+                record.error = _sandbox_start_failure(record.kube_env)
                 await store.set_state(record, ContainerState.DEAD)
+                logger.error(
+                    "sandbox failed to start; keeping sandbox %s for inspection "
+                    "(`docker rm` to delete): %s",
+                    record.sandbox_id or record.id[:12],
+                    record.error,
+                )
                 return _err(500, record.error)
             if ready_status == "stopped":
                 record.finished_at = time.time()
@@ -2553,30 +2574,27 @@ async def _start_record(
                 )
             except Exception as exc:
                 record.error = format_exception_message(exc)
-                try:
-                    await call_environment_method(kube_env, "cleanup")
-                except Exception:
-                    logger.exception("start cleanup failed")
-                record.kube_env = None
-                record.pod_name = None
+                # 失败现场必须保留：删掉 sandbox 后 describe/事件/原因全都查不到。
+                # 与 `docker start` 语义一致，由 `docker rm` 负责清理。
                 await store.set_state(record, ContainerState.DEAD)
-                logger.error("start readiness wait failed: %s", record.error)
+                logger.error(
+                    "start readiness wait failed; keeping sandbox %s for "
+                    "inspection (`docker rm` to delete): %s",
+                    record.sandbox_id or record.id[:12],
+                    record.error,
+                )
                 logger.debug("start readiness detail", exc_info=True)
                 return _err(500, format_exception_message(exc))
 
             if ready_status == "failed":
-                record.error = (
-                    f"sandbox failed to start: "
-                    f"{getattr(kube_env, 'sandbox_status', 'failed')}"
-                )
-                logger.error("sandbox failed to start: %s", record.error)
-                try:
-                    await call_environment_method(kube_env, "cleanup")
-                except Exception:
-                    logger.exception("start cleanup failed")
-                record.kube_env = None
-                record.pod_name = None
+                record.error = _sandbox_start_failure(kube_env)
                 await store.set_state(record, ContainerState.DEAD)
+                logger.error(
+                    "sandbox failed to start; keeping sandbox %s for inspection "
+                    "(`docker rm` to delete): %s",
+                    record.sandbox_id or record.id[:12],
+                    record.error,
+                )
                 return _err(500, record.error)
 
             if ready_status == "stopped":
@@ -3339,6 +3357,12 @@ def _image_meta_for(tag: str) -> dict[str, Any]:
                 "size": size,
                 "created": meta.get("created"),
                 "config_digest": str(meta.get("config_digest") or ""),
+                "digest": str(meta.get("digest") or ""),
+                # 老 sidecar 里可能带 ``workspace/`` 前缀，归一化后再交给
+                # docker tag 复制进索引，避免把坏 key 传播出去。
+                "archive": context_staging.normalize_archive_key(
+                    str(meta.get("archive") or "")
+                ),
             }
     except Exception:  # noqa: BLE001 - absence of a cache is not an error
         pass
@@ -3351,6 +3375,8 @@ def _image_meta_for(tag: str) -> dict[str, Any]:
             "size": int(entry.get("size") or 0),
             "created": entry.get("created"),
             "config_digest": str(entry.get("config_digest") or ""),
+            "digest": str(entry.get("digest") or ""),
+            "archive": str(entry.get("archive") or ""),
         }
     return {}
 
@@ -3413,6 +3439,65 @@ def _image_config_digests() -> dict[str, str]:
     return out
 
 
+async def _resolve_known_image(request: web.Request, ref: str) -> str | None:
+    """名字 / 短 ID / 完整 ID → 已知镜像名；找不到返回 ``None``。"""
+    store: ContainerStore = request.app["store"]
+    default = request.app["default_image"]
+    names = {default} | store.known_images()
+    lookup = store.resolve_image(ref) or ref
+    digests = (
+        await asyncio.to_thread(_image_config_digests)
+        if _looks_like_image_id(lookup)
+        else None
+    )
+    resolved = images_mod.resolve_image_name(lookup, names, config_digests=digests)
+    if resolved is None:
+        # 守护进程重启后内存 store 是空的，但归档仍在本地缓存/索引里。
+        for loader in (_local_cache_images, _image_index_tags):
+            try:
+                names |= set(await asyncio.to_thread(loader))
+            except Exception:  # noqa: BLE001 - absence of storage is not a 500
+                pass
+        resolved = images_mod.resolve_image_name(
+            lookup, names, config_digests=digests
+        )
+    return resolved
+
+
+def _image_entry_for_tag(tag: str) -> dict[str, Any] | None:
+    """tag 对应的归档条目（本地缓存优先，workspace 索引兜底）。"""
+    meta = _image_meta_for(tag)
+    archive = str(meta.get("archive") or "")
+    if not archive:
+        # 索引可能还没有生成（daemon 刚启动、首次 listing 前），或本地缓存侧车
+        # 缺 archive 字段。扫一次 workspace 再按 tag 匹配，否则 docker tag 只会
+        # 登记内存名字，push 时报 tag does not exist。
+        from .backend import context_staging
+
+        try:
+            entries = context_staging.list_workspace_images()
+        except Exception:  # noqa: BLE001 - absence of storage is not an error
+            entries = []
+        for item in entries:
+            item_archive = str(item.get("archive") or "")
+            if not item_archive:
+                continue
+            if context_staging.tags_equivalent(tag, str(item.get("tag") or "")):
+                meta = item
+                archive = item_archive
+                break
+    if not archive:
+        return None
+    return {
+        "tag": tag,
+        "archive": archive,
+        "digest": str(meta.get("digest") or ""),
+        "config_digest": str(meta.get("config_digest") or ""),
+        "size": int(meta.get("size") or 0),
+        "created": meta.get("created"),
+    }
+
+
 def _drop_image_files(
     *, cache_names: set[str], archive_keys: set[str]
 ) -> None:
@@ -3434,21 +3519,16 @@ def _drop_image_files(
                 logger.warning("docker rmi could not delete %s: %s", path, exc)
     if not archive_keys:
         return
-    try:
-        storage, bucket = context_staging.connect_storage(
-            context_staging.storage_cluster()
-        )
-    except Exception as exc:  # noqa: BLE001 - local removal already succeeded
-        logger.warning("docker rmi could not reach workspace storage: %s", exc)
-        return
+    root = context_staging.staging_workspace()
     for key in archive_keys:
         for object_name in (key, key + context_staging.IMAGE_META_SUFFIX):
+            path = os.path.join(root, object_name)
             try:
-                storage.delete_file(object_name, bucket_name=bucket)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "docker rmi could not delete %s/%s: %s", bucket, object_name, exc
-                )
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.warning("docker rmi could not delete %s: %s", path, exc)
 
 
 async def list_images(request: web.Request) -> web.Response:
@@ -3470,16 +3550,9 @@ async def list_images(request: web.Request) -> web.Response:
     """
     from .backend import context_staging, build_sandbox, image_meta
 
-    # 没有 storage 凭据时直接报错：本地缓存只覆盖当前 daemon 构建过的镜像，
-    # 静默返回它会掩盖“workspace 归档都看不到”的配置问题。
-    if not context_staging.storage_credentials_configured():
-        return _err(
-            500,
-            "Workspace storage is not configured: set "
-            "PYROMIND_STORAGE_ACCESS_KEY and PYROMIND_STORAGE_SECRET_KEY "
-            "before running docker images.",
-        )
-
+    # Storage is optional: JupyterLab builds keep the archive on the shared
+    # workspace and the daemon's local cache; the workspace index is only a
+    # convenience for other machines. Without it, list what this daemon knows.
     store: ContainerStore = request.app["store"]
     summaries: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -3558,33 +3631,11 @@ async def list_images(request: web.Request) -> web.Response:
 
 async def inspect_image(request: web.Request) -> web.Response:
     """GET /images/{name}/json — required by docker-py ``images.list()``."""
-    store: ContainerStore = request.app["store"]
-    default = request.app["default_image"]
-    names = {default} | store.known_images()
     ref = request.match_info["name"]
     # A build alias (short tag) must resolve to the real registry tag: the
     # image id is derived from the name, so answering under the alias would
     # invent a second id for the same image.
-    lookup = store.resolve_image(ref) or ref
-    digests = (
-        await asyncio.to_thread(_image_config_digests)
-        if _looks_like_image_id(lookup)
-        else None
-    )
-    resolved = images_mod.resolve_image_name(lookup, names, config_digests=digests)
-    if resolved is None:
-        # The image may only exist as an archive (the daemon restarted since it
-        # was built), so `docker images` lists it while the in-memory store no
-        # longer knows it. Resolve against the same local-cache + index sources
-        # the listing uses.
-        for loader in (_local_cache_images, _image_index_tags):
-            try:
-                names |= set(await asyncio.to_thread(loader))
-            except Exception:  # noqa: BLE001 - absence of storage is not a 500
-                pass
-        resolved = images_mod.resolve_image_name(
-            lookup, names, config_digests=digests
-        )
+    resolved = await _resolve_known_image(request, ref)
     if resolved is None:
         return _err(404, f"No such image: {ref}")
     from .backend import image_meta
@@ -3599,6 +3650,24 @@ async def inspect_image(request: web.Request) -> web.Response:
             repo_digests=image_meta.repo_digests(resolved),
         )
     )
+
+
+async def check_auth(request: web.Request) -> web.Response:
+    """POST /auth — accept ``docker login``; the CLI stores the credential itself.
+
+    Docker CLI sends the credential here and writes ``config.json`` only after a
+    successful response.  Verification happens at push time, against the real
+    registry, so this endpoint deliberately does not log or retain the secret.
+    """
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 - malformed body is a client error
+        return _err(400, "invalid auth config")
+    if not isinstance(body, dict) or not (
+        body.get("auth") or (body.get("username") and body.get("password"))
+    ):
+        return _err(400, "invalid auth config")
+    return _json({"Status": "Login Succeeded"})
 
 
 async def create_image(request: web.Request) -> web.StreamResponse:
@@ -3643,17 +3712,15 @@ async def create_image(request: web.Request) -> web.StreamResponse:
 async def push_image(request: web.Request) -> web.StreamResponse:
     """POST /images/{name}/push — ``docker push``.
 
-    Credentials come **only** from ``DOCKER_RT_REGISTRY_USERNAME`` /
-    ``DOCKER_RT_REGISTRY_PASSWORD``. ``X-Registry-Auth`` is deliberately
-    ignored: Docker's own contract is that the *client* reads its
-    ``~/.docker/config.json`` and ships the credential in that header, so
-    honouring it would make an implicit credential from some other machine the
-    source of truth. There is no config-file fallback on this side either.
+    Credentials come **only** from the Docker CLI config file
+    (``~/.docker/config.json`` / ``$DOCKER_CONFIG/config.json``), keyed by the
+    target registry host. ``docker login`` writes that file; ``X-Registry-Auth``
+    is ignored, and there are no credential environment variables.
 
     The push itself happens here, in the daemon, against the archive the build
     left behind. Nothing is injected into a build container.
     """
-    from .backend import context_staging, kaniko, registry_client, registry_push
+    from .backend import context_staging, docker_config, kaniko, registry_client
 
     store: ContainerStore = request.app["store"]
     ref = request.match_info["name"]
@@ -3684,12 +3751,19 @@ async def push_image(request: web.Request) -> web.StreamResponse:
         entry = None
     if entry and entry.get("tag"):
         destination = str(entry["tag"])
-    if not registry_push.credential_source():
+    try:
+        _host, _repo, _tag = registry_client.parse_destination(destination)
+        display = f"{_host}/{_repo}:{_tag}"
+    except Exception:  # noqa: BLE001 - the display name must never fail a push
+        _host = destination.split("/", 1)[0]
+        display = destination
+    username, password = docker_config.credentials_for_host(_host) or ("", "")
+    if not (username and password):
         return _err(
             400,
-            "no push credentials: set DOCKER_RT_REGISTRY_USERNAME and "
-            "DOCKER_RT_REGISTRY_PASSWORD on the daemon (restart it after "
-            "changing them). Credentials are never read from a docker config.",
+            f"not logged in to {_host}: run 'docker login {_host}' so "
+            "~/.docker/config.json (or $DOCKER_CONFIG/config.json) contains "
+            "credentials for this registry",
         )
 
     resp = web.StreamResponse(
@@ -3702,14 +3776,8 @@ async def push_image(request: web.Request) -> web.StreamResponse:
         await resp.write((json.dumps(payload) + "\n").encode())
         await resp.drain()
 
-    try:
-        _host, _repo, _tag = registry_client.parse_destination(destination)
-        display = f"{_host}/{_repo}:{_tag}"
-    except Exception:  # noqa: BLE001 - the display name must never fail a push
-        display = destination
     await emit({"status": f"The push refers to repository [{display}]"})
 
-    username, password = registry_push.registry_credentials()
     cleanup = lambda: None  # noqa: E731
     loop = asyncio.get_running_loop()
     progress_queue: "asyncio.Queue[str]" = asyncio.Queue()
@@ -3798,31 +3866,73 @@ async def push_image(request: web.Request) -> web.StreamResponse:
     return resp
 
 
+async def tag_image(request: web.Request) -> web.Response:
+    """POST /images/{name}/tag — ``docker tag``；只记录名字，不复制归档。"""
+    from .backend import context_staging
+
+    store: ContainerStore = request.app["store"]
+    ref = request.match_info["name"]
+    q = request.rel_url.query
+    target, error = images_mod.parse_target_reference(
+        q.get("repo") or q.get("repository") or "",
+        q.get("tag") or "",
+    )
+    if target is None:
+        return _err(400, error or "invalid reference format")
+
+    resolved = await _resolve_known_image(request, ref)
+    if resolved is None:
+        return _err(404, f"No such image: {ref}")
+    if context_staging.tags_equivalent(resolved, target):
+        # Docker treats re-tagging to the same reference as a no-op.
+        return _empty(201)
+
+    entry = await asyncio.to_thread(_image_entry_for_tag, resolved)
+    if entry is not None:
+        try:
+            await asyncio.to_thread(
+                context_staging.add_image_tag,
+                source_entry=entry,
+                target_tag=target,
+            )
+        except Exception:  # noqa: BLE001 - 对外只给通用文案
+            logger.exception(
+                "docker tag could not record %s -> %s", resolved, target
+            )
+            return _err(500, "could not record the image tag")
+        try:
+            await asyncio.to_thread(
+                context_staging.append_image_meta_tags,
+                archive=str(entry.get("archive") or ""),
+                tags=[target],
+                entry=entry,
+            )
+        except Exception:  # noqa: BLE001 - index 已经记录成功，侧车只影响重建
+            logger.warning(
+                "docker tag recorded in the index but not the meta sidecar: "
+                "%s -> %s",
+                resolved,
+                target,
+                exc_info=True,
+            )
+
+    store.register_image(target)
+    await _events(request).emit(
+        type="image",
+        action="tag",
+        actor_id=target,
+        attributes={"name": target},
+    )
+    return _empty(201)
+
+
 async def delete_image(request: web.Request) -> web.Response:
     """DELETE /images/{name} — stub remove for docker-py / SWE-bench cleanup."""
     store: ContainerStore = request.app["store"]
-    default = request.app["default_image"]
-    local_cache = await asyncio.to_thread(_local_cache_images)
-    names = {default} | store.known_images() | set(local_cache)
     ref = request.match_info["name"]
     # Resolve build aliases to the real registry tag first, so rmi removes the
     # archive/index entry instead of a shortcut that owns no bytes.
-    lookup = store.resolve_image(ref) or ref
-    digests = (
-        await asyncio.to_thread(_image_config_digests)
-        if _looks_like_image_id(lookup)
-        else None
-    )
-    resolved = images_mod.resolve_image_name(lookup, names, config_digests=digests)
-    if resolved is None:
-        index_names: set[str] = set()
-        try:
-            index_names = await asyncio.to_thread(_image_index_tags)
-        except Exception:  # noqa: BLE001 - absence of storage is not a 500
-            pass
-        resolved = images_mod.resolve_image_name(
-            lookup, names | index_names, config_digests=digests
-        )
+    resolved = await _resolve_known_image(request, ref)
     if resolved is None:
         # Idempotent: missing image is fine for cleanup (force=True callers).
         force = request.rel_url.query.get("force", "false").lower() in {
@@ -3834,6 +3944,7 @@ async def delete_image(request: web.Request) -> web.Response:
             return _json([])
         return _err(404, f"No such image: {ref}")
 
+    local_cache = await asyncio.to_thread(_local_cache_images)
     from .backend import context_staging, kaniko
 
     store.unregister_image(resolved)
@@ -6415,12 +6526,20 @@ async def resize_container(request: web.Request) -> web.Response:
 async def build_image(request: web.Request) -> web.StreamResponse:
     """POST /build — stream Docker-style progress; build in a k8s sandbox."""
     from .backend.build_sandbox import build_in_sandbox
-    from .backend.buildkit import parse_buildargs_query, parse_labels_query
+    from .backend.buildkit import (
+        BUILD_TAG_REQUIRED_MESSAGE,
+        parse_buildargs_query,
+        parse_labels_query,
+    )
 
     store: ContainerStore = request.app["store"]
     namespace = request.app.get("namespace") or DEFAULT_NAMESPACE
     q = request.rel_url.query
-    tags = list(q.getall("t") or [])
+    tags = [t.strip() for t in q.getall("t", []) if (t or "").strip()]
+    if not tags:
+        # 在读取 context 之前失败：没有任何 tag 的构建必然被拒绝，没必要先收完
+        # 一个可能几百 MB 的 tar。CLI 路径已由 wrapper 预检拦住，这里兜底所有客户端。
+        return _err(400, BUILD_TAG_REQUIRED_MESSAGE)
     dockerfile = q.get("dockerfile") or "Dockerfile"
     buildargs = parse_buildargs_query(q.get("buildargs"))
     labels = parse_labels_query(q.get("labels"))
@@ -6669,6 +6788,7 @@ def _add_routes(app: web.Application) -> None:
     _add_route(app, "GET", "/_ping", ping)
     _add_route(app, "HEAD", "/_ping", ping_head)
     _add_route(app, "GET", "/version", version)
+    _add_route(app, "POST", "/auth", check_auth)
     _add_route(app, "GET", "/info", info)
     _add_route(app, "GET", "/containers/json", list_containers)
     _add_route(app, "POST", "/containers/create", create_container)
@@ -6692,6 +6812,7 @@ def _add_routes(app: web.Application) -> None:
     _add_route(app, "DELETE", "/images/{name:.+}", delete_image)
     _add_route(app, "POST", "/images/create", create_image)
     _add_route(app, "POST", "/images/{name:.+}/push", push_image)
+    _add_route(app, "POST", "/images/{name:.+}/tag", tag_image)
     _add_route(app, "POST", "/build", build_image)
     _add_route(app, "GET", "/volumes", list_volumes)
     _add_route(app, "POST", "/volumes/create", create_volume)

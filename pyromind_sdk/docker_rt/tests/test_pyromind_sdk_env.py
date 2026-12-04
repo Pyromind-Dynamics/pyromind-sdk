@@ -643,6 +643,7 @@ def test_create_defaults_to_1c2g_without_gpu(monkeypatch: MonkeyPatch) -> None:
 def _adapter_waiting(
     *,
     status: str = "running",
+    fail_reason: str = "",
 ) -> tuple[PyromindSDK, MagicMock]:
     adapter = PyromindSDK.__new__(PyromindSDK)
     adapter.sandbox_id = "sb-wait"
@@ -654,6 +655,7 @@ def _adapter_waiting(
     client = MagicMock()
     sandbox = MagicMock()
     sandbox.status = status
+    sandbox.fail_reason = fail_reason
     client.get_sandbox = AsyncMock(return_value=sandbox)
     adapter._client = client
     return adapter, client
@@ -677,6 +679,38 @@ def test_wait_until_running_raises_on_failed_status() -> None:
         assert "failed to reach running" in str(exc)
     else:
         raise AssertionError("expected RuntimeError")
+
+
+def test_wait_until_running_shows_the_platform_fail_reason() -> None:
+    adapter, _ = _adapter_waiting(
+        status="failed",
+        fail_reason="ImagePullBackOff: Back-off pulling image",
+    )
+
+    try:
+        asyncio.run(adapter.wait_until_running())
+    except RuntimeError as exc:
+        message = str(exc)
+        assert "failed to reach running: failed" in message
+        assert "ImagePullBackOff: Back-off pulling image" in message
+    else:
+        raise AssertionError("expected RuntimeError")
+
+
+def test_sandbox_conversion_keeps_fail_reason() -> None:
+    from pyromind_sdk.client.async_sandbox import AsyncSandboxClient
+
+    adapter = AsyncSandboxClient.__new__(AsyncSandboxClient)
+    data = adapter._convert_sandbox_data(
+        {
+            "sandbox_id": "sb-failed",
+            "status": "failed",
+            "fail_reason": "OOMKilled: container exceeded the limit",
+        },
+        "sb-failed",
+    )
+
+    assert data["fail_reason"] == "OOMKilled: container exceeded the limit"
 
 
 def test_wait_until_running_times_out_within_budget() -> None:

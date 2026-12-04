@@ -62,15 +62,8 @@ def _clear(monkeypatch: pytest.MonkeyPatch) -> None:
         "DOCKER_RT_ACR_INSTANCE_ID",
     ):
         monkeypatch.delenv(name, raising=False)
-    # Staging is deliberately *not* left unset: the module default is ``auto``,
-    # which resolves storage credentials and opens a connection. The autouse
-    # fixture below pins these tests to the direct-upload path; tests that
-    # describe staging opt back in through ``_install_staging``.
-    monkeypatch.setenv("DOCKER_RT_BUILD_CONTEXT_MODE", "upload")
-    # The push-reachability probe adds an exec right after the sandbox is ready,
-    # which would shift every scripted response queue. Tests that are about the
-    # probe set this back to ``fail``/``warn`` themselves.
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH_CHECK", "off")
+    # 构建只在 JupyterLab 内进行：context 直接解包到共享 /workspace。
+    # 每个测试指向一个临时 workspace，LocalStager 才能真正落盘。
     # 构建沙箱清扫是 **opt-in**（默认关，见 sandbox_sweep_enabled）：这里显式打开，
     # 让清扫相关的测试测的是"打开之后"的行为；"默认必须是关"由
     # test_the_build_sandbox_sweep_is_off_unless_asked 单独盯着。
@@ -90,18 +83,10 @@ def _set_push_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _direct_upload_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep the storage route out of every test unless it opts in.
-
-    Workspace staging is the production default (``auto``) and it resolves
-    credentials, then opens a connection. Pinning the mode keeps the real
-    accessors in play — the staging tests flip it back with
-    :func:`_install_staging`. This is deliberately an environment variable and
-    not a patched accessor, so ``staging_enabled`` / ``staging_required`` are
-    exercised as written. ``_clear()`` has to re-pin it for the same reason: it
-    deletes environment variables from inside test bodies.
-    """
-    monkeypatch.setenv("DOCKER_RT_BUILD_CONTEXT_MODE", "upload")
+def _local_workspace_by_default(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Every build test runs the JupyterLab local route against a temp workspace."""
+    monkeypatch.setattr(context_staging, "local_workspace_ready", lambda: True)
+    monkeypatch.setenv("DOCKER_RT_BUILD_STAGING_WORKSPACE", str(tmp_path))
 
 
 def _hide_builder_image(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -312,12 +297,7 @@ def _install_fake(
         captured.update(kwargs)
         return sandbox
 
-    async def fake_push(destinations: list[str]) -> tuple[str, str]:
-        """No network, no credentials: this stands in for the daemon-side push."""
-        return "sha256:" + "b" * 64, ""
-
     monkeypatch.setattr(runtime, "start_kube_environment", fake_start)
-    monkeypatch.setattr(build_sandbox, "_push_archives", fake_push)
     return captured
 
 
@@ -341,99 +321,6 @@ def _install_fake_factory(
 
     monkeypatch.setattr(runtime, "start_kube_environment", fake_start)
     return created
-
-
-class _FakeStager:
-    """Stands in for ``StorageStager``: records calls, never touches the network."""
-
-    def __init__(
-        self,
-        plan: Any,
-        *,
-        upload_error: Exception | None = None,
-        cleanup_ok: bool = True,
-    ) -> None:
-        self.plan = plan
-        self.upload_error = upload_error
-        self.cleanup_ok = cleanup_ok
-        self.payload: bytes | None = None
-        self.cleanup_calls = 0
-
-    def describe(self) -> str:
-        return self.plan.object_key
-
-    def upload(self, payload: bytes) -> None:
-        if self.upload_error is not None:
-            raise self.upload_error
-        self.payload = payload
-
-    def cleanup(self) -> bool:
-        self.cleanup_calls += 1
-        return self.cleanup_ok
-
-    @property
-    def cleaned(self) -> bool:
-        return self.cleanup_calls > 0
-
-    @property
-    def cleaned_ok(self) -> bool:
-        return self.cleanup_calls > 0 and self.cleanup_ok
-
-
-class _StagingRecorder:
-    """The stagers a build created, readable *after* the build has run.
-
-    A value would not do: ``build_in_sandbox`` constructs the stager itself, so
-    the object only exists once the generator has been driven far enough.
-    """
-
-    def __init__(self) -> None:
-        self.created: list[_FakeStager] = []
-
-    def add(self, stager: _FakeStager) -> _FakeStager:
-        self.created.append(stager)
-        return stager
-
-    @property
-    def stager(self) -> _FakeStager:
-        assert len(self.created) == 1, (
-            f"expected exactly one stager, got {len(self.created)}"
-        )
-        return self.created[0]
-
-    @property
-    def count(self) -> int:
-        return len(self.created)
-
-
-def _install_staging(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    mode: str = "auto",
-    upload_error: Exception | None = None,
-    cleanup_ok: bool = True,
-) -> _StagingRecorder:
-    """Turn workspace staging on; records every stager the build creates.
-
-    Also pins :func:`local_workspace_ready` to ``False``: these tests describe
-    the *storage* route, and on a machine that happens to look like a
-    JupyterLab terminal with a writable ``/workspace`` the auto mode would
-    otherwise quietly take the local route instead. Tests for that route pin
-    it the other way themselves.
-    """
-    from ..backend import context_staging as cs
-
-    monkeypatch.setenv("DOCKER_RT_BUILD_CONTEXT_MODE", mode)
-    monkeypatch.setattr(cs, "local_workspace_ready", lambda: False)
-    recorder = _StagingRecorder()
-
-    def factory(plan: Any, **_kwargs: Any) -> _FakeStager:
-        return recorder.add(
-            _FakeStager(plan, upload_error=upload_error, cleanup_ok=cleanup_ok)
-        )
-
-    monkeypatch.setattr(cs, "StorageStager", factory)
-    return recorder
 
 
 async def _collect(agen: Any) -> list[dict[str, Any]]:
@@ -461,25 +348,6 @@ def test_the_script_is_sent_as_argv_not_as_a_bare_string() -> None:
     argv = shell_argv("set -eu\necho hi\n")
     assert argv == ["sh", "-c", "set -eu\necho hi\n"]
     assert argv[0] != "s"
-
-
-def test_pack_build_context_gzips(monkeypatch: pytest.MonkeyPatch) -> None:
-    from ..backend.build_sandbox import pack_build_context
-
-    packed = pack_build_context(b"hello")
-    assert gzip.decompress(packed) == b"hello"
-    # mtime=0 keeps the archive byte-stable across builds.
-    assert pack_build_context(b"hello") == packed
-
-
-def test_context_is_uploaded_as_a_single_file(monkeypatch: pytest.MonkeyPatch) -> None:
-    from ..backend.build_sandbox import _single_file_tar
-
-    blob = _single_file_tar("context.tar.gz", b"payload")
-    with tarfile.open(fileobj=io.BytesIO(blob)) as tar:
-        members = tar.getmembers()
-    assert [m.name for m in members] == ["context.tar.gz"]
-    assert members[0].isfile()
 
 
 def test_build_timeout_and_poll_interval(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -666,11 +534,9 @@ def test_prerequisites_error_lists_every_missing_item(monkeypatch: pytest.Monkey
 
     _clear(monkeypatch)
     _hide_builder_image(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH", "true")
     message = build_prerequisites_error(["myapp"])
     assert message
     assert "DOCKER_RT_BUILD_IMAGE" in message
-    assert "DOCKER_RT_BUILD_REGISTRY" in message
 
 
 def test_prerequisites_error_passes_with_a_fully_qualified_tag(
@@ -701,42 +567,6 @@ def test_fully_qualified_tag_needs_no_prefix_on_a_profiled_cluster(
     monkeypatch.setenv("DOCKER_RT_REGISTRY_CLUSTER", "us-west-1")
     monkeypatch.setenv("DOCKER_RT_BUILD_PUSH", "true")
     assert build_prerequisites_error(["docker.io/my-user/my-console:dev"]) is None
-
-
-def test_short_tag_still_requires_the_prefix_on_a_profiled_cluster(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The relaxation above must not leak onto short tags, which *do* need it."""
-    from ..backend.build_sandbox import build_prerequisites_error
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:v1-debug")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_CLUSTER", "us-west-1")
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH", "true")
-    message = build_prerequisites_error(["my-console:dev"])
-    assert message
-    assert "DOCKER_RT_REGISTRY_NAMESPACE" in message
-
-    # ...and a namespace (or an explicit prefix) makes it pass.
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_NAMESPACE", "my-user")
-    _set_push_credentials(monkeypatch)
-    assert build_prerequisites_error(["my-console:dev"]) is None
-
-
-def test_one_short_tag_among_fully_qualified_ones_still_requires_the_prefix(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from ..backend.build_sandbox import build_prerequisites_error
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:v1-debug")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_CLUSTER", "us-west-1")
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH", "true")
-    # NB: use a tag with no colon — ``shortone:1`` looks like ``host:port`` and is
-    # (deliberately) classified as fully qualified.
-    message = build_prerequisites_error(["docker.io/my-user/app:1", "shortone"])
-    assert message
-    assert "DOCKER_RT_REGISTRY_NAMESPACE" in message
 
 
 def test_prerequisites_error_rejects_an_unimplemented_executor(
@@ -799,17 +629,11 @@ async def test_build_in_sandbox_happy_path(monkeypatch: pytest.MonkeyPatch) -> N
     assert captured["namespace"] == "custom-user-1"
     assert sandbox.waited and sandbox.cleaned
 
-    # Context landed as exactly one file, gzipped.
+    # The context was unpacked onto the shared workspace; there is no tar
+    # upload through the sandbox file API any more.
     from ..backend import kaniko as kaniko_mod
 
-    assert len(sandbox.archives) == 1
-    dest, blob = sandbox.archives[0]
-    assert dest == kaniko_mod.build_workdir()
-    with tarfile.open(fileobj=io.BytesIO(blob)) as tar:
-        members = tar.getmembers()
-    assert [m.name for m in members] == ["context.tar.gz"]
-    payload = tarfile.open(fileobj=io.BytesIO(blob)).extractfile(members[0]).read()
-    assert gzip.decompress(payload) == _context_tar()
+    assert sandbox.archives == []
 
     # The script was delivered as argv — and carries **no credential at all**.
     # This is the R2-vuln-0006 assertion: a ``config.json`` written here would be
@@ -817,7 +641,7 @@ async def test_build_in_sandbox_happy_path(monkeypatch: pytest.MonkeyPatch) -> N
     # in this very container.
     assert sandbox.argv is not None
     script = _worker_script(sandbox)
-    assert f"--context={kaniko_mod.context_uri()}" in script
+    assert "--context=dir://" in script
     assert f"--digest-file={kaniko_mod.digest_file_path()}" in script
     assert "config.json" not in script
     assert "DOCKER_CONFIG" not in script
@@ -915,46 +739,6 @@ async def test_build_in_sandbox_fully_qualified_tag_without_a_prefix(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_push_still_reports_the_archive(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A push failure must not look like "nothing was produced".
-
-    kaniko writes the tarball before it pushes, so the image is on disk even when
-    the push fails (which, with ``--skip-push-permission-check``, is now where a
-    broken push target surfaces). The daemon checks and says where it is.
-    """
-    from ..backend import build_sandbox
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:1-debug")
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "reg.example.com/rt")
-    _set_push_credentials(monkeypatch)
-
-    sandbox = _FakeBuildSandbox(
-        stdout="error checking push permission for \"reg.example.com\": i/o timeout\n",
-        returncode=1,
-    )
-    sandbox.exec_output = "yes\n"  # the archive is on disk
-    _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(), tags=["myapp"], namespace="ns"
-        )
-    )
-    text = "".join(event.get("stream") or "" for event in events)
-
-    assert [event for event in events if event.get("error")]
-    assert (
-        "was archived to /workspace/docker_images/reg.example.com_rt_myapp_latest.tar"
-        in text
-    )
-    # The failure still fails the build: the alias must not be registered.
-    assert not any(event.get("docker_rt") for event in events)
-
-
-@pytest.mark.asyncio
 async def test_a_failed_build_does_not_claim_an_archive(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1005,29 +789,6 @@ async def test_build_in_sandbox_missing_builder_image_never_starts_a_sandbox(
 
 
 @pytest.mark.asyncio
-async def test_build_in_sandbox_short_tag_without_registry_is_rejected(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from ..backend import build_sandbox
-    from ..backend import runtime
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:1-debug")
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH", "true")
-
-    async def boom(**kwargs: Any):  # pragma: no cover - must not run
-        raise AssertionError("must not create a sandbox")
-
-    monkeypatch.setattr(runtime, "start_kube_environment", boom)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(tar_bytes=_context_tar(), tags=["myapp"], namespace="ns")
-    )
-    assert events[0]["error"]
-    assert "DOCKER_RT_BUILD_REGISTRY" in events[0]["error"]
-
-
-@pytest.mark.asyncio
 async def test_a_successful_build_always_cleans_up(monkeypatch: pytest.MonkeyPatch) -> None:
     """KEEP 现在只管"失败后保留现场"，成功构建永远清理（否则每次构建漏一个 16Gi 沙箱）。"""
     from ..backend import build_sandbox
@@ -1061,7 +822,7 @@ async def test_a_failed_build_keeps_the_sandbox_by_default(
     monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "reg.example.com/rt")
     _set_push_credentials(monkeypatch)
 
-    sandbox = _FakeBuildSandbox(raise_on_put=RuntimeError("kaboom"))
+    sandbox = _FakeBuildSandbox(raise_on_exec=RuntimeError("kaboom"))
     _install_fake(monkeypatch, sandbox)
     await _collect(
         build_sandbox.build_in_sandbox(
@@ -1070,7 +831,7 @@ async def test_a_failed_build_keeps_the_sandbox_by_default(
     )
     assert not sandbox.cleaned, "默认 KEEP=true：失败后留现场"
 
-    sandbox2 = _FakeBuildSandbox(raise_on_put=RuntimeError("kaboom"))
+    sandbox2 = _FakeBuildSandbox(raise_on_exec=RuntimeError("kaboom"))
     _install_fake(monkeypatch, sandbox2)
     monkeypatch.setenv("DOCKER_RT_BUILD_SANDBOX_KEEP", "false")
     await _collect(
@@ -1079,28 +840,6 @@ async def test_a_failed_build_keeps_the_sandbox_by_default(
         )
     )
     assert sandbox2.cleaned, "KEEP=false 时失败也要清理"
-
-
-@pytest.mark.asyncio
-async def test_build_in_sandbox_reports_upload_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    from ..backend import build_sandbox
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:1-debug")
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "reg.example.com/rt")
-    _set_push_credentials(monkeypatch)
-    # 本测试断言"失败也会清理"，显式关掉默认的失败保留
-    monkeypatch.setenv("DOCKER_RT_BUILD_SANDBOX_KEEP", "false")
-
-    sandbox = _FakeBuildSandbox(raise_on_put=RuntimeError("kaboom"))
-    _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(tar_bytes=_context_tar(), tags=["myapp"], namespace="ns")
-    )
-    assert any("cannot upload build context" in (e.get("error") or "") for e in events)
-    assert sandbox.argv is None
-    assert sandbox.cleaned
 
 
 @pytest.mark.asyncio
@@ -1124,41 +863,6 @@ async def test_build_in_sandbox_reports_exec_failure(monkeypatch: pytest.MonkeyP
         "cannot start the build in the sandbox" in (e.get("error") or "") for e in events
     )
     assert sandbox.cleaned
-
-
-@pytest.mark.asyncio
-async def test_build_in_sandbox_aborts_before_the_sandbox_when_acr_repo_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from ..backend import build_sandbox
-    from ..backend import registry_push
-    from ..backend import runtime
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:1-debug")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_CLUSTER", "cn-east-1")
-    # Repository creation is a *push* pre-step: it only runs when pushing.
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH", "true")
-    _set_push_credentials(monkeypatch)
-
-    def fake_ensure(refs: list[str], **_kwargs: Any):
-        return registry_push.EnsureResult(error="cannot create ACR repository 'x': NoPrivilege")
-
-    monkeypatch.setattr(registry_push, "ensure_repositories", fake_ensure)
-
-    async def boom(**kwargs: Any):  # pragma: no cover - must not run
-        raise AssertionError("must not create a sandbox")
-
-    monkeypatch.setattr(runtime, "start_kube_environment", boom)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(),
-            tags=["pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/my-team/app:1"],
-            namespace="ns",
-        )
-    )
-    assert events[0]["error"] == "cannot create ACR repository 'x': NoPrivilege"
 
 
 @pytest.mark.asyncio
@@ -1688,376 +1392,8 @@ def test_describe_sample_reports_rates_not_counters() -> None:
     assert "not found" in missing, missing
 
 
-@pytest.mark.asyncio
-async def test_a_failing_probe_does_not_fail_the_build(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The probe runs mid-build; it must never be able to change the outcome."""
-    from ..backend import build_sandbox
-
-    monkeypatch.setattr(build_sandbox, "SILENCE_PROBE_AFTER_S", 0.0)
-
-    class _ProbeExplodes(_TickingSandbox):
-        async def iter_exec_stream(self, cmd: Any, **kwargs: Any):
-            if "cpu_ticks" in cmd[2]:
-                raise RuntimeError("websocket went away")
-            async for chunk in super().iter_exec_stream(cmd, **kwargs):
-                yield chunk
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:1-debug")
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "reg.example.com/rt")
-    monkeypatch.setenv("DOCKER_RT_BUILD_POLL_INTERVAL_S", "0.001")
-    _set_push_credentials(monkeypatch)
-
-    clock = _Clock()
-    monkeypatch.setattr(build_sandbox, "time", clock)
-    sandbox = _ProbeExplodes(
-        clock,
-        20.0,
-        responses=[
-            _launch(),
-            _poll(""),
-            _poll(f"docker-rt-digest: {GOOD_DIGEST}\n", state="done rc=0"),
-        ],
-    )
-    _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(), tags=["myapp"], namespace="ns"
-        )
-    )
-    text = "".join(event.get("stream") or "" for event in events)
-
-    assert not [event for event in events if event.get("error")], events
-    # The plain heartbeat still gets through...
-    assert "still building" in text, text
-    # ...and the dead probe says so, instead of looking like "nothing to report".
-    assert "probe ran but produced no sample" in text, text
-    assert "RuntimeError" in text, text
-
-
-def test_push_registry_hosts_finds_the_registry_to_dial() -> None:
-    from ..backend.build_sandbox import push_registry_hosts
-
-    # ``docker.io`` is an alias: kaniko dials the index, so the probe must too.
-    assert push_registry_hosts(["docker.io/u/i:t"]) == ["index.docker.io:443"]
-    # A bare ``name:tag`` has no registry at all — that colon is the tag.
-    assert push_registry_hosts(["myimg:latest"]) == ["index.docker.io:443"]
-    assert push_registry_hosts(["reg.example.com:5000/a/b:1"]) == ["reg.example.com:5000"]
-    assert push_registry_hosts(["localhost:5000/x"]) == ["localhost:5000"]
-    # De-duplicated, order preserved.
-    assert push_registry_hosts(["a/r:1", "b/r:1", "a/r:2"]) == ["index.docker.io:443"]
-    assert push_registry_hosts([]) == []
-
-
-def test_push_probe_script_never_hardcodes_one_busybox_path() -> None:
-    """``/bin`` in a build sandbox is the *target* image's, not the executor's.
-
-    kaniko unpacks the image being built over ``/``; the executor's own busybox
-    is at ``/busybox`` (upstream even declares it a ``VOLUME`` so it survives).
-    At probe time ``/bin`` contains only ``sh``, so a hardcoded ``/bin/busybox``
-    would silently produce nothing.
-    """
-    from ..backend.build_sandbox import push_probe_script
-
-    script = push_probe_script(["index.docker.io:443"])
-    assert "for c in busybox /busybox/busybox /bin/busybox" in script
-    assert "run() {" in script
-    # Applets go through the shim, never by bare name.
-    assert "run nc -z -w " in script
-    assert "run awk " in script
-    assert "run nslookup " in script
-    assert "BB=" not in script
-    assert "index.docker.io:443" in script
-
-
-def test_parse_push_probe_never_invents_a_verdict() -> None:
-    from ..backend.build_sandbox import parse_push_probe
-
-    # A probe that produced nothing must never read as "unreachable".
-    assert parse_push_probe("") == {}
-    assert parse_push_probe("/bin/sh: nc: not found\n") == {}
-
-    got = parse_push_probe(
-        "TARGET index.docker.io 443\n"
-        "ADDR 69.171.224.36\n"
-        "TCP index.docker.io 443 fail\n"
-    )
-    assert got["index.docker.io:443"] == {
-        "host": "index.docker.io",
-        "port": "443",
-        "ip": "69.171.224.36",
-        "tcp": "fail",
-    }
-
-
 def _hints_text(lines: list[str]) -> str:
     return "\n".join(lines)
-
-
-def test_push_fix_hints_name_the_clusters_own_registry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """上海集群的报错必须直接给出该设的**具体值**，而不是"换成自家 ACR 吧"。
-
-    用户原话（2026-10-09）："上海集群，推送需要更新哪些环境变量也要提示啊"。
-    集群自己的 registry 本来就在 profile 里，所以这里没有理由让用户自己去猜前缀。
-    """
-    from ..backend.build_sandbox import push_fix_hints
-    from ..backend import registry_push
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("PYROMIND_CLUSTER", "cn-east-1#pre")
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "docker.io/my-user")
-
-    text = _hints_text(push_fix_hints())
-    # 建议值 = profile 配置里的 host + 默认 namespace，测试里不写死
-    acr_profile = registry_push.registry_profile("cn-east-1")
-    own_prefix = (
-        f"{acr_profile.host}/{registry_push.registry_namespace(acr_profile, 'cn-east-1')}"
-    )
-    assert f"DOCKER_RT_BUILD_REGISTRY={own_prefix}" in text
-    # 说清"现在是什么"，否则用户不知道自己错在哪
-    assert "docker.io/my-user" in text
-    assert "DOCKER_RT_REGISTRY_USERNAME" in text
-    assert "DOCKER_RT_REGISTRY_PASSWORD" in text
-    assert "DOCKER_RT_REGISTRY_DOCKERCONFIG" not in text
-    # 两个退路 + 改完要重启
-    assert "DOCKER_RT_BUILD_PUSH=false" in text
-    assert "DOCKER_RT_BUILD_PUSH_CHECK=warn" in text
-    assert "restart" in text
-
-
-def test_push_fix_hints_do_not_re_suggest_the_registry_already_in_use(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """已经推自家 ACR 了就别再让人"换成自家 ACR"。"""
-    from ..backend.build_sandbox import push_fix_hints
-    from ..backend import registry_push
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("PYROMIND_CLUSTER", "cn-east-1#pre")
-    # 用 profile 配置推导的"自家前缀"，测试里不写死 namespace
-    acr_profile = registry_push.registry_profile("cn-east-1")
-    own_prefix = (
-        f"{acr_profile.host}/{registry_push.registry_namespace(acr_profile, 'cn-east-1')}"
-    )
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", own_prefix)
-
-    text = _hints_text(push_fix_hints())
-    assert "DOCKER_RT_BUILD_REGISTRY=" not in text
-    assert "DOCKER_RT_BUILD_PUSH=false" in text
-
-
-def test_push_fix_hints_warn_that_the_credentials_may_belong_elsewhere(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """凭据是**按 registry** 的：账号是 Docker Hub 的，换到 ACR 就得换一份。"""
-    from ..backend.build_sandbox import push_fix_hints
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("PYROMIND_CLUSTER", "cn-east-1#pre")
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "docker.io/jiangwc3439")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_USERNAME", "jiangwc3439")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_PASSWORD", "hunter2")
-
-    text = _hints_text(push_fix_hints())
-    assert "belong to the current target" in text
-    assert "username_password" in text  # registry_push 给的来源标识
-
-
-def test_push_fix_hints_name_only_the_environment_variables(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The hint must not advertise a config-file source that no longer exists.
-
-    ``DOCKER_RT_REGISTRY_DOCKERCONFIG`` and the ``/etc/docker-image`` default were
-    removed on purpose: credentials come from the environment only.
-    """
-    from ..backend.build_sandbox import push_fix_hints
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("PYROMIND_CLUSTER", "cn-east-1#pre")
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "docker.io/jiangwc3439")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_USERNAME", "u")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_PASSWORD", "p")
-
-    text = _hints_text(push_fix_hints())
-    assert "DOCKER_RT_REGISTRY_USERNAME" in text
-    assert "DOCKER_RT_REGISTRY_PASSWORD" in text
-    assert "DOCKER_RT_REGISTRY_DOCKERCONFIG" not in text
-    assert "/etc/docker-image/.dockerconfigjson" not in text
-
-
-def test_push_fix_hints_always_offer_the_escape_hatches(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """就算集群解析不出来（或推的就是自家 registry），退路也必须在。"""
-    from ..backend.build_sandbox import push_fix_hints
-
-    _clear(monkeypatch)  # 完全没有集群信息
-
-    text = _hints_text(push_fix_hints())
-    assert "DOCKER_RT_BUILD_PUSH=false" in text
-    assert "DOCKER_RT_BUILD_PUSH_CHECK=warn" in text
-
-
-def test_push_fix_hints_never_raise(monkeypatch: pytest.MonkeyPatch) -> None:
-    """写不出提示不能把构建带崩 —— 这只该是"多给一行信息"。"""
-    from ..backend import registry_push
-    from ..backend.build_sandbox import push_fix_hints
-
-    _clear(monkeypatch)
-
-    def boom(*args: object, **kwargs: object) -> str:
-        raise RuntimeError("cluster lookup exploded")
-
-    monkeypatch.setattr(registry_push, "current_cluster", boom)
-    text = _hints_text(push_fix_hints())
-    assert "DOCKER_RT_BUILD_PUSH=false" in text
-
-
-@pytest.mark.asyncio
-async def test_an_unreachable_push_target_stops_before_the_build(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Two clusters, same image, same code — one just cannot dial the registry.
-
-    That has to be said before the build, not by kaniko's very last line: waiting
-    for it makes a *successful* build look like a hung one.
-    """
-    from ..backend import build_sandbox
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:1-debug")
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "docker.io/jiangwc3439")
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH", "true")
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH_CHECK", "fail")
-    # 上海集群这个形状：推 Docker Hub，而集群只到得了自家 ACR。
-    monkeypatch.setenv("PYROMIND_CLUSTER", "cn-east-1#pre")
-    _set_push_credentials(monkeypatch)
-
-    sandbox = _FakeBuildSandbox(
-        responses=[
-            # The reachability probe execs *before* the launcher.
-            {
-                "stdout": (
-                    "TARGET index.docker.io 443\n"
-                    "ADDR 69.171.224.36\n"
-                    "TCP index.docker.io 443 fail\n"
-                )
-            },
-        ]
-    )
-    _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(), tags=["myapp"], namespace="ns"
-        )
-    )
-    errors = [event for event in events if event.get("error")]
-    text = "".join(event.get("stream") or "" for event in events)
-
-    assert errors, events
-    assert "unreachable from this build sandbox" in errors[0]["error"], errors[0]
-    assert "index.docker.io" in errors[0]["error"]
-    assert "69.171.224.36" in errors[0]["error"]
-    # 报错里要**直接给出该改的环境变量**，不能只说"换成能通的 registry"。
-    # 建议值 = profile 配置里的 host + 默认 namespace，测试里不写死
-    from ..backend import registry_push
-
-    acr_profile = registry_push.registry_profile("cn-east-1")
-    own_prefix = (
-        f"{acr_profile.host}/"
-        f"{registry_push.registry_namespace(acr_profile, 'cn-east-1')}"
-    )
-    assert (
-        f"DOCKER_RT_BUILD_REGISTRY={own_prefix}" in errors[0]["error"]
-    ), errors[0]
-    assert "DOCKER_RT_REGISTRY_USERNAME" in errors[0]["error"]
-    assert "DOCKER_RT_BUILD_PUSH=false" in errors[0]["error"]
-    assert "DOCKER_RT_BUILD_PUSH_CHECK=warn" in errors[0]["error"]
-    # Fail *before* the expensive part: no context copy, no kaniko.
-    assert "Starting kaniko" not in text, text
-
-
-@pytest.mark.asyncio
-async def test_a_reachable_push_target_lets_the_build_proceed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from ..backend import build_sandbox
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:1-debug")
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "reg.example.com/rt")
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH", "true")
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH_CHECK", "fail")
-    _set_push_credentials(monkeypatch)
-
-    sandbox = _FakeBuildSandbox(
-        responses=[
-            # probe (before the launcher), then launch, then one poll.
-            {
-                "stdout": (
-                    "TARGET reg.example.com 443\n"
-                    "ADDR 10.0.0.1\n"
-                    "TCP reg.example.com 443 ok\n"
-                )
-            },
-            _launch(),
-            _poll(f"docker-rt-digest: {GOOD_DIGEST}\n", state="done rc=0"),
-        ]
-    )
-    _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(), tags=["myapp"], namespace="ns"
-        )
-    )
-    text = "".join(event.get("stream") or "" for event in events)
-
-    assert "tcp=ok" in text, text
-    assert "Starting kaniko" in text, text
-    assert not [event for event in events if event.get("error")], events
-
-
-@pytest.mark.asyncio
-async def test_warn_mode_builds_even_when_the_push_target_is_unreachable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The archive is still worth having, so there has to be a way to say so."""
-    from ..backend import build_sandbox
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:1-debug")
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "docker.io/jiangwc3439")
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH", "true")
-    monkeypatch.setenv("DOCKER_RT_BUILD_PUSH_CHECK", "warn")
-    _set_push_credentials(monkeypatch)
-
-    sandbox = _FakeBuildSandbox(
-        responses=[
-            {"stdout": "TARGET index.docker.io 443\nTCP index.docker.io 443 fail\n"},
-            _launch(),
-            _poll(f"docker-rt-digest: {GOOD_DIGEST}\n", state="done rc=0"),
-        ]
-    )
-    _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(), tags=["myapp"], namespace="ns"
-        )
-    )
-    text = "".join(event.get("stream") or "" for event in events)
-
-    assert not [event for event in events if event.get("error")], events
-    assert "unreachable from this build sandbox" in text, text
-    assert "Starting kaniko" in text, text
 
 
 @pytest.mark.asyncio
@@ -2128,18 +1464,16 @@ async def test_build_in_sandbox_reports_each_stage(
     text = "".join(event.get("stream", "") for event in events)
 
     for expected in (
-        "==> Packing the build context",
-        "==> Build context packed",
+        "==> Unpacking the build context into",
+        "==> Build context unpacked",
         "==> Creating the build sandbox",
         "waiting for it to run",
         "==> Build sandbox ready after",
-        "==> Uploading the build context",
-        "==> Build context uploaded after",
         "==> Starting kaniko",
         "==> kaniko is running",
         "==> kaniko finished after",
         f"==> Built {GOOD_DIGEST}",
-        "push target: reg.example.com/rt/myapp:latest",
+        "image destination: reg.example.com/rt/myapp:latest",
     ):
         assert expected in text, expected
     assert not [event for event in events if event.get("error")], events
@@ -2241,269 +1575,6 @@ def _staging_ready(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_context_is_staged_through_the_workspace_mount(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """No context bytes travel through the exec channel when staging works.
-
-    ``put_archive`` is the slow path this replaces, so "it was never called" is
-    the point of the test, not an implementation detail.
-    """
-    from ..backend import build_sandbox
-
-    _staging_ready(monkeypatch)
-    context = _context_tar()
-    packed = build_sandbox.pack_build_context(context)
-    staging = _install_staging(monkeypatch)
-    sandbox = _FakeBuildSandbox(stdout=_STAGED_STDOUT, staged_bytes=len(packed))
-    captured = _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(tar_bytes=context, tags=["myapp"], namespace="ns")
-    )
-    text = "".join(event.get("stream", "") for event in events)
-    stager = staging.stager
-
-    # What went to storage is the gzipped context, under the planned key.
-    assert stager.payload == packed
-
-    # The sandbox was created with that directory mounted, and writable — plus
-    # the archive directory the image is written to.
-    assert captured["mounts"] == [
-        _images_mount(),
-        context_staging.mount_spec(stager.plan),
-    ]
-
-    # The first exec is the stage-in copy — ahead of the launcher, so the mount
-    # only has to survive until the copy has been verified.
-    stage_in = sandbox.calls[0]["script"]
-    assert stager.plan.staged_path in stage_in
-    assert f'if [ "$n" != "{len(packed)}" ]' in stage_in
-    assert f"rm -rf {stager.plan.staged_dir}" in stage_in
-    assert "docker-rt-status" not in stage_in
-    assert sandbox.calls[0]["timeout"] == build_sandbox.STAGE_IN_TIMEOUT_S
-    # ...and nothing later in the build touches the mount again.
-    assert all(stager.plan.mount_path not in c["script"] for c in sandbox.calls[1:])
-
-    assert sandbox.archives == []
-    assert stager.cleaned_ok is True
-    assert any(event.get("docker_rt") for event in events)
-    assert "Build context copied in" in text
-    assert "Uploading the build context" not in text
-
-
-@pytest.mark.asyncio
-async def test_a_refused_mount_fails_the_build(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """No fallback: a mount the cluster refuses is a deployment error.
-
-    Quietly dropping the mount and pushing the context down the exec channel is
-    exactly how a misconfigured storage stayed undiagnosed (it only looked like
-    a slow build).
-    """
-    from ..backend import build_sandbox, runtime
-
-    _staging_ready(monkeypatch)
-    staging = _install_staging(monkeypatch)
-    sandbox = _FakeBuildSandbox(stdout=_STAGED_STDOUT)
-    attempts: list[Any] = []
-
-    async def fake_start(**kwargs: Any) -> _FakeBuildSandbox:
-        attempts.append(kwargs.get("mounts") or [])
-        raise RuntimeError("subPath .docker-rt-build not found")
-
-    monkeypatch.setattr(runtime, "start_kube_environment", fake_start)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(), tags=["myapp"], namespace="ns"
-        )
-    )
-    text = "".join(event.get("stream", "") for event in events)
-    error = next((event["error"] for event in events if event.get("error")), "")
-
-    assert "cannot mount the staged build context" in error
-    assert len(attempts) == 1, "the mount must not be retried without the context"
-    assert not sandbox.archives, "no direct upload is allowed any more"
-    # Whatever was already uploaded still has to go.
-    assert staging.stager.cleaned_ok is True
-    assert "retrying without it" not in text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "sandbox_kwargs,expected_reason",
-    [
-        # The script's own size gate failed: rc=9 plus its stderr message.
-        (
-            {
-                "staged_bytes": 1,
-                "stage_in_error": "staged context truncated: got 3 bytes, expected 9",
-            },
-            "truncated",
-        ),
-        # The copy call answered with something unparseable — no size marker at
-        # all. Untrusted rather than assumed fine.
-        ({"staged_bytes": None}, "the copy reported no size"),
-        # The copy call itself died: dropped websocket or exec deadline.
-        ({"raise_on_stage_in": RuntimeError("websocket dropped")}, "did not complete"),
-    ],
-)
-async def test_an_unusable_staged_context_fails_the_build(
-    monkeypatch: pytest.MonkeyPatch,
-    sandbox_kwargs: dict[str, Any],
-    expected_reason: str,
-) -> None:
-    """A short file must be caught here — and must not be papered over."""
-    from ..backend import build_sandbox
-
-    _staging_ready(monkeypatch)
-    staging = _install_staging(monkeypatch)
-    # ``staged_bytes=None`` means "not the stage-in call", which is exactly what
-    # the "no size marker" case wants: the fake answers with the launcher reply.
-    sandbox = _FakeBuildSandbox(stdout=_STAGED_STDOUT, **sandbox_kwargs)
-    _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(), tags=["myapp"], namespace="ns"
-        )
-    )
-    error = next((event["error"] for event in events if event.get("error")), "")
-
-    assert "cannot use the staged build context" in error
-    assert expected_reason in error
-    assert not sandbox.archives, "no direct upload is allowed any more"
-    assert not any(event.get("docker_rt") for event in events)
-    assert staging.stager.cleaned_ok is True
-
-
-@pytest.mark.asyncio
-async def test_staged_context_is_cleaned_up_when_the_build_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Six minutes of build must not leave a multi-GB object in the user's quota."""
-    from ..backend import build_sandbox
-
-    _staging_ready(monkeypatch)
-    context = _context_tar()
-    packed = build_sandbox.pack_build_context(context)
-    staging = _install_staging(monkeypatch)
-    sandbox = _FakeBuildSandbox(
-        stdout="error: failed to solve", returncode=1, staged_bytes=len(packed)
-    )
-    _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(tar_bytes=context, tags=["myapp"], namespace="ns")
-    )
-
-    assert [event["error"] for event in events if event.get("error")]
-    assert staging.stager.cleaned_ok is True
-
-
-@pytest.mark.asyncio
-async def test_a_failed_cleanup_is_reported_and_does_not_lose_the_build(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Stage-2 cleanup runs in a ``finally``, so it must never raise."""
-    from ..backend import build_sandbox
-
-    _staging_ready(monkeypatch)
-    context = _context_tar()
-    packed = build_sandbox.pack_build_context(context)
-    staging = _install_staging(monkeypatch, cleanup_ok=False)
-    sandbox = _FakeBuildSandbox(stdout=_STAGED_STDOUT, staged_bytes=len(packed))
-    _install_fake(monkeypatch, sandbox)
-
-    with caplog.at_level("WARNING", logger="docker_rt.build_sandbox"):
-        events = await _collect(
-            build_sandbox.build_in_sandbox(
-                tar_bytes=context, tags=["myapp"], namespace="ns"
-            )
-        )
-
-        assert staging.stager.cleaned is True
-        assert any(event.get("docker_rt") for event in events)
-        assert "was left behind" in caplog.text
-        assert staging.stager.plan.object_dir in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_storage_mode_fails_the_build_instead_of_falling_back(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``storage`` is the operator saying "the direct upload is unacceptable"."""
-    from ..backend import build_sandbox
-
-    _staging_ready(monkeypatch)
-    staging = _install_staging(
-        monkeypatch, mode="storage", upload_error=RuntimeError("credentials rejected")
-    )
-    sandbox = _FakeBuildSandbox()
-    captured = _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(), tags=["myapp"], namespace="ns"
-        )
-    )
-
-    errors = [event for event in events if event.get("error")]
-    assert len(errors) == 1
-    assert errors[0]["error"].startswith(
-        "cannot stage the build context: credentials rejected"
-    )
-    assert captured == {}
-    assert sandbox.calls == []
-    assert sandbox.archives == []
-    # Nothing reached storage, so there is nothing to clean up.
-    assert staging.count == 1
-    assert staging.stager.cleaned is False
-
-
-@pytest.mark.asyncio
-async def test_storage_mode_fails_when_the_mount_is_refused(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``storage`` must not quietly fall back when the mount cannot be created.
-
-    ``auto`` treats a refused mount as an optimisation to give up on (see
-    :func:`test_a_refused_mount_falls_back_to_a_direct_upload`); ``storage`` is
-    the operator ruling that route out, so it has to surface as a failure.
-    """
-    from ..backend import build_sandbox, runtime
-
-    _staging_ready(monkeypatch)
-    staging = _install_staging(monkeypatch, mode="storage")
-    sandbox = _FakeBuildSandbox(stdout=_STAGED_STDOUT)
-    attempts: list[Any] = []
-
-    async def fake_start(**kwargs: Any) -> _FakeBuildSandbox:
-        attempts.append(kwargs.get("mounts"))
-        raise RuntimeError("subPath .docker-rt-build not found")
-
-    monkeypatch.setattr(runtime, "start_kube_environment", fake_start)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(), tags=["myapp"], namespace="ns"
-        )
-    )
-
-    errors = [event for event in events if event.get("error")]
-    assert len(errors) == 1
-    assert "cannot mount the staged build context" in errors[0]["error"]
-    # It never retried without the mount, and never queued a direct upload.
-    assert len(attempts) == 1
-    assert sandbox.archives == []
-    # What was already uploaded still has to go.
-    assert staging.stager.cleaned_ok is True
-
-
-@pytest.mark.asyncio
 async def test_a_flaky_launcher_exit_frame_still_starts_the_build(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2530,134 +1601,6 @@ async def test_a_flaky_launcher_exit_frame_still_starts_the_build(
 
 
 @pytest.mark.asyncio
-async def test_a_flaky_exit_frame_after_the_size_marker_still_builds(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """rift exec 偶发把已经干完活的 stage-in 报成 rc=1（2026-11-27 pre 网关抖动）。
-
-    尺寸标记只在 cp、尺寸比对、rm 都成功后打印，是唯一可信的证据；只看退出码
-    会把成功的拷贝判死。构建必须继续，并在进度里说明这次抖动。
-    """
-    from ..backend import build_sandbox
-
-    _staging_ready(monkeypatch)
-    context = _context_tar()
-    packed = build_sandbox.pack_build_context(context)
-    staging = _install_staging(monkeypatch)
-    sandbox = _FakeBuildSandbox(
-        stdout=_STAGED_STDOUT,
-        staged_bytes=len(packed),
-        stage_in_returncode=1,
-    )
-    _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=context, tags=["myapp"], namespace="ns"
-        )
-    )
-    text = "".join(event.get("stream", "") for event in events)
-
-    assert not [event for event in events if event.get("error")]
-    assert "gateway/stream blip" in text
-    # 构建确实继续了：launcher 与轮询 exec 都发生过。
-    assert len(sandbox.calls) >= 3
-    assert staging.stager.cleaned_ok is True
-
-
-@pytest.mark.asyncio
-async def test_storage_mode_fails_when_the_staged_copy_is_unusable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A staged context that did not survive the copy is fatal in ``storage``.
-
-    Quietly uploading it again would hide a broken mount behind a build that
-    happens to work.
-    """
-    from ..backend import build_sandbox
-
-    _staging_ready(monkeypatch)
-    staging = _install_staging(monkeypatch, mode="storage")
-    sandbox = _FakeBuildSandbox(stdout=_STAGED_STDOUT, staged_bytes=1)
-    captured = _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(), tags=["myapp"], namespace="ns"
-        )
-    )
-
-    errors = [event for event in events if event.get("error")]
-    assert len(errors) == 1
-    assert "cannot use the staged build context" in errors[0]["error"]
-    # The mount was still requested — that is how the context is meant to arrive.
-    assert captured.get("mounts")
-    assert sandbox.archives == []
-    assert staging.stager.cleaned_ok is True
-
-
-@pytest.mark.asyncio
-async def test_auto_mode_also_refuses_to_fall_back(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``auto`` is an alias for ``storage`` now — no silent direct upload.
-
-    The old fallback turned a broken deployment into a build that was merely
-    slow, which is why nobody fixed the storage configuration.
-    """
-    from ..backend import build_sandbox
-
-    _staging_ready(monkeypatch)
-    staging = _install_staging(
-        monkeypatch, mode="auto", upload_error=RuntimeError("no such host")
-    )
-    sandbox = _FakeBuildSandbox(stdout=_STAGED_STDOUT)
-    captured = _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(), tags=["myapp"], namespace="ns"
-        )
-    )
-    errors = [event for event in events if event.get("error")]
-
-    assert len(errors) == 1
-    assert "no such host" in errors[0]["error"]
-    assert captured == {}, "no sandbox is created when staging fails"
-    assert sandbox.archives == [], "no direct upload is allowed any more"
-    assert not any(event.get("docker_rt") for event in events)
-    # Nothing was uploaded, so cleanup is a no-op rather than a bogus delete.
-    assert staging.stager.cleaned is False
-
-
-@pytest.mark.asyncio
-async def test_upload_mode_never_creates_a_stager(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``upload`` is the escape hatch back to the pre-staging behaviour."""
-    from ..backend import build_sandbox
-
-    _staging_ready(monkeypatch)  # leaves DOCKER_RT_BUILD_CONTEXT_MODE=upload
-    assert context_staging.staging_enabled() is False
-    staging = _install_staging(monkeypatch, mode="upload")
-    sandbox = _FakeBuildSandbox(stdout=_STAGED_STDOUT)
-
-    def _explode(*_args: Any, **_kwargs: Any) -> None:
-        raise AssertionError("upload mode must not construct a stager")
-
-    monkeypatch.setattr(context_staging, "StorageStager", _explode)
-    captured = _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=_context_tar(), tags=["myapp"], namespace="ns"
-        )
-    )
-
-    assert captured["mounts"] == [_images_mount()]
-    assert len(sandbox.archives) == 1
-    assert any(event.get("docker_rt") for event in events)
-    assert staging.count == 0
 
 
 def test_the_build_sandbox_mounts_the_images_directory() -> None:
@@ -3012,92 +1955,6 @@ async def test_sweep_leaves_a_client_it_was_given_open(
     assert client.closed is False
 
 
-def test_a_host_only_acr_prefix_is_rejected_before_the_build(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """ACR 的推送前缀少了命名空间 → **构建之前**就拒绝，别等构建跑完才 401。
-
-    2026-10-09 用户的真实场景：`DOCKER_RT_BUILD_REGISTRY` 只给了 host，
-    于是推 `…/my-console:dev-5`（少了 `/my-team`），kaniko 91 秒全成功、
-    最后一行 `401 Unauthorized`；同一个 host 的 `docker login` 却是成功的。
-    """
-    from ..backend.build_sandbox import build_prerequisites_error
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:v1-debug")
-    monkeypatch.setenv("PYROMIND_CLUSTER", "cn-east-1#pre")
-    monkeypatch.setenv(
-        "DOCKER_RT_BUILD_REGISTRY", "pyromind-registry.cn-shanghai.cr.aliyuncs.com"
-    )
-    _set_push_credentials(monkeypatch)
-
-    message = build_prerequisites_error(["my-console:dev-5"], push=True)
-    assert message
-    assert "carries no namespace" in message
-    assert "401" in message
-    # 命名空间由**参数**给，代码不替用户填
-    assert "Nothing is appended for you" in message
-
-    # 补上命名空间就该放行
-    monkeypatch.setenv(
-        "DOCKER_RT_BUILD_REGISTRY",
-        "pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/my-team",
-    )
-    assert build_prerequisites_error(["my-console:dev-5"], push=True) is None
-
-
-def test_push_rejected_hint_explains_an_acr_401(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """kaniko 的推送 401 只有状态码，这里要把可能的原因点出来。"""
-    from ..backend.build_sandbox import push_rejected_hint
-    from ..backend import registry_push
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("PYROMIND_CLUSTER", "cn-east-1#pre")
-    monkeypatch.setenv(
-        "DOCKER_RT_BUILD_REGISTRY",
-        "pyromind-registry.cn-shanghai.cr.aliyuncs.com/my-team",
-    )
-    _set_push_credentials(monkeypatch)
-
-    raw = (
-        "INFO[0090] Pushing image to pyromind-registry.cn-shanghai.cr.aliyuncs.com"
-        "/my-team/my-console:dev-5 \n"
-        "error pushing image: failed to push to destination …: unexpected status "
-        "code 401 Unauthorized (HEAD responses have no body, use GET for details)\n"
-    )
-    hint = push_rejected_hint(raw)
-    assert hint
-    assert "401/403" in hint
-    # 说清"仓库路径"和"凭据属于哪个 host"这两件事
-    assert "repo path must exist" in hint
-    # namespace 文案来自 profile 配置默认值，测试里不写死
-    acr_profile = registry_push.registry_profile("cn-east-1")
-    assert (
-        f"the namespace is {registry_push.registry_namespace(acr_profile, 'cn-east-1')!r}"
-        in hint
-    )
-    assert "credentials must be valid for that host" in hint
-    assert "username_password" in hint
-
-
-def test_push_rejected_hint_stays_quiet_otherwise() -> None:
-    """不是推送 401/403 就别插话。"""
-    from ..backend.build_sandbox import push_rejected_hint
-
-    assert push_rejected_hint("") is None
-    # Dockerfile 自己失败：没有推送失败这回事
-    assert push_rejected_hint("INFO[0012] error building image: exit status 1") is None
-    # 推送失败但不是鉴权问题（比如超时）—— 那条由预检/网络提示管，别抢话
-    assert (
-        push_rejected_hint(
-            "error pushing image: … dial tcp 104.244.46.5:443: i/o timeout"
-        )
-        is None
-    )
-
-
 def test_the_prefix_is_used_verbatim_no_namespace_is_ever_appended() -> None:
     """``registry`` 是逐字用的：告诉我们前缀是什么，我们就拼什么。
 
@@ -3130,46 +1987,6 @@ def test_the_prefix_is_used_verbatim_no_namespace_is_ever_appended() -> None:
     assert aliases["app:1"] == "pyromind-registry.cn-shanghai.cr.aliyuncs.com/app:1"
 
 
-def test_push_rejected_hint_points_at_the_missing_acr_repository(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """ACR 对"仓库不存在"也回 401 —— 建仓被跳过时要把这条说出来。
-
-    2026-10-09 用户的第二类 401：他把 ``DOCKER_RT_ACR_ACCESS_KEY_SECRET`` 写成了
-    ``DOCKER_RT_ACR_SECRET``，建仓那步被静默跳过，构建跑完 216 秒后 ACR 回
-    ``UNAUTHORIZED: authentication required``（仓库 ``my-team/my-console-1`` 不存在）。
-    """
-    from ..backend.build_sandbox import push_rejected_hint
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("PYROMIND_CLUSTER", "cn-east-1#pre")
-    monkeypatch.setenv(
-        "DOCKER_RT_BUILD_REGISTRY",
-        "pyromind-registry.cn-shanghai.cr.aliyuncs.com/my-team",
-    )
-    _set_push_credentials(monkeypatch)
-    # 名字写错了：ID 和实例 ID 都对，只有 secret 那个变量不存在
-    monkeypatch.setenv("DOCKER_RT_ACR_ACCESS_KEY_ID", "LTAIxxxxxxxxxxxxxxxx")
-    monkeypatch.setenv("DOCKER_RT_ACR_INSTANCE_ID", "cri-xxxxxxxxxxxx")
-    monkeypatch.setenv("DOCKER_RT_ACR_SECRET", "typo")
-
-    raw = (
-        "error pushing image: failed to push to destination "
-        "pyromind-registry.cn-shanghai.cr.aliyuncs.com/my-team/my-console-1:dev-5: "
-        "POST https://pyromind-registry.cn-shanghai.cr.aliyuncs.com/v2/my-team/"
-        "my-console-1/blobs/uploads/: UNAUTHORIZED: authentication required\n"
-    )
-    hint = push_rejected_hint(
-        raw, ["pyromind-registry.cn-shanghai.cr.aliyuncs.com/my-team/my-console-1:dev-5"]
-    )
-    assert hint
-    assert "my-team/my-console-1:dev-5" in hint  # 精确指出推的是哪个仓库
-    assert "created *first*" in hint
-    assert "DOCKER_RT_ACR_ACCESS_KEY_SECRET" in hint
-    # 顺带把"你还有个变量是错的"也带上
-    assert "did you mean" in hint or "unrecognised" in hint
-
-
 # --------------------------------------------------------------------------
 # build context：客户端可能已经压过它
 # --------------------------------------------------------------------------
@@ -3185,39 +2002,6 @@ def _a_real_tar() -> bytes:
     return buf.getvalue()
 
 
-@pytest.mark.parametrize(
-    "compress",
-    [
-        pytest.param(gzip.compress, id="gzip"),
-        pytest.param(bz2.compress, id="bzip2"),
-        pytest.param(lzma.compress, id="xz"),
-    ],
-)
-def test_pack_build_context_unwraps_a_compressed_context(compress) -> None:
-    """客户端发来的 context 可能**已经压过**，必须先解开再压给 kaniko。
-
-    2026-10-09/10 实测：`docker compose build`（classic builder + `--compress`，
-    或 context 写成 `.tar.gz` URL）发来一个 772 B 的 gzip 流，我们**又压了一层**，
-    kaniko 于是只报 `error resolving source context: archive/tar: invalid tar header`，
-    0.1 秒就挂 —— 看起来完全不像压缩问题。moby 的 daemon 是靠 magic 嗅探解压的
-    （`archive.DecompressStream`），我们也得这么做。
-    """
-    from ..backend.build_sandbox import pack_build_context
-
-    original = _a_real_tar()
-    packed = pack_build_context(compress(original))
-    # kaniko 拿到的是**单层** gzip 的真实 tar
-    assert gzip.decompress(packed) == original
-
-
-def test_pack_build_context_leaves_a_plain_tar_alone() -> None:
-    """没压过的 context 原样处理（别把正常路径弄坏）。"""
-    from ..backend.build_sandbox import pack_build_context
-
-    original = _a_real_tar()
-    assert gzip.decompress(pack_build_context(original)) == original
-
-
 def test_context_compression_sniffs_the_families_moby_supports() -> None:
     from ..backend.build_sandbox import context_compression
 
@@ -3231,11 +2015,11 @@ def test_context_compression_sniffs_the_families_moby_supports() -> None:
 
 def test_an_unsupported_context_compression_fails_with_something_actionable() -> None:
     """解不开的时候不能产出"坏 tar"，要直接说清怎么办。"""
-    from ..backend.build_sandbox import pack_build_context
+    from ..backend.build_sandbox import decompress_build_context
 
     # zstd：本仓库跑的 Python(<3.14) 没有自带支持时，报错必须点名这件事和退路
     with pytest.raises(ValueError) as caught:
-        pack_build_context(b"\x28\xb5\x2f\xfd" + b"\x00" * 32)
+        decompress_build_context(b"\x28\xb5\x2f\xfd" + b"\x00" * 32)
     text = str(caught.value)
     assert "zstd" in text
     assert "--compress=false" in text or "zstandard" in text
@@ -3384,7 +2168,6 @@ def _install_local_staging(
     from ..backend import context_staging as cs
 
     _staging_ready(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_CONTEXT_MODE", "auto")
     monkeypatch.setenv("DOCKER_RT_BUILD_STAGING_WORKSPACE", str(tmp_dir))
     monkeypatch.setattr(cs, "local_workspace_ready", lambda: ready)
     created: list[_RecordingLocalStager] = []
@@ -3416,11 +2199,7 @@ async def test_a_jupyterlab_daemon_unpacks_the_context_and_builds_in_place(
     sandbox = _FakeBuildSandbox(
         stdout=_STAGED_STDOUT,
         responses=[
-            # 1. the verify exec — no copy, just prove the mount is real
-            {"stdout": f"{context_staging.CONTEXT_MARKER}1\n"},
-            # 2. the launcher
             {"stderr": "docker-rt-status: launched\n"},
-            # 3. one poll that reports the build finished
             {"stdout": _STAGED_STDOUT, "stderr": "docker-rt-status: done rc=0\n"},
         ],
     )
@@ -3440,7 +2219,6 @@ async def test_a_jupyterlab_daemon_unpacks_the_context_and_builds_in_place(
     assert unpacked.is_file()
     assert unpacked.read_bytes() == b"FROM scratch\n"
     assert "no upload" in text
-    assert "Build context in place" in text
 
     # No tar travelled through the sandbox file API and nothing was copied.
     assert sandbox.archives == []
@@ -3448,12 +2226,9 @@ async def test_a_jupyterlab_daemon_unpacks_the_context_and_builds_in_place(
         _images_mount(),
         context_staging.mount_spec(stager.plan),
     ]
-    verify = sandbox.calls[0]["script"]
-    assert stager.plan.staged_context in verify
-    assert sandbox.calls[0]["timeout"] == build_sandbox.STAGE_IN_TIMEOUT_S
 
     # kaniko builds out of the mounted directory — no tar:// anywhere.
-    worker = _worker_script(sandbox, index=1)
+    worker = _worker_script(sandbox, index=0)
     assert f"--context=dir://{stager.plan.staged_context}" in worker
     assert "tar://" not in worker
     assert stager.cleaned is True
@@ -3461,99 +2236,8 @@ async def test_a_jupyterlab_daemon_unpacks_the_context_and_builds_in_place(
 
 
 @pytest.mark.asyncio
-async def test_a_daemon_outside_the_cluster_still_uploads(
-    monkeypatch: pytest.MonkeyPatch, tmp_dir: Any
-) -> None:
-    """A laptop daemon (or a closed terminal): the storage route, unchanged."""
-    from ..backend import build_sandbox
-
-    _staging_ready(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_STAGING_WORKSPACE", str(tmp_dir))
-    # Pins local_workspace_ready False — the environment this test describes.
-    storage = _install_staging(monkeypatch)
-    context = _context_tar()
-    packed = build_sandbox.pack_build_context(context)
-    sandbox = _FakeBuildSandbox(stdout=_STAGED_STDOUT, staged_bytes=len(packed))
-    _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(tar_bytes=context, tags=["myapp"], namespace="ns")
-    )
-
-    assert storage.count == 1
-    assert storage.stager.payload == packed
-    assert sandbox.archives == []
-    # Nothing was written to the workspace by a local route.
-    assert not (tmp_dir / ".docker-rt-build").exists()
-    assert any(event.get("docker_rt") for event in events)
 
 
-@pytest.mark.asyncio
-async def test_forced_local_mode_without_the_environment_fails_before_a_sandbox(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``local`` forced on a daemon that is not in the cluster is an error.
-
-    It must fail *before* a sandbox is spent, and it must name the variable to
-    unset — an operator who forced this needs to know which switch to flip.
-    """
-    from ..backend import build_sandbox, runtime
-
-    _staging_ready(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_CONTEXT_MODE", "local")
-    monkeypatch.setattr(context_staging, "local_workspace_ready", lambda: False)
-    context = _context_tar()
-    starts: list[Any] = []
-
-    async def fake_start(**kwargs: Any) -> Any:
-        starts.append(kwargs)
-        raise AssertionError("no sandbox may be spent on a misrouted build")
-
-    monkeypatch.setattr(runtime, "start_kube_environment", fake_start)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(tar_bytes=context, tags=["myapp"], namespace="ns")
-    )
-
-    errors = [event for event in events if event.get("error")]
-    assert len(errors) == 1
-    assert "DOCKER_RT_BUILD_CONTEXT_MODE=local" in errors[0]["error"]
-    assert starts == []
-
-
-@pytest.mark.asyncio
-async def test_a_failed_local_write_falls_back_to_the_direct_upload(
-    monkeypatch: pytest.MonkeyPatch, tmp_dir: Any
-) -> None:
-    """auto mode: a workspace that cannot hold the context is not fatal.
-
-    Both routes end on the same filesystem, so the independent fallback is the
-    sandbox-local upload — one retry, and the build still succeeds.
-    """
-    from ..backend import build_sandbox
-    from ..backend import context_staging as cs
-
-    _staging_ready(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_BUILD_CONTEXT_MODE", "auto")
-    monkeypatch.setattr(cs, "local_workspace_ready", lambda: True)
-    blocker = tmp_dir / "a-file"
-    blocker.write_text("not a directory")
-    monkeypatch.setenv("DOCKER_RT_BUILD_STAGING_WORKSPACE", str(blocker))
-    context = _context_tar()
-    sandbox = _FakeBuildSandbox(stdout=_STAGED_STDOUT)
-    captured = _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(tar_bytes=context, tags=["myapp"], namespace="ns")
-    )
-    text = "".join(event.get("stream", "") for event in events)
-
-    assert "Could not unpack the build context into the shared workspace" in text
-    # No staging mount was requested, and the context went through the exec
-    # channel instead.
-    assert captured["mounts"] == [_images_mount()]
-    assert len(sandbox.archives) == 1
-    assert any(event.get("docker_rt") for event in events)
 
 
 # --------------------------------------------------------------------------
@@ -3745,53 +2429,6 @@ def test_only_pre_start_failures_count_as_never_started() -> None:
 # --------------------------------------------------------------------------
 # a lost exit frame is not a failed copy
 # --------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_a_lost_stage_in_stream_is_accepted_when_the_marker_arrived(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """30 字节的标记到了 ⇒ 拷贝成功，只是 exit 帧丢了（2026-10-23 实测）。
-
-    stage-in 脚本的顺序是「cp → ``wc -c`` 校验 → 清理 → 打标记」，标记出现在
-    已收到的字节里，就说明前面每一步都过了。以前这里判成失败，把 650 KiB 又
-    重传了一遍。
-    """
-    from ...exec_stream import SandboxExecStreamError
-    from ..backend import build_sandbox
-
-    context = _context_tar()
-    packed = build_sandbox.pack_build_context(context)
-    _staging_ready(monkeypatch)
-    storage = _install_staging(monkeypatch)
-    sandbox = _FakeBuildSandbox(
-        stdout=_STAGED_STDOUT,
-        responses=[
-            {
-                "stdout": f"{context_staging.SIZE_MARKER}{len(packed)}\n",
-                "raise": SandboxExecStreamError(
-                    "exec stream connection lost before any exit event",
-                    code="EXEC_STREAM_LOST",
-                ),
-            },
-            {"stderr": "docker-rt-status: launched\n"},
-            {"stdout": _STAGED_STDOUT, "stderr": "docker-rt-status: done rc=0\n"},
-        ],
-    )
-    _install_fake(monkeypatch, sandbox)
-
-    events = await _collect(
-        build_sandbox.build_in_sandbox(
-            tar_bytes=context, tags=["myapp"], namespace="ns"
-        )
-    )
-    text = "".join(event.get("stream", "") for event in events)
-
-    assert storage.count == 1, text
-    assert "exit frame was lost" in text
-    assert "uploading directly" not in text
-    assert sandbox.archives == []  # nothing re-uploaded
-    assert any(event.get("docker_rt") for event in events)
 
 
 @pytest.mark.asyncio
@@ -4111,3 +2748,75 @@ async def test_build_without_push_ignores_an_unresolvable_push_prefix(
 
     assert not [event for event in events if event.get("error")], events
     assert any(event.get("docker_rt") for event in events)
+
+
+def test_prerequisites_error_requires_at_least_one_tag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ..backend.build_sandbox import build_prerequisites_error
+
+    _clear(monkeypatch)
+    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:v1-debug")
+
+    message = build_prerequisites_error([])
+
+    assert message
+    assert "at least one image tag (-t) is required" in message
+    assert "docker.io/namespace_1/sandbox_example:test-01" in message
+
+
+@pytest.mark.asyncio
+async def test_build_without_a_tag_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ..backend import build_sandbox
+
+    _clear(monkeypatch)
+    monkeypatch.setenv("DOCKER_RT_BUILD_IMAGE", "reg.example.com/rt/kaniko:v1-debug")
+
+    events = await _collect(
+        build_sandbox.build_in_sandbox(
+            tar_bytes=_context_tar(), tags=[""], namespace="ns"
+        )
+    )
+
+    assert events
+    first = events[0]
+    assert first["error"] == first["errorDetail"]["message"]
+    assert "at least one image tag (-t) is required" in first["error"]
+    assert "docker-rt-build:latest" not in str(events)
+
+
+class _StreamingSandbox:
+    """``_cache_archive_from_sandbox`` 只需要 file-channel 的流式读。"""
+
+    def __init__(self, payload: bytes) -> None:
+        self.sandbox_id = "sb-cache-1"
+        self.payload = payload
+        self._client = self
+
+    async def _stream_file_to(self, sandbox_id, path, handle) -> int:
+        handle.write(self.payload)
+        return len(self.payload)
+
+
+@pytest.mark.asyncio
+async def test_cached_sidecar_records_the_workspace_relative_archive(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """缓存 sidecar 的 archive 与索引同口径，不能带 workspace/ 前缀。"""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setattr(build_sandbox, "image_cache_dir", lambda: cache)
+    payload = b"not-a-real-archive"  # config digest 解析失败只返回 ""，不影响落盘
+
+    archive, config_digest = await build_sandbox._cache_archive_from_sandbox(
+        _StreamingSandbox(payload),
+        archive_name="ns_app_1.tar",
+        tags=["ns/app:1"],
+        digest="sha256:" + "d" * 64,
+    )
+
+    meta = json.loads((cache / "ns_app_1.tar.meta.json").read_text(encoding="utf-8"))
+    assert meta["archive"] == "docker_images/ns_app_1.tar"
+    assert meta["archive"] == context_staging.image_archive_object_name("ns/app:1")
+    assert archive.read_bytes() == payload
+    assert config_digest == ""

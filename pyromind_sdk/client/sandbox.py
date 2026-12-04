@@ -159,6 +159,8 @@ class SandboxClient(PyroMindClient):
             "mount_public_dir": sandbox_data.get("mount_public_dir"),
             "rift_password": sandbox_data.get("rift_password"),
             "rift_enabled": sandbox_data.get("rift_enabled"),
+            "fail_reason": sandbox_data.get("fail_reason")
+            or sandbox_data.get("failure_reason"),
         }
         
         # Convert screen_size to screen_resolution if present

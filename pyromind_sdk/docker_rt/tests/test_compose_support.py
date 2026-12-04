@@ -488,3 +488,36 @@ def test_a_fully_qualified_acr_ref_is_normalized_but_other_registries_are_not(
     untouched = "docker.io/my-user/My__App:1"
     assert norm(untouched) == untouched
     assert norm("myharbor.example.com/ns/My__App:1") == "myharbor.example.com/ns/My__App:1"
+
+
+@pytest.mark.asyncio
+async def test_build_without_a_tag_is_rejected_before_the_sandbox(
+    aiohttp_client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    called: list[bool] = []
+
+    async def fake_build_in_sandbox(**_kwargs: Any):
+        called.append(True)
+        yield {"stream": "should not run\n"}
+
+    from ..backend import build_sandbox
+
+    monkeypatch.setattr(build_sandbox, "build_in_sandbox", fake_build_in_sandbox)
+
+    from ..aio_server import create_aio_app
+
+    app = create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+
+    for url in ("/build", "/build?t=", "/build?t=%20"):
+        resp = await client.post(
+            url,
+            data=_tar_with_dockerfile(),
+            headers={"Content-Type": "application/x-tar"},
+        )
+        assert resp.status == 400, (url, await resp.text())
+        body = await resp.json()
+        assert "at least one image tag (-t) is required" in body["message"]
+        assert "docker.io/namespace_1/sandbox_example:test-01" in body["message"]
+
+    assert called == []

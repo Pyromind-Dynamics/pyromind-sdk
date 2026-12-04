@@ -90,10 +90,8 @@ class bdist_wheel_with_timeout_hook(_bdist_wheel):
         _inject_pth_into_wheel(candidates[-1])
 
 
-## todo update_version
 setup(
     name="pyromind-sdk",
-    version = "0.1.19",
     description="Lightweight SDK stub for local development and testing of third-party nodes without the full platform codebase",
     long_description=long_description,
     long_description_content_type="text/markdown",

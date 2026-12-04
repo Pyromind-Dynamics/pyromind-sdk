@@ -793,3 +793,62 @@ def test_rm_rejects_a_file_path_with_a_hint(
     assert "looks like a path" in result.stderr, result.stderr
     assert "docker exec <container> rm /var/some.tar" in result.stderr
     assert not log.exists(), "路径参数不应传给真正的 docker CLI"
+
+
+def test_wrapper_requires_a_build_tag(
+    monkeypatch: MonkeyPatch, tmp_path
+) -> None:
+    """A build without -t must fail locally, before the context is uploaded."""
+    if shutil.which("bash") is None:
+        pytest.skip("bash is not available")
+
+    wrapper = tmp_path / "docker"
+    fake_docker = tmp_path / "fake-docker"
+    log = tmp_path / "calls.log"
+    fake_docker.write_text(
+        "#!/usr/bin/env bash\nprintf 'CALL\\n' >> \"$FAKE_LOG\"\n",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(fake_docker.stat().st_mode | stat.S_IXUSR)
+
+    monkeypatch.setattr(mod, "WRAPPER_PATH", wrapper)
+    monkeypatch.setattr(mod, "WRAPPER_DIR", tmp_path)
+    monkeypatch.setattr(mod, "find_real_docker", lambda: str(fake_docker))
+    monkeypatch.setattr(mod, "_shell_rc_path", lambda: tmp_path / "rc")
+    mod.install_wrapper()
+
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "FAKE_LOG": str(log),
+        "DOCKER_HOST": "unix:///tmp/docker-rt.sock",
+    }
+
+    def run(argv: list[str]) -> subprocess.CompletedProcess:
+        log.unlink(missing_ok=True)
+        return subprocess.run(
+            ["bash", str(wrapper), *argv],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    missing = run(["build", "."])
+    assert missing.returncode == 1, missing.stderr
+    assert "at least one image tag (-t) is required" in missing.stderr
+    assert "docker.io/namespace_1/sandbox_example:test-01" in missing.stderr
+    assert not log.exists(), "missing -t must not reach the real docker CLI"
+
+    after_separator = run(["build", "--", "-t"])
+    assert after_separator.returncode == 1, after_separator.stderr
+    assert not log.exists()
+
+    for argv in (
+        ["build", "-t", "app:dev", "."],
+        ["build", "--tag=app:dev", "."],
+        ["build", "-qt", "app:dev", "."],
+        ["build", "--help"],
+    ):
+        proc = run(argv)
+        assert proc.returncode == 0, (argv, proc.stderr)
+        assert log.exists(), argv

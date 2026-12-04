@@ -9,11 +9,6 @@ def _record_sweeps(monkeypatch: MonkeyPatch, calls: list[object]) -> None:
 
     monkeypatch.setattr(
         watcher_mod,
-        "sweep_leftover_builds",
-        lambda pid: calls.append(("storage", pid)),
-    )
-    monkeypatch.setattr(
-        watcher_mod,
         "sweep_leftover_local_builds",
         lambda pid: calls.append(("local", pid)),
     )
@@ -53,7 +48,6 @@ def test_watch_and_restore_restores_then_sweeps_then_exits(
     assert calls == [
         ("wait", 123),
         "restore",
-        ("storage", 123),
         ("local", 123),
         "sandbox",
     ]
@@ -77,13 +71,13 @@ def test_a_failed_restore_still_gets_every_sweep(
     _record_sweeps(monkeypatch, calls)
 
     assert watcher_mod.watch_and_restore(9) == 1
-    assert calls == ["restore", ("storage", 9), ("local", 9), "sandbox"]
+    assert calls == ["restore", ("local", 9), "sandbox"]
 
 
-def test_a_failed_storage_sweep_still_gets_the_local_and_sandbox_sweeps(
+def test_a_failed_local_sweep_still_gets_the_sandbox_sweep(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    """A dead storage backend must not leave the *running* leftovers behind."""
+    """A broken sweep must not hide the *running* leftovers."""
     from .. import register_context as rc_mod
     from .. import watcher as watcher_mod
 
@@ -92,15 +86,10 @@ def test_a_failed_storage_sweep_still_gets_the_local_and_sandbox_sweeps(
     monkeypatch.setattr(rc_mod, "restore_main", lambda: 0)
 
     def boom(pid: int) -> None:
-        calls.append(("storage", pid))
-        raise RuntimeError("no route to storage")
+        calls.append(("local", pid))
+        raise RuntimeError("workspace unreadable")
 
-    monkeypatch.setattr(watcher_mod, "sweep_leftover_builds", boom)
-    monkeypatch.setattr(
-        watcher_mod,
-        "sweep_leftover_local_builds",
-        lambda pid: calls.append(("local", pid)),
-    )
+    monkeypatch.setattr(watcher_mod, "sweep_leftover_local_builds", boom)
     monkeypatch.setattr(
         watcher_mod,
         "sweep_leftover_sandboxes",
@@ -108,46 +97,7 @@ def test_a_failed_storage_sweep_still_gets_the_local_and_sandbox_sweeps(
     )
 
     assert watcher_mod.watch_and_restore(9) == 0
-    assert calls == [("storage", 9), ("local", 9), "sandbox"]
-
-
-def test_sweep_leftover_builds_swallows_any_failure(
-    monkeypatch: MonkeyPatch,
-    capsys,
-) -> None:
-    """Storage being unreachable must not turn into a watcher failure."""
-    from .. import watcher as watcher_mod
-    from ..backend import context_staging
-
-    def boom(**_kwargs):
-        raise RuntimeError("no route to storage")
-
-    monkeypatch.setattr(context_staging, "sweep_stale_staging", boom)
-
-    watcher_mod.sweep_leftover_builds(7)  # must not raise
-
-    assert "could not sweep staged build contexts" in capsys.readouterr().err
-
-
-def test_sweep_leftover_builds_reports_what_it_removed(
-    monkeypatch: MonkeyPatch,
-    capsys,
-) -> None:
-    from .. import watcher as watcher_mod
-    from ..backend import context_staging
-
-    seen: list[int | None] = []
-    monkeypatch.setattr(
-        context_staging,
-        "sweep_stale_staging",
-        lambda **kwargs: seen.append(kwargs.get("dead_pid")) or ["a-1-b", "c-2-d"],
-    )
-
-    watcher_mod.sweep_leftover_builds(7)
-
-    assert seen == [7]
-    err = capsys.readouterr().err
-    assert "removed 2 leftover staged build context(s)" in err
+    assert calls == [("local", 9), "sandbox"]
 
 
 def test_sweep_leftover_local_builds_swallows_any_failure(

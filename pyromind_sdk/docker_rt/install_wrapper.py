@@ -12,7 +12,7 @@ from pathlib import Path
 WRAPPER_DIR = Path.home() / ".pyromind" / "bin"
 WRAPPER_PATH = WRAPPER_DIR / "docker"
 PATH_LINE = 'export PATH="$HOME/.pyromind/bin:$PATH"'
-WRAPPER_VERSION = "22"
+WRAPPER_VERSION = "23"
 
 
 def _wrapper_version() -> str | None:
@@ -99,6 +99,14 @@ def _shell_rc_path() -> Path:
 def install_wrapper() -> Path:
     """Write the docker wrapper and add ~/.pyromind/bin to shell PATH."""
     real_docker = find_real_docker()
+    from .backend.buildkit import BUILD_TAG_REQUIRED_MESSAGE
+
+    # 文案只有一份；wrapper 直接把 daemon 的那几行打印出来，首行加本地前缀。
+    hint_lines = BUILD_TAG_REQUIRED_MESSAGE.splitlines()
+    hint_lines[0] = f"docker-rt: {hint_lines[0]}"
+    build_tag_hint = "\n".join(
+        f"    printf '%s\\n' {shlex.quote(line)} >&2" for line in hint_lines
+    )
     WRAPPER_DIR.mkdir(parents=True, exist_ok=True)
     script = f"""#!/usr/bin/env bash
 REAL_DOCKER={shlex.quote(real_docker)}
@@ -387,6 +395,64 @@ if [[ "${{args[0]:-}}" == "build" ]]; then
         ;;
     esac
   done
+  # docker-rt requires -t. Fail here so a missing tag never uploads a context;
+  # the daemon repeats this check for non-CLI clients.
+  has_tag=0
+  i=1
+  while [[ $i -lt ${{#filtered_args[@]}} ]]; do
+    arg="${{filtered_args[$i]}}"
+    if [[ "$arg" == "--" ]]; then
+      break
+    fi
+    case "$arg" in
+      -h|--help)
+        has_tag=1
+        break
+        ;;
+      --tag)
+        if [[ $((i + 1)) -lt ${{#filtered_args[@]}} && -n "${{filtered_args[$((i + 1))]}}" ]]; then
+          has_tag=1
+        fi
+        i=$((i + 2))
+        continue
+        ;;
+      --tag=*)
+        [[ -n "${{arg#--tag=}}" ]] && has_tag=1
+        ;;
+      -t)
+        if [[ $((i + 1)) -lt ${{#filtered_args[@]}} && -n "${{filtered_args[$((i + 1))]}}" ]]; then
+          has_tag=1
+        fi
+        i=$((i + 2))
+        continue
+        ;;
+      -t=*)
+        [[ -n "${{arg#-t=}}" ]] && has_tag=1
+        ;;
+      -[!-]*)
+        # Short-flag cluster: -qt, -tapp:dev, -qtapp:dev.
+        cluster="${{arg#-}}"
+        j=0
+        while [[ $j -lt ${{#cluster}} ]]; do
+          if [[ "${{cluster:$j:1}}" == "t" ]]; then
+            rest="${{cluster:$((j + 1))}}"
+            if [[ -n "$rest" && "$rest" != "=" ]]; then
+              has_tag=1
+            elif [[ $((i + 1)) -lt ${{#filtered_args[@]}} && -n "${{filtered_args[$((i + 1))]}}" ]]; then
+              has_tag=1
+            fi
+            break
+          fi
+          j=$((j + 1))
+        done
+        ;;
+    esac
+    i=$((i + 1))
+  done
+  if [[ $has_tag -eq 0 ]]; then
+{build_tag_hint}
+    exit 1
+  fi
   # The sandbox builds through POST /build (context tar). BuildKit's client
   # would instead try to reach buildkitd over the socket, so force the classic
   # builder path here.
