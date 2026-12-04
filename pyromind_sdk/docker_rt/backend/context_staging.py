@@ -277,6 +277,29 @@ def _workspace_path(object_name: str) -> Path:
     return _workspace_root() / object_name
 
 
+def normalize_archive_key(key: str) -> str:
+    """把历史 archive key 还原成 workspace 相对路径。
+
+    早期构建把 ``/workspace/docker_images/x.tar`` 去掉头斜杠写成了
+    ``workspace/docker_images/x.tar``，而读取方都按 workspace 相对路径拼接，
+    拼出来是 ``/workspace/workspace/...``，push 时找不到归档。绝对路径与带
+    workspace 前缀的旧值统一在这里还原。
+    """
+    raw = (key or "").strip()
+    if not raw:
+        return ""
+    root = _workspace_root()
+    if raw.startswith("/"):
+        try:
+            return Path(raw).relative_to(root).as_posix()
+        except ValueError:
+            raw = raw.lstrip("/")
+    head, sep, rest = raw.partition("/")
+    if sep and rest and head in {root.name, Path(DEFAULT_WORKSPACE).name}:
+        return rest
+    return raw
+
+
 def _index_key(cluster: str | None) -> str:
     return f"{cluster or ''}@{staging_workspace()}"
 
@@ -352,6 +375,10 @@ def append_image_meta_tags(
 ) -> bool:
     """Merge new tags into ``<archive>.meta.json`` on the shared workspace."""
     del cluster
+    archive = normalize_archive_key(archive)
+    if not archive:
+        logger.warning("append_image_meta_tags called without an archive key")
+        return False
     path = _workspace_path(f"{archive}{IMAGE_META_SUFFIX}")
     payload = _read_json(path)
     current = [str(t) for t in payload.get("tags") or [] if t]
@@ -532,6 +559,11 @@ def read_image_index(cluster: str | None = None) -> dict[str, Any] | None:
     if not (isinstance(doc, dict) and isinstance(doc.get("images"), list)):
         return None
     doc = _with_human_sizes(doc)
+    # 旧构建/旧 tag 可能把 archive 写成 ``workspace/docker_images/...``：
+    # 所有消费方都按 workspace 相对路径拼，读的时候统一纠正。
+    for entry in doc.get("images") or []:
+        if isinstance(entry, dict) and entry.get("archive"):
+            entry["archive"] = normalize_archive_key(str(entry["archive"]))
     with _INDEX_CACHE_LOCK:
         _INDEX_CACHE[key] = (time.time(), doc)
     return doc

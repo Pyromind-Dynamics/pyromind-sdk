@@ -3358,7 +3358,11 @@ def _image_meta_for(tag: str) -> dict[str, Any]:
                 "created": meta.get("created"),
                 "config_digest": str(meta.get("config_digest") or ""),
                 "digest": str(meta.get("digest") or ""),
-                "archive": str(meta.get("archive") or ""),
+                # 老 sidecar 里可能带 ``workspace/`` 前缀，归一化后再交给
+                # docker tag 复制进索引，避免把坏 key 传播出去。
+                "archive": context_staging.normalize_archive_key(
+                    str(meta.get("archive") or "")
+                ),
             }
     except Exception:  # noqa: BLE001 - absence of a cache is not an error
         pass

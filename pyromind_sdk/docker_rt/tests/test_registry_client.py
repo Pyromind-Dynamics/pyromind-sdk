@@ -330,6 +330,48 @@ def test_locate_archive_finds_the_workspace_file_from_the_index(
     assert archive.exists()
 
 
+def test_locate_archive_repairs_a_legacy_index_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """旧索引条目里的 ``workspace/docker_images/...`` 仍要定位到真实归档。"""
+    from ..backend import build_sandbox, context_staging
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setattr(build_sandbox, "image_cache_dir", lambda: cache)
+    workspace = tmp_path / "workspace"
+    images = workspace / "docker_images"
+    images.mkdir(parents=True)
+    monkeypatch.setenv("DOCKER_RT_BUILD_STAGING_WORKSPACE", str(workspace))
+    context_staging._INDEX_CACHE.clear()
+
+    archive = images / "app.tar"
+    archive.write_bytes(b"tar-bytes" * 10)
+    (images / "index.json").write_text(
+        json.dumps(
+            {
+                "version": context_staging.IMAGE_INDEX_VERSION,
+                "complete": True,
+                "images": [
+                    {
+                        "tag": "reg.example.com/ns/app:1",
+                        "archive": "workspace/docker_images/app.tar",
+                        "size": archive.stat().st_size,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    path, cleanup = rc.locate_archive(
+        "reg.example.com/ns/app:1", images_dir=str(tmp_path / "empty-mount")
+    )
+
+    assert path == archive
+    cleanup()
+
+
 def test_locate_archive_finds_a_renamed_file_on_the_mount(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

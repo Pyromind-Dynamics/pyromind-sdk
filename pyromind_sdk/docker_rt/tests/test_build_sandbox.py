@@ -2783,3 +2783,40 @@ async def test_build_without_a_tag_fails_closed(monkeypatch: pytest.MonkeyPatch)
     assert first["error"] == first["errorDetail"]["message"]
     assert "at least one image tag (-t) is required" in first["error"]
     assert "docker-rt-build:latest" not in str(events)
+
+
+class _StreamingSandbox:
+    """``_cache_archive_from_sandbox`` 只需要 file-channel 的流式读。"""
+
+    def __init__(self, payload: bytes) -> None:
+        self.sandbox_id = "sb-cache-1"
+        self.payload = payload
+        self._client = self
+
+    async def _stream_file_to(self, sandbox_id, path, handle) -> int:
+        handle.write(self.payload)
+        return len(self.payload)
+
+
+@pytest.mark.asyncio
+async def test_cached_sidecar_records_the_workspace_relative_archive(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """缓存 sidecar 的 archive 与索引同口径，不能带 workspace/ 前缀。"""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setattr(build_sandbox, "image_cache_dir", lambda: cache)
+    payload = b"not-a-real-archive"  # config digest 解析失败只返回 ""，不影响落盘
+
+    archive, config_digest = await build_sandbox._cache_archive_from_sandbox(
+        _StreamingSandbox(payload),
+        archive_name="ns_app_1.tar",
+        tags=["ns/app:1"],
+        digest="sha256:" + "d" * 64,
+    )
+
+    meta = json.loads((cache / "ns_app_1.tar.meta.json").read_text(encoding="utf-8"))
+    assert meta["archive"] == "docker_images/ns_app_1.tar"
+    assert meta["archive"] == context_staging.image_archive_object_name("ns/app:1")
+    assert archive.read_bytes() == payload
+    assert config_digest == ""

@@ -307,3 +307,64 @@ def test_refresh_rescans_the_directory(monkeypatch, tmp_path) -> None:
         "docker.io/ns/a:1",
         "docker.io/ns/b:2",
     ]
+
+
+def test_normalize_archive_key_handles_legacy_shapes(monkeypatch, tmp_path) -> None:
+    _wire(monkeypatch, tmp_path)
+    assert cs.normalize_archive_key("") == ""
+    assert cs.normalize_archive_key("docker_images/a.tar") == "docker_images/a.tar"
+    assert cs.normalize_archive_key("workspace/docker_images/a.tar") == (
+        "docker_images/a.tar"
+    )
+    assert cs.normalize_archive_key("/workspace/docker_images/a.tar") == (
+        "docker_images/a.tar"
+    )
+    assert cs.normalize_archive_key(
+        str(tmp_path / "docker_images/a.tar")
+    ) == "docker_images/a.tar"
+    assert cs.normalize_archive_key("other/a.tar") == "other/a.tar"
+
+
+def test_read_index_repairs_a_legacy_archive_prefix(monkeypatch, tmp_path) -> None:
+    """旧版本 tag 写进索引的 workspace/ 前缀，读的时候要还原。"""
+    images = _wire(monkeypatch, tmp_path)
+    (images / "index.json").write_text(
+        json.dumps(
+            {
+                "version": cs.IMAGE_INDEX_VERSION,
+                "complete": True,
+                "images": [
+                    {
+                        "tag": "docker.io/ns/app:1",
+                        "archive": "workspace/docker_images/app.tar",
+                        "size": 1,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cs._INDEX_CACHE.clear()
+
+    entry = cs.lookup_image_archive("docker.io/ns/app:1")
+
+    assert entry is not None
+    assert entry["archive"] == "docker_images/app.tar"
+
+
+def test_append_image_meta_tags_never_creates_a_nested_workspace_dir(
+    monkeypatch, tmp_path
+) -> None:
+    """归档 key 带 workspace/ 前缀时，sidecar 仍要落在 docker_images/ 下。"""
+    images = _wire(monkeypatch, tmp_path)
+    _archive(images, "docker.io/ns/app:1")
+    archive_name = kaniko.image_archive_name("docker.io/ns/app:1")
+
+    assert cs.append_image_meta_tags(
+        archive=f"workspace/docker_images/{archive_name}",
+        tags=["docker.io/ns/app:2"],
+    )
+
+    meta = json.loads((images / f"{archive_name}.meta.json").read_text(encoding="utf-8"))
+    assert meta["tags"] == ["docker.io/ns/app:1", "docker.io/ns/app:2"]
+    assert not (tmp_path / "workspace").exists()

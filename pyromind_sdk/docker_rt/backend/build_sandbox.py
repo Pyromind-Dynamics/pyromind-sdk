@@ -1969,7 +1969,10 @@ async def _cache_archive_from_sandbox(
         "config_digest": config_digest,
         "size": target.stat().st_size,
         "created": int(time.time()),
-        "archive": f"{kaniko.DEFAULT_IMAGES_DIR.strip('/')}/{archive_name}",
+        # 与索引同口径：workspace 相对路径（docker_images/...）。不能拼
+        # DEFAULT_IMAGES_DIR 的绝对路径，否则 docker tag 会把它复制进索引，
+        # push 时拼成 /workspace/workspace/... 找不到归档。
+        "archive": context_staging.image_archive_object_name(tags[0]),
     }
     (cache_dir / (archive_name + ".meta.json")).write_text(
         json.dumps(meta, ensure_ascii=False), encoding="utf-8"

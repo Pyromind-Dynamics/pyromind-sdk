@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 
@@ -148,6 +150,44 @@ async def test_tag_same_repo_name_in_another_namespace_is_not_a_noop(
     tags = [str(item["tag"]) for item in image_state["images"]]
     assert tags == [source, target]
     assert image_state["meta_calls"][-1]["tags"] == [target]
+
+
+@pytest.mark.asyncio
+async def test_tag_normalizes_a_legacy_cache_sidecar_archive(
+    aiohttp_client, image_state, tmp_path
+) -> None:
+    """缓存 sidecar 里的 workspace/ 前缀不能传播进索引（DRT-027/DRT-029 根因）。"""
+    from ..aio_server import create_aio_app
+
+    source = "docker.io/drtretag/ubuntu:1"
+    target = "docker.io/zhaona8304/ubuntu:1"
+    archive_name = "docker.io_drtretag_ubuntu_1.tar"
+    (tmp_path / archive_name).write_bytes(b"x")
+    (tmp_path / f"{archive_name}.meta.json").write_text(
+        json.dumps(
+            {
+                "tags": [source],
+                "archive": f"workspace/docker_images/{archive_name}",
+                "size": 1,
+                "created": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    image_state["images"] = [_entry(source, archive=f"docker_images/{archive_name}")]
+    app = create_aio_app(run_reconcile=False)
+    app["store"].register_image(source)
+    client = await aiohttp_client(app)
+
+    resp = await client.post(
+        "/images/docker.io/drtretag/ubuntu:1/tag"
+        "?repo=docker.io/zhaona8304/ubuntu&tag=1"
+    )
+
+    assert resp.status == 201, await resp.text()
+    by_tag = {item["tag"]: item for item in image_state["images"]}
+    assert by_tag[target]["archive"] == f"docker_images/{archive_name}"
+    assert image_state["meta_calls"][-1]["archive"] == f"docker_images/{archive_name}"
 
 
 @pytest.mark.asyncio
