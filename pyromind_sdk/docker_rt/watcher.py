@@ -43,12 +43,12 @@ def wait_for_pid(pid: int, *, poll_interval: float = 0.5) -> None:
 def sweep_leftover_local_builds(pid: int) -> None:
     """Best-effort: drop locally staged contexts the dead daemon left on disk.
 
-    The no-upload route (a daemon started from a JupyterLab web terminal)
-    writes the context into the user's workspace instead of object storage, so
-    a ``kill -9`` leaves a multi-GB *directory* behind rather than an object.
-    Same contract as :func:`sweep_leftover_builds`: runs after the context
-    restore, never raises, and is a no-op wherever the local route could not
-    have written anything (no ``<workspace>/<prefix>`` directory).
+    The build context lives as a multi-GB *directory* under the shared
+    workspace (``<workspace>/<prefix>/<build-id>/context``); a ``kill -9``
+    skips the daemon's ``finally`` and leaves it behind. Runs after the
+    Docker-context restore, never raises, and is a no-op wherever the local
+    route could not have written anything (no ``<workspace>/<prefix>``
+    directory).
     """
     try:
         from .backend import context_staging

@@ -33,7 +33,6 @@ def test_plan_lives_under_the_shared_workspace(tmp_path, monkeypatch) -> None:
     plan = cs.plan_staging(archive="context.tar.gz")
 
     assert plan.host_path == f"{tmp_path}/.docker-rt-build"
-    assert plan.host_context == f"{tmp_path}/.docker-rt-build/{plan.build_id}/context"
     assert plan.staged_context == f"{cs.staging_mount_path()}/{plan.build_id}/context"
 
 
@@ -45,20 +44,6 @@ def test_mount_spec_is_writable(tmp_path, monkeypatch) -> None:
         "Target": plan.mount_path,
         "ReadOnly": False,
     }
-
-
-def test_stage_in_script_copies_verifies_and_cleans(tmp_path, monkeypatch) -> None:
-    plan = _plan(tmp_path, monkeypatch)
-    script = cs.stage_in_script(plan, workdir="/kaniko/build", expected_size=42)
-    assert plan.staged_path in script
-    assert "/kaniko/build" in script
-    assert "42" in script
-    assert f"rm -rf {plan.staged_dir}" in script
-
-
-def test_parse_staged_size() -> None:
-    assert cs.parse_staged_size(f"x\n{cs.SIZE_MARKER}42\n") == 42
-    assert cs.parse_staged_size("no marker") is None
 
 
 def test_local_stager_unpacks_and_cleans(tmp_path, monkeypatch) -> None:
@@ -86,13 +71,6 @@ def test_local_stager_rejects_empty_context(tmp_path, monkeypatch) -> None:
     plan = _plan(tmp_path, monkeypatch)
     with pytest.raises(cs.StagingError):
         cs.LocalStager(plan).unpack(_tar({}))
-
-
-def test_verify_context_script_reports_the_entry_count(tmp_path, monkeypatch) -> None:
-    plan = _plan(tmp_path, monkeypatch)
-    script = cs.verify_context_script(plan)
-    assert plan.staged_context in script
-    assert cs.parse_context_entries(f"{cs.CONTEXT_MARKER}3\n") == 3
 
 
 def test_local_workspace_ready_requires_jupyter_and_a_writable_dir(
@@ -154,3 +132,45 @@ def test_sweep_can_be_disabled(tmp_path, monkeypatch) -> None:
 
     assert cs.sweep_local_stale_staging(workspace=str(tmp_path), prefix=".docker-rt-build") == []
     assert (root / name).exists()
+
+
+@pytest.mark.parametrize("value", ["off", "disabled"])
+def test_sweep_legacy_disable_values_still_disable(monkeypatch, value) -> None:
+    """沿用旧写法 DOCKER_RT_BUILD_STAGING_SWEEP=off/disabled 仍然关闭清扫。"""
+    monkeypatch.setenv("DOCKER_RT_BUILD_STAGING_SWEEP", value)
+    assert cs.sweep_enabled() is False
+
+
+def test_pid_alive_treats_unknown_oserror_as_alive(monkeypatch) -> None:
+    """无法判断存活时必须按“仍存活”处理，避免 sweep 误删正在构建的目录。"""
+
+    def _kill(_pid, _sig):
+        raise OSError("weird")
+
+    monkeypatch.setattr(cs.os, "kill", _kill)
+    assert cs._pid_alive(1234) is True
+
+
+def test_detach_tag_from_meta_removes_tag_from_other_sidecars(
+    tmp_path, monkeypatch
+) -> None:
+    from ..backend import build_sandbox
+
+    monkeypatch.setenv("DOCKER_RT_BUILD_STAGING_WORKSPACE", str(tmp_path))
+    images = tmp_path / "docker_images"
+    images.mkdir()
+    (images / "a.tar.meta.json").write_text(
+        '{"tags": ["old-registry/app:1", "old-registry/app:2"]}'
+    )
+    (images / "b.tar.meta.json").write_text('{"tags": ["old-registry/app:2"]}')
+    monkeypatch.setattr(build_sandbox, "image_cache_dir", lambda: tmp_path / "cache")
+
+    changed = cs.detach_tag_from_meta(
+        tag="old-registry/app:2", keep_archive="docker_images/b.tar"
+    )
+
+    assert changed == 1
+    kept_old = cs._read_json(images / "a.tar.meta.json")["tags"]
+    kept_new = cs._read_json(images / "b.tar.meta.json")["tags"]
+    assert kept_old == ["old-registry/app:1"]
+    assert kept_new == ["old-registry/app:2"]

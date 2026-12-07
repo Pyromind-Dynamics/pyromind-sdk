@@ -70,7 +70,14 @@ def parse_target_reference(repo: str, tag: str) -> tuple[str | None, str | None]
         return None, "repository name must not be more than 255 characters"
 
     rest = raw
-    if looks_fully_qualified(raw):
+    first = raw.split("/", 1)[0]
+    if first.startswith("[") and "]" in first:
+        # IPv6 主机（[::1]:5000/app）：looks_fully_qualified 只认点/单冒号，
+        # 不先识别方括号会把整段当成仓库路径。push 侧已支持这种写法。
+        host, _, rest = raw.partition("/")
+        if not re.match(r"^\[[0-9A-Fa-f:.]+\](?::[0-9]+)?$", host):
+            return None, "invalid reference format"
+    elif looks_fully_qualified(raw):
         host, _, rest = raw.partition("/")
         if not _DOMAIN_RE.match(host):
             return None, "invalid reference format"

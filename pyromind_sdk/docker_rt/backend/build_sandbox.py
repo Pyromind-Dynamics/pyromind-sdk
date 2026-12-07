@@ -12,12 +12,11 @@ also means this module creates one sandbox per build and deletes it in a
 The control flow (see ``docker_rt/README.md`` for the operator-facing view)::
 
     POST /build  (context tar from the Docker CLI)
-      → stage context.tar.gz in the user's workspace storage   # :mod:`.context_staging`
+      → unpack the context into <workspace>/<prefix>/<build-id>/context
+        (shared filesystem, see :mod:`.context_staging`)
       → create CUSTOM sandbox from DOCKER_RT_BUILD_IMAGE with that
         workspace directory mounted read-write
       → wait_until_running()
-      → exec: cp the staged tar into the workdir + verify its size + rm the
-        staged copy                                            # one file, not N
       → exec ["sh", "-c", launch]  → writes build.sh, forks it, returns
       → exec ["sh", "-c", status]  ↺ until done        # short polls, incremental log
       → read digest → register short-name alias → cleanup()
@@ -47,7 +46,6 @@ from __future__ import annotations
 import asyncio
 import bz2
 import gzip
-import io
 import json
 import logging
 import lzma
@@ -55,7 +53,6 @@ import os
 import re
 import secrets
 import shlex
-import tarfile
 import time
 from pathlib import Path
 from typing import Any, AsyncIterator, NamedTuple
@@ -1190,6 +1187,9 @@ async def _build_once(
             yield event
         await unpack_task
     except Exception as exc:
+        # 解压失败时上面的 finally: stager.cleanup() 还没生效（下面的 try 才开始），
+        # 这里必须显式清理，否则多 GB 的 .part 目录/空 build 目录会留在 workspace。
+        await asyncio.to_thread(stager.cleanup)
         yield buildkit.error_event(
             f"cannot unpack the build context: {_error_text(exc)}"
         )

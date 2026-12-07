@@ -15,7 +15,6 @@ import logging
 import os
 import re
 import secrets
-import shlex
 import shutil
 import tarfile
 import threading
@@ -33,8 +32,6 @@ DEFAULT_PREFIX = ".docker-rt-build"
 
 DEFAULT_WORKSPACE = "/workspace"
 
-SIZE_MARKER = "docker-rt-staged-bytes:"
-
 DEFAULT_SWEEP_MAX_AGE_S = 24 * 3600
 
 _NAME_SAFE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -44,7 +41,7 @@ _BUILD_ID_PID = re.compile(r"^\d{8}-\d{6}-(\d+)(?:-\d+)?-[0-9A-Za-z]+$")
 _BUILD_SEQ = itertools.count()
 
 class StagingError(RuntimeError):
-    """Storage staging is configured but unusable."""
+    """The build context could not be prepared on the shared workspace."""
 
 def _env(name: str, default: str = "") -> str:
     return (os.getenv(name) or default).strip()
@@ -141,33 +138,9 @@ class StagingPlan(NamedTuple):
         return f"{self.workspace}/{self.prefix}"
 
     @property
-    def object_dir(self) -> str:
-        """Storage key prefix for this build (bucket-relative)."""
-        return self.rel_dir
-
-    @property
-    def object_key(self) -> str:
-        return f"{self.object_dir}/{self.archive}"
-
-    @property
-    def staged_path(self) -> str:
-        """Where the sandbox sees the archive (``<mount>/<build-id>/<archive>``)."""
-        return f"{self.mount_path}/{self.build_id}/{self.archive}"
-
-    @property
-    def staged_dir(self) -> str:
-        """The per-build directory the sandbox deletes after copying."""
-        return f"{self.mount_path}/{self.build_id}"
-
-    @property
     def rel_context_dir(self) -> str:
         """``<prefix>/<build-id>/context`` — the unpacked context, workspace-relative."""
         return f"{self.rel_dir}/context"
-
-    @property
-    def host_context(self) -> str:
-        """Where the local route unpacks the context, on the daemon host."""
-        return f"{self.host_path}/{self.build_id}/context"
 
     @property
     def staged_context(self) -> str:
@@ -194,45 +167,6 @@ def mount_spec(plan: StagingPlan) -> dict[str, Any]:
         "Target": plan.mount_path,
         "ReadOnly": False,
     }
-
-def stage_in_script(plan: StagingPlan, *, workdir: str, expected_size: int) -> str:
-    """Copy the staged archive into kaniko's workdir, verify it, then delete it.
-
-    One exec does all three so there is no window where the build could start
-    against a half-copied context, and no window where a multi-GB object sits in
-    the user's storage after it has already been consumed.
-
-    The size check is the point of the whole exercise: ``cp`` can silently
-    produce a short file (mount not actually writable / read error), and a
-    truncated ``context.tar.gz`` would surface much later as an unrelated kaniko
-    error. ``wc -c <file`` is POSIX and works in the busybox shell the builder
-    image ships.
-    """
-    q = shlex.quote
-    target = f"{workdir}/{plan.archive}"
-    return (
-        "set -e; "
-        f"mkdir -p {q(workdir)}; "
-        f"cp -f {q(plan.staged_path)} {q(target)}; "
-        f"n=$(wc -c < {q(target)} | tr -d ' '); "
-        f'if [ "$n" != "{int(expected_size)}" ]; then '
-        f'echo "staged context truncated: got $n bytes, expected '
-        f'{int(expected_size)}" >&2; exit 9; fi; '
-        # Stage-1 cleanup: the archive (and its directory) is consumed by now.
-        f"rm -rf {q(plan.staged_dir)}; "
-        f'echo "{SIZE_MARKER}$n"'
-    )
-
-def parse_staged_size(stdout: str) -> int | None:
-    """Read the size the stage-in script reported (``None`` if absent)."""
-    for line in reversed((stdout or "").splitlines()):
-        if SIZE_MARKER in line:
-            tail = line.split(SIZE_MARKER, 1)[1].strip()
-            try:
-                return int(tail)
-            except ValueError:
-                return None
-    return None
 
 # --------------------------------------------------------------------------
 # workspace image archives — index and metadata sidecars (local filesystem)
@@ -797,11 +731,61 @@ def list_workspace_images(
         return list(doc.get("images") or [])
 
 
+def detach_tag_from_meta(*, tag: str, keep_archive: str) -> int:
+    """Remove ``tag`` from every image sidecar except ``keep_archive``'s one.
+
+    ``add_image_tag`` moves a tag in the index, but sidecars are only ever
+    appended to. ``_image_meta_for`` / ``docker images`` read sidecars first, so
+    after ``docker tag B T`` the old archive's sidecar would keep claiming ``T``
+    and push/rmi would resolve the wrong archive. Also covers the daemon's local
+    cache sidecars. Returns the number of sidecars rewritten; failures only warn.
+    """
+    keep_sidecar = (
+        os.path.basename(normalize_archive_key(keep_archive)) + IMAGE_META_SUFFIX
+    )
+    directories: list[Path] = []
+    try:
+        directories.append(_images_dir())
+    except Exception:  # noqa: BLE001 - absence of the workspace is not fatal
+        pass
+    try:
+        from .build_sandbox import image_cache_dir
+
+        directories.append(image_cache_dir())
+    except Exception:  # noqa: BLE001 - no local cache on this host
+        pass
+
+    changed = 0
+    for directory in directories:
+        try:
+            meta_paths = list(directory.glob(f"*{IMAGE_META_SUFFIX}"))
+        except OSError:
+            continue
+        for path in meta_paths:
+            if path.name == keep_sidecar:
+                continue
+            payload = _read_json(path)
+            current = [str(t) for t in payload.get("tags") or [] if t]
+            kept = [t for t in current if not tags_equivalent(t, tag)]
+            if len(kept) == len(current):
+                continue
+            payload["tags"] = kept
+            try:
+                _write_json(path, json.dumps(payload, ensure_ascii=False))
+            except OSError as exc:
+                logger.warning("could not rewrite image meta %s: %s", path, exc)
+                continue
+            changed += 1
+    return changed
+
+
 def sweep_enabled() -> bool:
     return (_env("DOCKER_RT_BUILD_STAGING_SWEEP", "true") or "").strip().lower() not in {
         "0",
         "false",
         "no",
+        "off",
+        "disabled",
     }
 
 
@@ -822,10 +806,9 @@ def _pid_alive(pid: int | None) -> bool:
     except PermissionError:
         return True
     except OSError:
-        return False
+        # 无法判断时按存活处理：宁可漏删，也不能误删仍在写入的 staging 目录。
+        return True
     return True
-
-CONTEXT_MARKER = "docker-rt-context-ok:"
 
 def _extract_safely(tar: tarfile.TarFile, dest: str) -> int:
     """Extract ``tar`` into ``dest``, refusing anything that would escape it.
@@ -917,8 +900,7 @@ class LocalStager:
         """Extract an **uncompressed** context tar into :attr:`context_dir`.
 
         Built beside the final directory and renamed into place, so the sandbox
-        can never observe a half-extracted context — the same guarantee the
-        storage gateway gives by only publishing a completed object. Raises
+        can never observe a half-extracted context. Raises
         :class:`StagingError` / ``OSError`` on failure; the caller decides
         whether that is fatal.
         """
@@ -959,35 +941,6 @@ class LocalStager:
         self._staged = False
         return True
 
-def verify_context_script(plan: StagingPlan) -> str:
-    """Assert the unpacked context is visible through the mount — one short exec.
-
-    The local route's replacement for the byte-size check, and it exists for
-    the same reason: a mount that is not actually the workspace (a wrong
-    ``subPath``, a sandbox that cannot see the shared filesystem) has to be
-    caught **before** kaniko starts, otherwise it surfaces as a
-    ``COPY …: no such file`` error that reads like a broken Dockerfile.
-    """
-    q = shlex.quote
-    ctx = plan.staged_context
-    return (
-        "set -e; "
-        f"test -d {q(ctx)}; "
-        f"n=$(ls -A {q(ctx)} | wc -l); "
-        'if [ "$n" -le 0 ]; then echo "the unpacked context is empty" >&2; exit 9; fi; '
-        f'echo "{CONTEXT_MARKER}$n"'
-    )
-
-def parse_context_entries(stdout: str) -> int | None:
-    """Read the entry count :func:`verify_context_script` reported."""
-    for line in reversed((stdout or "").splitlines()):
-        if CONTEXT_MARKER in line:
-            try:
-                return int(line.split(CONTEXT_MARKER, 1)[1].strip())
-            except ValueError:
-                return None
-    return None
-
 def sweep_local_stale_staging(
     *,
     dead_pid: int | None = None,
@@ -1008,10 +961,10 @@ def sweep_local_stale_staging(
     3. the build id cannot be attributed, and the directory is older than
        ``max_age_s``.
 
-    Rule 2 is machine-local by nature (pids only collide across *different*
-    hosts, where a local route could not have written anything in the first
-    place — a laptop daemon has no ``<workspace>/<prefix>`` and the walk is a
-    no-op), so the risk it carries is narrower than the storage sweep's.
+    Rule 2 is machine-local by nature: pids only collide across *different*
+    hosts, where the local route could not have written anything in the first
+    place (a laptop daemon has no ``<workspace>/<prefix>`` and the walk is a
+    no-op).
 
     Never raises. Returns the build ids removed.
     """

@@ -128,7 +128,7 @@ async def test_push_of_an_archive_name_is_rejected_after_cli_normalization(
 
 
 @pytest.mark.asyncio
-async def test_push_streams_download_and_upload_progress(
+async def test_push_streams_upload_progress(
     aiohttp_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from ..aio_server import create_aio_app
@@ -140,10 +140,8 @@ async def test_push_streams_download_and_upload_progress(
         {"https://index.docker.io/v1/": ("daemon-user", "daemon-pat")},
     )
 
-    def fake_locate(destination: str, *, images_dir: str, progress=None):
-        assert progress is not None
-        progress("Downloading app.tar — 1.0 MiB / 2.0 MiB (50%)")
-        progress("Downloading app.tar — 2.0 MiB / 2.0 MiB (100%)")
+    def fake_locate(destination: str, *, images_dir: str):
+        # locate_archive 只做本地 stat，不再产生下载进度。
         return tmp_path / "image.tar", lambda: None
 
     def fake_push(
@@ -172,7 +170,6 @@ async def test_push_streams_download_and_upload_progress(
         json.loads(line)["status"] for line in text.splitlines() if line.strip()
     ]
     assert resp.status == 200, text
-    assert any("2.0 MiB / 2.0 MiB (100%)" in status for status in statuses), statuses
     assert "sha256:abc: pushed 1.0 MiB" in statuses
     assert any(status.endswith(": pushed") for status in statuses)
 

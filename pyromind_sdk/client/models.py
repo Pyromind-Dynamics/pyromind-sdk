@@ -4,15 +4,16 @@ Data models for PyroMind API Client SDK
 This module defines Pydantic models for request and response data structures.
 """
 
+import json
 from typing import Optional, List, Dict, Any, Literal, Union
 from datetime import datetime, timedelta
 from enum import Enum
 from math import isfinite
-import json
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
-#: Maximum serialized size of ``SandboxRequest.command`` (UTF-8 JSON, 60KB).
+#: Maximum serialized size of ``SandboxRequest.command`` / ``entrypoint``
+#: (JSON bytes, 60KB by default; the server uses the same limit).
 SANDBOX_COMMAND_MAX_BYTES = 60 * 1024
 
 
@@ -302,26 +303,30 @@ class SandboxRequest(BaseModel):
         description=(
             "CUSTOM only: entrypoint override (docker --entrypoint). An "
             "explicit value (even an empty list) replaces the image "
-            "Entrypoint and voids the image Cmd."
+            "Entrypoint and voids the image Cmd. Serialized size is limited "
+            "to 60KB."
         ),
     )
 
     @field_validator("command", "entrypoint", mode="before")
     @classmethod
     def _validate_argv_size(cls, value, info):
-        """Reject argv whose serialized form exceeds 60KB (SDK fast-fail)."""
+        """Reject argv whose serialized form exceeds SANDBOX_COMMAND_MAX_BYTES."""
         if value is None or not isinstance(value, (list, tuple)):
             return value
+        # 与真实请求体口径一致：requests/aiohttp 的 json= 序列化都用
+        # ensure_ascii=True（非 ASCII 会转义成 \uXXXX），用 False 会低估报文大小。
         payload = json.dumps(
             [str(item) for item in value],
-            ensure_ascii=False,
+            ensure_ascii=True,
             separators=(",", ":"),
         )
         size = len(payload.encode("utf-8"))
         if size > SANDBOX_COMMAND_MAX_BYTES:
             label = info.field_name
             raise ValueError(
-                f"sandbox {label} exceeds 60KB limit "
+                f"sandbox {label} exceeds "
+                f"{SANDBOX_COMMAND_MAX_BYTES // 1024}KB limit "
                 f"({size} bytes; max {SANDBOX_COMMAND_MAX_BYTES})"
             )
         return value

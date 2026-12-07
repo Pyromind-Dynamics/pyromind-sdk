@@ -3519,10 +3519,20 @@ def _drop_image_files(
                 logger.warning("docker rmi could not delete %s: %s", path, exc)
     if not archive_keys:
         return
-    root = context_staging.staging_workspace()
+    root = os.path.realpath(context_staging.staging_workspace())
     for key in archive_keys:
+        key = context_staging.normalize_archive_key(key)
+        if not key:
+            continue
         for object_name in (key, key + context_staging.IMAGE_META_SUFFIX):
-            path = os.path.join(root, object_name)
+            # 索引文件在用户可写的 /workspace 下：绝对路径会丢掉 root，``../``
+            # 也能跳出 root。realpath 后必须仍在 workspace 内才允许删除。
+            path = os.path.realpath(os.path.join(root, object_name))
+            if path == root or not path.startswith(root + os.sep):
+                logger.warning(
+                    "docker rmi refusing to delete %s outside %s", path, root
+                )
+                continue
             try:
                 os.unlink(path)
             except FileNotFoundError:
@@ -3810,7 +3820,6 @@ async def push_image(request: web.Request) -> web.StreamResponse:
             registry_client.locate_archive,
             destination,
             images_dir=kaniko.DEFAULT_IMAGES_DIR,
-            progress=report,
         )
         try:
             # The archive is in hand now: repair an index entry that a failed
@@ -3912,6 +3921,20 @@ async def tag_image(request: web.Request) -> web.Response:
                 "docker tag recorded in the index but not the meta sidecar: "
                 "%s -> %s",
                 resolved,
+                target,
+                exc_info=True,
+            )
+        try:
+            # 目标 tag 可能已指向别的归档：索引是移动语义，sidecar 也要同步摘掉，
+            # 否则 _image_meta_for 仍优先命中旧归档的 sidecar。
+            await asyncio.to_thread(
+                context_staging.detach_tag_from_meta,
+                tag=target,
+                keep_archive=str(entry.get("archive") or ""),
+            )
+        except Exception:  # noqa: BLE001 - 索引已经正确，侧车清理只影响兜底
+            logger.warning(
+                "docker tag could not detach %s from old sidecars",
                 target,
                 exc_info=True,
             )

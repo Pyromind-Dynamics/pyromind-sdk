@@ -429,6 +429,17 @@ if [[ "${{args[0]:-}}" == "build" ]]; then
       -t=*)
         [[ -n "${{arg#-t=}}" ]] && has_tag=1
         ;;
+      -f|--file)
+        # -f/--file takes a value; its argument must never be scanned as flags.
+        i=$((i + 2))
+        continue
+        ;;
+      --file=*)
+        ;;
+      -f?*)
+        # Attached value form (-fDockerfile / -f./tmpl/Dockerfile): the value
+        # may contain any letter, including "t", so consume it as a whole.
+        ;;
       -[!-]*)
         # Short-flag cluster: -qt, -tapp:dev, -qtapp:dev.
         cluster="${{arg#-}}"

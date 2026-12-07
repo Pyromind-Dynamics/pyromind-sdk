@@ -117,10 +117,6 @@ class _FakeBuildSandbox:
     about the outcome can omit ``responses`` and get the conventional pair: a
     successful launch followed by a single poll that reports
     ``done rc=<returncode>`` with ``stdout`` as the build log.
-
-    ``staged_bytes`` inserts the storage-staging round trip in front of that
-    pair: the first exec is the "copy the staged context in" call, which answers
-    with the size its verification step expects.
     """
 
     def __init__(
@@ -133,21 +129,12 @@ class _FakeBuildSandbox:
         hang_after_calls: int | None = None,
         raise_on_put: Exception | None = None,
         responses: list[dict[str, Any]] | None = None,
-        staged_bytes: int | None = None,
-        stage_in_error: str = "",
-        stage_in_returncode: int | None = None,
         launch_returncode: int = 0,
-        raise_on_stage_in: Exception | None = None,
         raise_on_connect: Exception | None = None,
     ) -> None:
         self.sandbox_id = "sb-build-1"
-        self.staged_bytes = staged_bytes
-        self.stage_in_error = stage_in_error
-        #: 覆盖 stage-in 的退出帧（预发网关抖动时会偶发回错，见 2026-11-27 现场）。
-        self.stage_in_returncode = stage_in_returncode
         #: 启动器 exec 的退出帧（网关抖动会错报 1，标记才是判据）。
         self.launch_returncode = launch_returncode
-        self.raise_on_stage_in = raise_on_stage_in
         self.raise_on_connect = raise_on_connect
         self.stdout = stdout
         self.returncode = returncode
@@ -208,10 +195,6 @@ class _FakeBuildSandbox:
             raise exc
         if self.hang_after_calls is not None and len(self.calls) > self.hang_after_calls:
             await asyncio.sleep(3600)
-        if self.raise_on_stage_in is not None and len(self.calls) == 1:
-            # Only the stage-in call dies (a dropped websocket / the exec
-            # deadline); the build itself must still be able to proceed.
-            raise self.raise_on_stage_in
 
         if self.responses is not None:
             if not self.responses:
@@ -220,18 +203,6 @@ class _FakeBuildSandbox:
                     f"({len(self.calls)} so far)"
                 )
             response = self.responses.pop(0)
-        elif self.staged_bytes is not None and len(self.calls) == 1:
-            # The "copy the staged context in" round trip, which carries the
-            # size its verification step compares against.
-            response = {
-                "stdout": f"{context_staging.SIZE_MARKER}{self.staged_bytes}\n",
-                "returncode": (
-                    self.stage_in_returncode
-                    if self.stage_in_returncode is not None
-                    else (9 if self.stage_in_error else 0)
-                ),
-                "stderr": self.stage_in_error,
-            }
         elif len(self.calls) == 1:
             # ``launch_returncode`` 模拟网关抖动把"已启动"的启动器错报成非 0。
             response = {

@@ -374,3 +374,22 @@ async def test_tag_is_available_on_the_versioned_api_prefix(
 
     resp = await client.post("/v1.44/images/src:1/tag?repo=ns/app&tag=1")
     assert resp.status == 201, await resp.text()
+
+
+def test_parse_target_reference_accepts_ipv6_host() -> None:
+    """push 侧支持 [::1]:5000，docker tag 目标也必须接受同样的写法。"""
+    from ..api import images as images_mod
+
+    target, error = images_mod.parse_target_reference("[::1]:5000/app", "v1")
+
+    assert error is None
+    assert target == "[::1]:5000/app:v1"
+
+
+def test_parse_target_reference_rejects_malformed_ipv6_host() -> None:
+    from ..api import images as images_mod
+
+    target, error = images_mod.parse_target_reference("[::zz]:5000/app", "v1")
+
+    assert target is None
+    assert error == "invalid reference format"

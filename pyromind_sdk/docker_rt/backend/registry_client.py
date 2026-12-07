@@ -27,9 +27,7 @@ import json
 import logging
 import os
 import re
-import shutil
 import tarfile
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Callable
@@ -427,7 +425,8 @@ class _Registry:
             if response.status >= 400:
                 raise PushError(
                     f"registry {self.host} rejected the token request "
-                    f"({response.status}) — check DOCKER_RT_REGISTRY_USERNAME/PASSWORD"
+                    f"({response.status}) — check the `docker login {self.host}` "
+                    "credentials in ~/.docker/config.json"
                 )
             doc = json.loads(payload.decode("utf-8"))
         except OSError as exc:
@@ -565,7 +564,14 @@ def push_archive(
     if progress:
         progress(f"Pushing {destination} from {path.name}")
     client = _Registry(host, repo, username, password, insecure=insecure)
-    client.authenticate()
+    try:
+        client.authenticate()
+    except PushError as exc:
+        # ACR 不会自动建仓：仓库/命名空间缺失时通常就是 401/404 的裸拒绝。
+        raise PushError(
+            f"cannot push to {host}/{repo}: {exc} — the repository must already "
+            "exist in the registry (docker-rt does not create ACR repositories)"
+        ) from exc
     # One tar pass for the whole push: re-indexing per layer is O(layers²) on a
     # machine image with dozens of layers.
     with tarfile.open(path, "r:*") as tf:
@@ -610,16 +616,15 @@ def locate_archive(
     destination: str,
     *,
     images_dir: str,
-    progress: Callable[[str], None] | None = None,
 ) -> tuple[Path, Callable[[], None]]:
-    """Find the archive for ``destination``, downloading it if needed.
+    """Find the archive for ``destination`` on the local/shared filesystem.
 
-    Resolution order — each step is cheap and local before the slow gateway
-    read path is touched:
+    Resolution order — every step is a cheap local ``stat``, nothing is
+    downloaded:
 
     1. the local image cache written at build time (middleware file channel);
     2. the workspace mount, when the daemon runs in the same pod;
-    3. the workspace object storage, streamed into a temporary file.
+    3. the workspace index, whose archive path is on the same shared filesystem.
 
     Returns ``(path, cleanup)``; ``cleanup`` is a no-op for a local file.
     """
