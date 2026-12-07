@@ -41,6 +41,7 @@ docker-rt 的目标是让为 Docker 编写的工具无需改动即可运行。�
 > **前台 run / attach 语义**：`docker run`（前台）在 attach 会话结束时按 Docker 语义收尾——退出码回给 CLI、**沙箱被停掉**（可 `docker start` 恢复），`--rm` 会删除容器。`docker attach` / `docker start -a` 连的是已在运行的容器，断开**不会**结束它。`docker run IMG` 未给命令时，容器主进程用 `sleep infinity` 占位（同 `-d` 留在后台，跑命令用 `docker exec`）。前台 run 带命令时 PID1 同样用占位，命令只由 attach 会话里的 exec 执行一次，避免短命命令把 Pod 拖进重启/失败。真正的 PID1 stdio attach 需要 rift 协议新增能力，暂未提供。
 | 文件 | 双向 `cp` | 单次传输上限由 `DOCKER_RT_CP_MAX_BYTES` 控制（默认 1 GiB）。 |
 | 镜像 | `images`、`inspect`、`pull`、`rmi`、`build` | `pull` / `rmi` 只操作登记记录，见下文。 |
+| 登录 | `login` | `POST /auth` 让 CLI 把凭据写入 `~/.docker/config.json`；`docker push` 从该文件读取。 |
 | 卷 | `volume create`、`ls`、`inspect`、`rm` | 命名卷数据持久化在 workspace 中，Sandbox 删除后仍然保留。 |
 | 端口 | TCP `-p` / `--publish`、`port` | 仅 TCP。 |
 
@@ -80,13 +81,13 @@ PyroMind 后端（默认后端）没有 Kubernetes API 端口转发端点，因�
 | `docker network` | CLI 包装器**拦截全部子命令**，提示用 `-p` 或 Pod IP 互连。底层 API 仅保留给 docker-py 等直接调用方。 |
 | `docker buildx` | CLI 包装器**拦截全部子命令**（含 `ls` / `create`），提示改用 `docker build`。 |
 | BuildKit | `docker build` 强制 `DOCKER_BUILDKIT=0`，走经典构建器路径。 |
-| 其他未实现的 Docker 命令 | `docker commit`、`docker push`、`docker tag`、`docker save`、`docker load`、`docker pause`、`docker top`、`docker stats`、`docker diff`、`docker system df`、`docker login`、`docker swarm` 等没有对应的 Engine API 路由，返回 404。 |
+| 其他未实现的 Docker 命令 | `docker commit`、`docker save`、`docker load`、`docker pause`、`docker top`、`docker stats`、`docker diff`、`docker system df`、`docker swarm` 等没有对应的 Engine API 路由，返回 404。 |
 
 此外不支持：UDP 端口映射、特权容器执行、Docker detach-key 处理，以及 `inspect` 中的进程 ID。
 
 ## 与官方 Docker CLI 的差异
 
-1. **构建在集群 Sandbox 内执行。** `docker build` 的每一步都使用集群的出网能力和集群的存储：构建上下文经 workspace storage 中转给构建 Sandbox，构建完成后最终结果归档存储在 `/workspace/docker_images/<image-tag>.tar`。无论是否推送镜像都会写入归档，重复构建覆盖同名归档。
+1. **构建在集群 Sandbox 内执行。** `docker build` 的每一步都使用集群的出网能力。docker-rt 运行在 JupyterLab 中，daemon 与 Sandbox 共享 `/workspace`：context 直接拷贝到该目录，构建结果归档到 `/workspace/docker_images/<image-tag>.tar`。无论是否推送镜像都会写入归档，重复构建覆盖同名归档。
 2. **归档不是可运行的镜像。** 仅生成归档不会让镜像可被 `docker run` 使用——集群运行镜像仍需从镜像仓库拉取。
 3. **`docker compose`、`docker network`、`docker buildx` 不可用。** CLI 包装器会拦截这三个命令的全部子命令；改用 `docker run` / `exec` / `cp`，负载互联使用 `-p` 或 Pod IP。
 
@@ -102,38 +103,58 @@ PyroMind 后端（默认后端）没有 Kubernetes API 端口转发端点，因�
 
 ### 构建
 
-构建使用 Storage 作为临时文件存储，构建完成后最终结果存储地址为：
+docker-rt 在 **JupyterLab** 内构建：context 直接拷贝到共享 workspace（`/workspace`），最终归档也保留在那里：
 
 ```text
 /workspace/docker_images/<image-tag>.tar
 ```
 
-构建上下文会**自动**送达 Sandbox，不需要任何配置。当 docker-rt 自身运行在集群内时——从 JupyterLab Web 终端启动即属于此种情况——daemon 与构建 Sandbox 挂载着同一个共享 workspace 文件系统，上下文会被直接解包到该文件系统，kaniko 从这个目录构建：不上传、Sandbox 内也不再复制（daemon 日志显示 `Unpacking the build context into … (shared workspace filesystem — no upload)`）。其他环境（本机、普通 SSH 会话）保持原来的存储上传路径不变。
+构建上下文会**自动**送达 Sandbox。docker-rt 在 **JupyterLab** 终端中构建：daemon 与 Sandbox 共享同一个 `/workspace` 文件系统，上下文直接解包到该目录，kaniko 从这里读取——不上传、Sandbox 内也不再复制（日志显示 `Unpacking the build context into … (shared workspace filesystem — no upload)`）。不存在对象存储上传路径。
+
+`-t` 必填。缺少时立即失败——CLI wrapper 在上传 context 之前拦截，daemon 对其余客户端兜底：
+
+```text
+docker.io/namespace_1/sandbox_example:test-01
+  docker.io=registry（最终推送的仓库地址）
+  namespace_1=namespace（仓库命名空间）
+  sandbox_example=镜像名称
+  test-01=tag
+```
+
+### 给镜像打标签
+
+`docker tag <source> <target>` 只是给已有镜像增加一个名字，不复制归档、也不推送。source 必须已存在（构建过、pull 过或能列出）；target 未写 tag 时补 `:latest`。标签会写入 workspace 镜像索引和归档侧车，daemon 重启或索引重建后仍然保留。要让新名字可被集群拉取，需要再推送：
+
+```bash
+docker tag myapp:dev docker.io/namespace_1/sandbox_example:test-01
+docker push docker.io/namespace_1/sandbox_example:test-01
+```
+
+仓库名必须小写、tag 必须符合 Docker 字符规则；非法 target 返回 400，source 不存在返回 404 `No such image`。
 
 ### 推送到镜像仓库
 
-构建完成后**不会**自动推送（`DOCKER_RT_BUILD_PUSH=false`）；需要时用 `docker push <tag>` 显式推送。使用短镜像名时，需要配置仓库前缀以及具备推送权限的凭据：
+构建**从不**自动推送。登录一次后显式推送：
 
 ```bash
-export DOCKER_RT_BUILD_REGISTRY="registry.example.com/team"
-export DOCKER_RT_REGISTRY_USERNAME="registry-user"
-export DOCKER_RT_REGISTRY_PASSWORD="registry-token"
-
-docker build -t myapp:dev .
+docker login registry.example.com
+docker build -t registry.example.com/team/myapp:dev .
+docker push registry.example.com/team/myapp:dev
 ```
 
-完整限定的镜像标签按原样使用；短标签由 `DOCKER_RT_BUILD_REGISTRY` 或集群的仓库配置补全。凭证只来自 `DOCKER_RT_REGISTRY_USERNAME` + `DOCKER_RT_REGISTRY_PASSWORD`：docker-rt 不读取 Docker `config.json`，推送时也忽略 `X-Registry-Auth`。
+凭据**只**来自 Docker CLI 的配置文件——`~/.docker/config.json`，或设置了 `DOCKER_CONFIG` 时的 `$DOCKER_CONFIG/config.json`。`docker login` 写入该文件（daemon 提供 `POST /auth`）；`docker push` 按目标 registry 读取其中的 `auths`。`X-Registry-Auth` 会被忽略，也不再有任何凭据环境变量。
 
-`DOCKER_RT_BUILD_PUSH_CHECK` 默认为 `fail`：构建开始前先探测「构建 Sandbox → 仓库」的连通性，不通则立即失败，避免白跑一次完整构建。
+只解析明文 `auths`。如果登录凭据由 `credsStore` / `credHelpers`（Docker Desktop 常见）保存，它们不在文件里，docker-rt 读不到。
+
+短标签由 `DOCKER_RT_BUILD_REGISTRY` 或集群配置的前缀补全；完整标签按原样使用。ACR 需要先手动创建仓库——docker-rt 不再预创建。
 
 ### 只构建并保留归档
 
 ```bash
-export DOCKER_RT_BUILD_PUSH=false
 docker build -t myapp:dev .
 ```
 
-产物为 `/workspace/docker_images/myapp_dev.tar`，位于远端 PyroMind workspace，不会自动下载到本机；可通过 workspace 挂载或 storage 客户端取回，再用本地 Docker Engine 导入（`docker load` 未由 docker-rt 实现）。
+产物为 `/workspace/docker_images/myapp_dev.tar`，位于共享 workspace，不会自动下载到本机；可通过 workspace 挂载取回，再用本地 Docker Engine 导入（`docker load` 未由 docker-rt 实现）。
 
 ## 故障排查
 
@@ -142,7 +163,7 @@ docker build -t myapp:dev .
 | Sandbox 无法拉取镜像 | 确认目标集群可访问镜像仓库，且平台有权限读取该镜像。 |
 | 构建无法启动 | 检查构建器镜像是否可拉取、是否包含 shell 和 `sleep`；构建沙箱默认 16Gi/8cpu（`DOCKER_RT_BUILD_SANDBOX_MEMORY` / `_CPU`，平台要求 CPU:memory = 1:2），若它在报出退出码之前死亡，会自动把资源翻倍重试一次（`build sandbox died before reporting an exit code … Retried with 32Gi`）。**失败**的构建默认保留沙箱便于排查（`DOCKER_RT_BUILD_SANDBOX_KEEP=true`），成功的构建始终清理。 |
 | 构建卡在拉取依赖、域名解析失败 | 构建使用集群网络，Dockerfile 中的联网地址必须集群可达，见「中国区集群使用差异」。 |
-| 构建完成但推送失败 | 检查仓库连通性与凭据，并确认前缀包含命名空间（见「中国区集群使用差异」）。镜像归档可能仍保存在 `/workspace/docker_images/`。 |
+| 构建完成但推送失败 | 先执行 `docker login <registry-host>`；凭据从 `~/.docker/config.json` 读取。ACR 还需确认仓库已存在、前缀包含命名空间（见「中国区集群使用差异」）。镜像归档可能仍保存在 `/workspace/docker_images/`。 |
 | `docker exec` 报 `[EXEC_STREAM_LOST]` / `[EXEC_STREAM_RELAY_FAILED]` | 平台已给出原因：exec 流在命令给出退出码之前中断。消息中包含诊断信息与已投递字节数：`0 stdout / 0 stderr` 基本说明命令未启动；已有字节输出说明命令已执行、仅丢失尾部——**不要盲目重试**，仅对幂等命令重试。 |
 | `docker exec` 偶发报 `exec stream connection lost before any exit event` | 未获得任何原因：exec 的 WebSocket 被平台之外的因素切断（代理 / LB / 空闲超时等）。若频繁出现，检查服务环境中的 `HTTP_PROXY` / `HTTPS_PROXY`，必要时将集群域名加入 `NO_PROXY`。 |
 | `docker ps` 显示 `0.0.0.0:8635` 但本机连不通 | Pod CIDR 不可达时 PyroMind 后端只记录映射、不绑监听（见「端口发布的模式」），daemon 日志有 fallback warning。确认本机能路由到 Pod IP，或用 `DOCKER_RT_PORT_FORWARD_MODE=direct` 强制直连。 |
@@ -172,23 +193,13 @@ daemon 的 API **只靠传输层**做访问控制，没有 token、也没有 TLS
 
 ### 构建与推送
 
-> 构建上下文经 workspace storage 中转，需要**一对独立的 storage 凭据**：`PYROMIND_STORAGE_ACCESS_KEY` + `PYROMIND_STORAGE_SECRET_KEY`。它们与平台 API 凭据 `PYROMIND_API_KEY` 是两套值，不能互相替代。
+> 构建要求运行在 **Jupyter Pod** 内（`HOSTNAME` 符合 Jupyter pod 命名规则：`jupyter` / `jupyterlab`，可带 `-<pod 后缀>`）且 `/workspace` 可写；context 直接拷贝到该目录。**不需要 storage 凭据**：workspace 索引和元数据侧车就是 `/workspace/docker_images` 下的普通文件，`PYROMIND_STORAGE_ACCESS_KEY` / `PYROMIND_STORAGE_SECRET_KEY` 不会被读取。
 
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
 | `DOCKER_RT_BUILD_REGISTRY` | 集群配置 | 补全短镜像标签时使用的仓库前缀（含命名空间）。 |
-| `DOCKER_RT_BUILD_PUSH` | `false` | 构建成功后是否自动推送 workspace 里的归档。**默认关闭**：构建容器以 root 执行每一条 Dockerfile `RUN`，放在里面的凭证就等于交给 Dockerfile 作者。推送一律由 daemon 在沙箱销毁**之后**执行；需要时用 `docker push <tag>` 手动触发。 |
-| `DOCKER_RT_BUILD_PUSH_CHECK` | `fail` | 推送前检查集群到仓库的连通性：`fail`、`warn` 或 `off`。 |
 | `DOCKER_RT_BUILD_IMAGE` | 随集群选择 | 临时构建 Sandbox 使用的镜像；必须包含 shell 和 `sleep`（`-debug` 版本）。 |
-| `DOCKER_RT_BUILD_CONTEXT_MODE` | `storage` | 构建上下文如何进集群：`storage`（唯一默认，经 workspace storage 中转，集群内本地 `cp`）或 `upload`（旧的直传，仅供没有 storage 的环境**显式**选用）。**没有自动回退**：storage 配置错误会直接让构建失败，而不是悄悄走慢速直传。 |
-| `PYROMIND_STORAGE_ACCESS_KEY` | 未设置 | storage 的 **access key**。与平台 `PYROMIND_API_KEY` 无关，是用户从 storage 侧拿到的独立凭据；没填或不对时构建直接报 `storage connection failed`。 |
-| `PYROMIND_STORAGE_SECRET_KEY` | 未设置 | storage 的 **secret key**，与上面的 access key 成对。`/storage_info` 不再返回，需要用户自行填写。 |
-| `PYROMIND_STORAGE_ENDPOINT` | 按集群自动 | storage 端点。构建/推送时由 `/storage_info` 下发；`StorageClient` 回退到 `CLUSTER_STORAGE_ENDPOINTS`。通常不需要设置。 |
-| `DOCKER_RT_REGISTRY_USERNAME` / `DOCKER_RT_REGISTRY_PASSWORD` | 未设置 | 仓库凭据。 |
-| `DOCKER_RT_REGISTRY_DOCKERCONFIG` | 已移除 | 不再读取。凭证只来自 `DOCKER_RT_REGISTRY_USERNAME` + `DOCKER_RT_REGISTRY_PASSWORD`，没有任何 config 文件回退。 |
 | `DOCKER_RT_REGISTRY_NAMESPACE` | 集群配置 | 短标签使用的命名空间。 |
-| `DOCKER_RT_ACR_ACCESS_KEY_ID` / `DOCKER_RT_ACR_ACCESS_KEY_SECRET` | 未设置 | 仅自动创建 ACR 仓库时需要；使用已存在的仓库不需要。 |
-| `DOCKER_RT_ACR_INSTANCE_ID` | 未设置 | ACR 实例 ID（`cri-...`）；与上面两项一起自动创建仓库，缺一则跳过建仓。 |
 
 ### 端口
 

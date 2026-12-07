@@ -15,7 +15,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import re
 from typing import Any
 
@@ -23,7 +22,17 @@ logger = logging.getLogger("docker_rt.buildkit")
 
 _TAG_SAFE = re.compile(r"[^a-zA-Z0-9._/:@-]+")
 
-_TRUTHY = {"1", "true", "yes", "on"}
+# docker build 缺少 -t 时的统一文案（daemon 与 CLI wrapper 共用）。
+# 多行而不是单行：标准镜像名的四段含义需要逐行解释，压成一行后基本读不懂。
+BUILD_TAG_REQUIRED_MESSAGE = (
+    "at least one image tag (-t) is required.\n"
+    "Use: docker build -t <registry>/<namespace>/<image>:<tag> .\n"
+    "Example: docker.io/namespace_1/sandbox_example:test-01\n"
+    "  docker.io=registry (the final repository to push to)\n"
+    "  namespace_1=namespace (repository namespace)\n"
+    "  sandbox_example=image name\n"
+    "  test-01=tag"
+)
 
 # --------------------------------------------------------------------------
 # 仓库名规范化（上海 ACR 的规则比通用 Docker 规则严）
@@ -127,21 +136,6 @@ def build_registry() -> str:
     from .registry_push import build_registry as _build_registry
 
     return _build_registry()
-
-
-def build_push_enabled() -> bool:
-    """``DOCKER_RT_BUILD_PUSH`` — push the archive right after a successful build.
-
-    **Off by default.** The build container executes every Dockerfile
-    instruction as root, so a push credential placed inside it is readable by
-    any ``RUN`` step. The executor therefore *always* builds with
-    ``--no-push``; pushing is a separate step that reads the archive after the
-    sandbox is gone, and ``docker push`` triggers it explicitly.
-
-    Setting this to ``true`` does **not** restore credential injection — it only
-    makes that separate push run automatically at the end of ``docker build``.
-    """
-    return (os.getenv("DOCKER_RT_BUILD_PUSH", "false") or "").strip().lower() in _TRUTHY
 
 
 def looks_fully_qualified(ref: str) -> bool:

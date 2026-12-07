@@ -7,8 +7,13 @@ without the full platform codebase (without `app.models.nodes`).
 In the real platform runtime environment, nodes should prioritize importing
 base classes from `app.models.nodes`.
 """
-## todo update_version
-__version__ = "0.1.19"
+from importlib.metadata import PackageNotFoundError, version as _distribution_version
+
+try:
+    # 版本唯一来源是打包元数据（pyproject.toml）；源码树未安装时给可识别的占位值。
+    __version__ = _distribution_version("pyromind-sdk")
+except PackageNotFoundError:
+    __version__ = "0.0.0+unknown"
 
 # Export YAML nodes functionality
 from .nodes import (

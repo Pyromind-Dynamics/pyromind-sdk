@@ -1,7 +1,8 @@
-"""``POST /images/{name}/push`` — the only place a push credential is used."""
+"""``POST /images/{name}/push`` — credentials come from the Docker config file."""
 
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 from typing import Any
@@ -9,15 +10,32 @@ from typing import Any
 import pytest
 
 
+def _write_docker_config(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    auths: dict[str, tuple[str, str]],
+) -> Path:
+    root = tmp_path / "docker-config"
+    root.mkdir(exist_ok=True)
+    payload = {
+        "auths": {
+            host: {"auth": base64.b64encode(f"{user}:{password}".encode()).decode()}
+            for host, (user, password) in auths.items()
+        }
+    }
+    (root / "config.json").write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setenv("DOCKER_CONFIG", str(root))
+    return root
+
+
 @pytest.mark.asyncio
 async def test_push_without_credentials_returns_a_clear_400(
-    aiohttp_client, monkeypatch: pytest.MonkeyPatch
+    aiohttp_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """No env credentials means no push, and the message names both variables."""
+    """No login for the target registry means no push."""
     from ..aio_server import create_aio_app
 
-    monkeypatch.delenv("DOCKER_RT_REGISTRY_USERNAME", raising=False)
-    monkeypatch.delenv("DOCKER_RT_REGISTRY_PASSWORD", raising=False)
+    _write_docker_config(monkeypatch, tmp_path, {})
 
     app = create_aio_app(run_reconcile=False)
     client = await aiohttp_client(app)
@@ -26,27 +44,28 @@ async def test_push_without_credentials_returns_a_clear_400(
     assert resp.status == 400
     body = await resp.json()
     message = body.get("message") or body.get("error") or ""
-    assert "DOCKER_RT_REGISTRY_USERNAME" in message
-    assert "DOCKER_RT_REGISTRY_PASSWORD" in message
-    # And it must not hint at a config file that no longer exists.
-    assert "DOCKERCONFIG" not in message
+    assert "not logged in to docker.io" in message
+    assert "docker login docker.io" in message
+    assert "DOCKER_RT_REGISTRY_USERNAME" not in message
 
 
 @pytest.mark.asyncio
 async def test_push_streams_progress_and_ignores_the_client_auth_header(
     aiohttp_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """``X-Registry-Auth`` is deliberately ignored.
+    """Credentials are read from the Docker config for the target host.
 
-    Docker's contract is that the *client* reads its own ``~/.docker/config.json``
-    and ships it in that header. Honouring it would make the credential implicit
-    and machine-dependent — exactly what this fix removes.
+    ``X-Registry-Auth`` is ignored: docker-rt reads the same file the CLI wrote
+    at login time, so a header cannot override the logged-in identity.
     """
     from ..aio_server import create_aio_app
     from ..backend import registry_client
 
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_USERNAME", "daemon-user")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_PASSWORD", "daemon-pat")
+    _write_docker_config(
+        monkeypatch,
+        tmp_path,
+        {"https://index.docker.io/v1/": ("daemon-user", "daemon-pat")},
+    )
 
     seen: dict[str, Any] = {}
 
@@ -109,19 +128,20 @@ async def test_push_of_an_archive_name_is_rejected_after_cli_normalization(
 
 
 @pytest.mark.asyncio
-async def test_push_streams_download_and_upload_progress(
+async def test_push_streams_upload_progress(
     aiohttp_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from ..aio_server import create_aio_app
     from ..backend import registry_client
 
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_USERNAME", "daemon-user")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_PASSWORD", "daemon-pat")
+    _write_docker_config(
+        monkeypatch,
+        tmp_path,
+        {"https://index.docker.io/v1/": ("daemon-user", "daemon-pat")},
+    )
 
-    def fake_locate(destination: str, *, images_dir: str, progress=None):
-        assert progress is not None
-        progress("Downloading app.tar — 1.0 MiB / 2.0 MiB (50%)")
-        progress("Downloading app.tar — 2.0 MiB / 2.0 MiB (100%)")
+    def fake_locate(destination: str, *, images_dir: str):
+        # locate_archive 只做本地 stat，不再产生下载进度。
         return tmp_path / "image.tar", lambda: None
 
     def fake_push(
@@ -150,7 +170,6 @@ async def test_push_streams_download_and_upload_progress(
         json.loads(line)["status"] for line in text.splitlines() if line.strip()
     ]
     assert resp.status == 200, text
-    assert any("2.0 MiB / 2.0 MiB (100%)" in status for status in statuses), statuses
     assert "sha256:abc: pushed 1.0 MiB" in statuses
     assert any(status.endswith(": pushed") for status in statuses)
 
@@ -163,8 +182,11 @@ async def test_push_short_name_uses_the_index_tag_as_destination(
     from ..aio_server import create_aio_app
     from ..backend import context_staging, registry_client
 
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_USERNAME", "daemon-user")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_PASSWORD", "daemon-pat")
+    _write_docker_config(
+        monkeypatch,
+        tmp_path,
+        {"https://index.docker.io/v1/": ("daemon-user", "daemon-pat")},
+    )
     monkeypatch.setattr(
         context_staging,
         "lookup_image_archive",
@@ -193,4 +215,63 @@ async def test_push_short_name_uses_the_index_tag_as_destination(
     assert seen == {
         "destination": "docker.io/ns/app:1",
         "pushed": "docker.io/ns/app:1",
+    }, text
+
+
+@pytest.mark.asyncio
+async def test_push_explicit_namespace_keeps_the_requested_destination(
+    aiohttp_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``docker push alice/app:1`` 不能被模糊匹配成 ``library/app:1`` 的归档。"""
+    from ..aio_server import create_aio_app
+    from ..backend import context_staging, registry_client
+
+    _write_docker_config(
+        monkeypatch,
+        tmp_path,
+        {"https://index.docker.io/v1/": ("daemon-user", "daemon-pat")},
+    )
+    monkeypatch.setattr(
+        context_staging,
+        "read_image_index",
+        lambda cluster=None: {
+            "version": 1,
+            "complete": True,
+            "images": [
+                {
+                    "tag": "gemini-web-to-api:test-99",
+                    "archive": "docker_images/app.tar",
+                },
+                {
+                    "tag": "alice/gemini-web-to-api:test-99",
+                    "archive": "docker_images/app.tar",
+                },
+            ],
+        },
+    )
+
+    seen: dict[str, str] = {}
+
+    def fake_locate(destination: str, *, images_dir: str, progress=None):
+        seen["destination"] = destination
+        return tmp_path / "image.tar", lambda: None
+
+    def fake_push(path, destination, **kwargs):
+        seen["pushed"] = destination
+        return "sha256:" + "e" * 64
+
+    monkeypatch.setattr(registry_client, "locate_archive", fake_locate)
+    monkeypatch.setattr(registry_client, "push_archive", fake_push)
+
+    app = create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    resp = await client.post(
+        "/images/docker.io/alice/gemini-web-to-api/push?tag=test-99"
+    )
+
+    text = await resp.text()
+    assert resp.status == 200, text
+    assert seen == {
+        "destination": "alice/gemini-web-to-api:test-99",
+        "pushed": "alice/gemini-web-to-api:test-99",
     }, text

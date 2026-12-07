@@ -475,6 +475,7 @@ class PyromindSDK:
         self.rift_enabled = True  # 详情接口未带该字段时按新沙箱处理
         self.sandbox_id: str | None = None
         self.sandbox_status = "Pending"
+        self.fail_reason = ""
         self.resources: ResourceConfig | None = None
         self.configuration: Any | None = None
         self.volume_mounts: list[Any] | None = None
@@ -552,7 +553,14 @@ class PyromindSDK:
         self.screen_size = self._json_ready(response.screen_size)
         self.pod_name = response.id
         self.name = response.name or self.name
+        self._apply_fail_reason(response)
         self._apply_rift_flags(response)
+
+    def _apply_fail_reason(self, response: Any) -> None:
+        """Keep the platform's start-failure reason; ignore non-string mocks."""
+        reason = getattr(response, "fail_reason", None)
+        if isinstance(reason, str) and reason.strip():
+            self.fail_reason = reason.strip()
 
     async def _create_sandbox(
         self,
@@ -619,11 +627,13 @@ class PyromindSDK:
     async def _wait_until_running_polling(self, deadline: float) -> None:
         loop = asyncio.get_running_loop()
         status = ""
+        last_poll_error = ""
         while True:
             try:
                 await self.refresh_phase()
                 status = str(self.sandbox_status or "").lower()
             except Exception as exc:
+                last_poll_error = f"{type(exc).__name__}: {exc}"
                 self.logger.debug(
                     "status poll failed id=%s: %s", self.sandbox_id, exc,
                 )
@@ -635,13 +645,21 @@ class PyromindSDK:
                 # ``notfound`` matters most here: a sandbox that answers 404 is
                 # never going to run, and waiting out the full timeout only
                 # turns an immediate, diagnosable failure into a silent hang.
+                detail = getattr(self, "fail_reason", "") or last_poll_error
+                reason = f" ({detail})" if detail else ""
                 raise RuntimeError(
-                    f"sandbox {self.sandbox_id} failed to reach running: {status}"
+                    f"sandbox {self.sandbox_id} failed to reach running: "
+                    f"{status}{reason}"
                 )
             if loop.time() >= deadline:
+                parts = [f"last status={status!r}"]
+                if getattr(self, "fail_reason", ""):
+                    parts.append(f"reason={self.fail_reason!r}")
+                if last_poll_error:
+                    parts.append(f"last poll error={last_poll_error!r}")
                 raise RuntimeError(
                     f"timed out waiting for sandbox {self.sandbox_id} to be running "
-                    f"after {self.ready_timeout}s (last status={status!r})"
+                    f"after {self.ready_timeout}s ({', '.join(parts)})"
                 )
             await asyncio.sleep(
                 min(
@@ -1146,6 +1164,7 @@ class PyromindSDK:
 
             status = (sandbox.status or "").lower()
             self.sandbox_status = status
+            self._apply_fail_reason(sandbox)
             self._phase_refreshed_at = loop.time()
             return self._phase_from_status(status)
 

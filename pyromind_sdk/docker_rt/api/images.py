@@ -6,11 +6,12 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
-from ..backend.buildkit import normalize_for_registry
+from ..backend.buildkit import looks_fully_qualified, normalize_for_registry
 
 
 def image_id(name: str, config_digest: str = "") -> str:
@@ -28,6 +29,67 @@ def image_id(name: str, config_digest: str = "") -> str:
 def _strip_sha256(value: str) -> str:
     prefix = "sha256:"
     return value[len(prefix):] if value.startswith(prefix) else value
+
+
+# Docker 的 distribution/reference 规则（只实现 docker tag 目标需要的部分）。
+_TARGET_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
+_DOMAIN_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*"
+    r"(?::[0-9]+)?$"
+)
+_PATH_COMPONENT_RE = re.compile(r"^[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*$")
+_REF_MAX = 255
+
+
+def parse_target_reference(repo: str, tag: str) -> tuple[str | None, str | None]:
+    """把 ``docker tag`` 的 ``repo`` / ``tag`` query 解析成规范目标引用。
+
+    返回 ``(target, error)``。repo 里可能已经带了 tag（直接调用 API 时），
+    显式 ``tag`` 参数优先；两者都没有时补 ``latest``（与 Docker CLI 一致）。
+    target 不做 ACR 静默改名：名字是用户要的东西，改名只会让 push 对不上。
+    """
+    raw = (repo or "").strip()
+    if not raw:
+        return None, "repository name must have at least one component"
+    if "@" in raw:
+        # docker tag 的目标只能是 repo[:tag]，digest 不是可写的引用。
+        return None, "invalid reference format"
+
+    last = raw.rsplit("/", 1)[-1]
+    embedded = ""
+    if ":" in last:
+        raw, _, embedded = raw.rpartition(":")
+
+    chosen = (tag or "").strip() or embedded or "latest"
+    if not _TARGET_TAG_RE.match(chosen):
+        return None, "invalid reference format"
+    if not raw:
+        return None, "repository name must have at least one component"
+    if len(raw) > _REF_MAX:
+        return None, "repository name must not be more than 255 characters"
+
+    rest = raw
+    first = raw.split("/", 1)[0]
+    if first.startswith("[") and "]" in first:
+        # IPv6 主机（[::1]:5000/app）：looks_fully_qualified 只认点/单冒号，
+        # 不先识别方括号会把整段当成仓库路径。push 侧已支持这种写法。
+        host, _, rest = raw.partition("/")
+        if not re.match(r"^\[[0-9A-Fa-f:.]+\](?::[0-9]+)?$", host):
+            return None, "invalid reference format"
+    elif looks_fully_qualified(raw):
+        host, _, rest = raw.partition("/")
+        if not _DOMAIN_RE.match(host):
+            return None, "invalid reference format"
+    if not rest:
+        return None, "repository name must have at least one component"
+
+    for component in rest.split("/"):
+        if component != component.lower():
+            return None, "invalid reference format: repository name must be lowercase"
+        if not _PATH_COMPONENT_RE.match(component):
+            return None, "invalid reference format"
+    return f"{raw}:{chosen}", None
 
 
 def _repo_tag(name: str) -> str:
