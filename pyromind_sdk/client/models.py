@@ -4,11 +4,17 @@ Data models for PyroMind API Client SDK
 This module defines Pydantic models for request and response data structures.
 """
 
+import json
 from typing import Optional, List, Dict, Any, Literal, Union
 from datetime import datetime, timedelta
 from enum import Enum
 from math import isfinite
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+#: Maximum serialized size of ``SandboxRequest.command`` / ``entrypoint``
+#: (JSON bytes, 60KB by default; the server uses the same limit).
+SANDBOX_COMMAND_MAX_BYTES = 60 * 1024
 
 
 # Common Models
@@ -230,6 +236,10 @@ class SandboxRequest(BaseModel):
             should not change it.
         env: **CUSTOM only.** Container environment variables (docker ``-e``
             style). Applied when the sandbox is created; ignored on update.
+        command: **CUSTOM only.** Container command (``docker run IMG cmd``),
+            overrides the image Cmd. Applied when the sandbox is created.
+        entrypoint: **CUSTOM only.** Entrypoint override (``docker
+            --entrypoint``); an explicit value voids the image Cmd.
     """
     sandbox_type: SandboxType
     resources: Optional[ResourceConfig] = None
@@ -292,6 +302,45 @@ class SandboxRequest(BaseModel):
             "Applied when the sandbox is created; ignored on update."
         ),
     )
+    command: Optional[List[str]] = Field(
+        default=None,
+        description=(
+            "CUSTOM only: container command (docker run IMG cmd), overrides "
+            "the image Cmd. Serialized size is limited to 60KB."
+        ),
+    )
+    entrypoint: Optional[List[str]] = Field(
+        default=None,
+        description=(
+            "CUSTOM only: entrypoint override (docker --entrypoint). An "
+            "explicit value (even an empty list) replaces the image "
+            "Entrypoint and voids the image Cmd. Serialized size is limited "
+            "to 60KB."
+        ),
+    )
+
+    @field_validator("command", "entrypoint", mode="before")
+    @classmethod
+    def _validate_argv_size(cls, value, info):
+        """Reject argv whose serialized form exceeds SANDBOX_COMMAND_MAX_BYTES."""
+        if value is None or not isinstance(value, (list, tuple)):
+            return value
+        # 与真实请求体口径一致：requests/aiohttp 的 json= 序列化都用
+        # ensure_ascii=True（非 ASCII 会转义成 \uXXXX），用 False 会低估报文大小。
+        payload = json.dumps(
+            [str(item) for item in value],
+            ensure_ascii=True,
+            separators=(",", ":"),
+        )
+        size = len(payload.encode("utf-8"))
+        if size > SANDBOX_COMMAND_MAX_BYTES:
+            label = info.field_name
+            raise ValueError(
+                f"sandbox {label} exceeds "
+                f"{SANDBOX_COMMAND_MAX_BYTES // 1024}KB limit "
+                f"({size} bytes; max {SANDBOX_COMMAND_MAX_BYTES})"
+            )
+        return value
 
     @field_validator("name", mode="before")
     @classmethod
@@ -392,6 +441,29 @@ class SandboxResponse(BaseModel):
         description=(
             "CUSTOM: whether the platform's shared read-only directories are "
             "mounted under /public/<dir>."
+        ),
+    )
+    rift_password: Optional[str] = Field(
+        default=None,
+        description=(
+            "Per-sandbox rift data-plane password used by docker-rt to "
+            "authenticate against rift-gateway. Sandbox-scoped; never the "
+            "account access key."
+        ),
+    )
+    rift_enabled: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Whether the sandbox template injects rift-client. False means a "
+            "legacy sandbox: docker-rt falls back to the middleware "
+            "terminal/exec-stream WebSockets for exec and cp."
+        ),
+    )
+    fail_reason: Optional[str] = Field(
+        default=None,
+        description=(
+            "Why the sandbox failed to start, from the platform's "
+            "last_event_reason feature."
         ),
     )
 
@@ -563,6 +635,19 @@ class SandboxExecResponse(BaseModel):
     returncode: int = Field(default=-1, description="Process exit code (0 = success, -1 = unknown)")
     exception_info: str = Field(default="", description="Infrastructure-level error message (empty on normal exec)")
     extra: Optional[Dict[str, Any]] = Field(default=None, description="Optional server-side metadata")
+    channel: Literal["rift", "middleware"] = Field(
+        default="middleware",
+        description=(
+            "数据面通道：rift 表示经 rift-gateway；middleware 表示回退到了"
+            "middleware 的 exec-stream。"
+        ),
+    )
+    fallback_reason: str = Field(
+        default="",
+        description=(
+            "channel=middleware 且确实发生过回退时的脱敏原因；正常路径为空。"
+        ),
+    )
 
 
 class SandboxExecStreamChunk(BaseModel):
@@ -579,6 +664,14 @@ class SandboxExecStreamChunk(BaseModel):
     returncode: Optional[int] = Field(
         default=None,
         description="Process exit code on the final exit chunk",
+    )
+    channel: Optional[Literal["rift", "middleware"]] = Field(
+        default=None,
+        description="数据面通道，只在 exit 块上给出。",
+    )
+    fallback_reason: Optional[str] = Field(
+        default=None,
+        description="回退到 middleware 的脱敏原因，只在 exit 块上给出。",
     )
 
 

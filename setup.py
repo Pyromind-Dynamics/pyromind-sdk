@@ -90,10 +90,8 @@ class bdist_wheel_with_timeout_hook(_bdist_wheel):
         _inject_pth_into_wheel(candidates[-1])
 
 
-## todo update_version
 setup(
     name="pyromind-sdk",
-    version = "0.1.19.dev3",
     description="Lightweight SDK stub for local development and testing of third-party nodes without the full platform codebase",
     long_description=long_description,
     long_description_content_type="text/markdown",
@@ -112,9 +110,11 @@ setup(
         "urllib3>=1.26.0",
         "minio>=7.0.0",
         "aiohttp>=3.8.0",
+        "brotli>=1.1.0,<1.2",
         "kubernetes>=29.0.0",
         "fastapi>=0.110",
         "uvicorn[standard]>=0.27",
+        "protobuf>=5.29,<6",
     ],
     entry_points={
         "console_scripts": [
@@ -145,6 +145,12 @@ setup(
     package_data={
         "pyromind_sdk": ["*.md"],
         "pyromind_sdk.docker_rt": ["*.md", "requirements.txt", "requirements-dev.txt"],
+        # rift-client 的二进制与 Go 源码在 k8s_middleware/rift（平台注入镜像）；
+        # SDK 只带 Python gRPC stubs 与 proto。
+        "pyromind_sdk.rift": [
+            "README.md",
+            "proto/*.proto",
+        ],
         "pyromind_sdk.tests": ["nodes/*.yaml"],
     },
     include_package_data=True,

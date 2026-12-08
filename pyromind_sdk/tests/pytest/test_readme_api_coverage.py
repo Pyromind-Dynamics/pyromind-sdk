@@ -51,6 +51,10 @@ _SECTIONS: dict[str, tuple[type, ...]] = {
     "client.echomind": (echomind.EchoMindClient, async_echomind.AsyncEchoMindClient),
     "client.evaluations": (evaluation.EvaluationClient, evaluation.AsyncEvaluationClient),
     "client.profile": (profile.ProfileClient,),
+    "client.storage_api": (
+        storage_api.StorageAPIClient,
+        async_storage_api.AsyncStorageAPIClient,
+    ),
     "StorageClient": (storage.StorageClient,),
     "client.storage": (storage_api.StorageAPIClient, async_storage_api.AsyncStorageAPIClient),
 }

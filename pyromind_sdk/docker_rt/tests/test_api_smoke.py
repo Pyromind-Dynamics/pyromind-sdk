@@ -4,12 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import socket
+import traceback
 
 import pytest
 
 from .helpers import FakeKubeEnv
+
+
+@pytest.fixture(autouse=True)
+def _workspace_index_stub(monkeypatch):
+    """Most API tests do not need to scan /workspace; keep the index offline."""
+    from ..backend import context_staging
+
+    monkeypatch.setattr(
+        context_staging, "list_workspace_images", lambda *args, **kwargs: []
+    )
 
 
 @pytest.mark.asyncio
@@ -92,6 +104,55 @@ async def test_attach_waits_for_start(aiohttp_client, fake_kube: FakeKubeEnv):
 
 
 @pytest.mark.asyncio
+async def test_attach_wait_failure_does_not_crash_the_cleanup_log(
+    aiohttp_client,
+    fake_kube: FakeKubeEnv,
+    monkeypatch,
+    caplog,
+):
+    """等 Running 失败时，finally 里的清理日志不能自己抛异常。
+
+    2026-11-23 实测：`foreground_cmd` 只在后面才赋值，early return 走到 finally
+    就抛 UnboundLocalError，把真正的错误（rift 403）盖成 aiohttp 500。
+    101 状态行在异常前已经发出，所以只能从日志里断言「没有崩」。
+    """
+    from ..aio_server import create_aio_app
+    from .. import aio_server as mod
+
+    caplog.set_level(logging.ERROR)
+
+    app = create_aio_app(run_reconcile=False)
+    mod.start_kube_environment = lambda **kw: fake_kube  # type: ignore
+    client = await aiohttp_client(app)
+
+    resp = await client.post(
+        "/containers/create?name=att-fail",
+        json={"Image": "ubuntu:22.04", "Cmd": ["bash"], "OpenStdin": True},
+    )
+    cid = (await resp.json())["Id"]
+
+    async def _dead_sandbox(*_args, **_kwargs):
+        raise RuntimeError("sandbox is dead: [RIFT_UNAUTHORIZED] HTTP 403")
+
+    monkeypatch.setattr(mod, "_wait_container_running", _dead_sandbox)
+
+    attach = await client.post(
+        f"/containers/{cid}/attach?stream=1&stdout=1&stderr=1",
+        headers={"Connection": "Upgrade", "Upgrade": "tcp"},
+    )
+
+    assert attach.status == 101
+    logged = "\n".join(
+        record.getMessage()
+        + "".join(traceback.format_exception(*record.exc_info))
+        if record.exc_info
+        else record.getMessage()
+        for record in caplog.records
+    )
+    assert "UnboundLocalError" not in logged
+
+
+@pytest.mark.asyncio
 async def test_start_waits_until_sandbox_is_running(
     aiohttp_client,
     monkeypatch,
@@ -155,7 +216,7 @@ async def test_start_waits_until_sandbox_is_running(
 
 
 @pytest.mark.asyncio
-async def test_start_fails_and_cleans_up_failed_sandbox(
+async def test_start_failure_keeps_the_sandbox_for_inspection(
     aiohttp_client,
 ):
     from ..aio_server import create_aio_app
@@ -166,6 +227,7 @@ async def test_start_fails_and_cleans_up_failed_sandbox(
         pod_name = "failed-sandbox"
         sandbox_id = None
         sandbox_status = "failed"
+        fail_reason = "ImagePullBackOff: Back-off pulling image"
         is_terminal = False
         exit_code = 1
 
@@ -191,10 +253,71 @@ async def test_start_fails_and_cleans_up_failed_sandbox(
     start = await client.post(f"/containers/{cid}/start")
 
     assert start.status == 500
-    assert sandbox.cleaned is True
+    # 失败文案必须带平台的 fail_reason，不能只回一个 "failed"。
+    assert "ImagePullBackOff" in (await start.json())["message"]
+    # 失败不删 sandbox：现场留给 describe/logs，只有 docker rm 才清理。
+    assert sandbox.cleaned is False
     record = app["store"].get(cid)
     assert record is not None
     assert record.state == ContainerState.DEAD
+    assert record.kube_env is sandbox
+    assert "ImagePullBackOff" in record.error
+
+    rm = await client.delete(f"/containers/{cid}")
+    assert rm.status == 204
+    assert sandbox.cleaned is True
+    assert app["store"].get(cid) is None
+
+
+@pytest.mark.asyncio
+async def test_start_timeout_keeps_the_sandbox_for_inspection(
+    aiohttp_client,
+    monkeypatch,
+):
+    from ..aio_server import create_aio_app
+    from .. import aio_server as mod
+    from ..backend.store import ContainerState
+
+    monkeypatch.setenv("DOCKER_RT_CONTAINER_READY_POLL_INTERVAL", "0.01")
+
+    class PendingSandbox:
+        pod_name = "pending-sandbox"
+        sandbox_id = "sb-pending"
+        sandbox_status = "creating"
+        fail_reason = ""
+        is_terminal = False
+        exit_code = 0
+
+        def __init__(self):
+            self.cleaned = False
+
+        def refresh_phase(self):
+            return "Pending"
+
+        def cleanup(self):
+            self.cleaned = True
+
+    sandbox = PendingSandbox()
+    app = create_aio_app(run_reconcile=False)
+    mod.start_kube_environment = lambda **kw: sandbox  # type: ignore
+    client = await aiohttp_client(app)
+
+    resp = await client.post(
+        "/containers/create?name=timeout-start",
+        json={"Image": "ubuntu:22.04", "Cmd": ["sleep", "2h"]},
+    )
+    cid = (await resp.json())["Id"]
+    app["store"].get(cid).ready_timeout = 0.05
+
+    start = await client.post(f"/containers/{cid}/start")
+
+    assert start.status == 500
+    assert "timed out" in (await start.json())["message"]
+    assert sandbox.cleaned is False
+    record = app["store"].get(cid)
+    assert record is not None
+    assert record.state == ContainerState.DEAD
+    assert record.kube_env is sandbox
 
 
 @pytest.mark.asyncio
@@ -224,6 +347,53 @@ async def test_create_uses_daemon_ready_timeout(
     )
     cid = (await resp.json())["Id"]
     assert app["store"].get(cid).ready_timeout == 888
+
+
+@pytest.mark.asyncio
+async def test_create_logs_the_effective_parameters(aiohttp_client, caplog):
+    """创建那一行必须说全「挂载 / 端口 / 命令 / 资源」（2026-10-23 用户反馈）。
+
+    为什么不能只靠通用 body 预览：它按 2000 字符截断，且 ``_compact`` 会吞掉
+    空值——长 Env / 多 Mounts 时恰好把最要紧的部分截在中间。这一行记的是
+    **归一化之后**的值，所以覆盖它等于覆盖「参数到底生效了什么」。
+    """
+    import logging as _logging
+
+    from ..aio_server import create_aio_app
+
+    app = create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+
+    with caplog.at_level(_logging.INFO, logger="docker_rt"):
+        resp = await client.post(
+            "/containers/create?name=logged",
+            json={
+                "Image": "ubuntu:22.04",
+                "Cmd": ["sleep", "30"],
+                "Env": ["A=1", "B=2"],
+                "WorkingDir": "/app",
+                "HostConfig": {
+                    "Binds": ["/workspace/data:/data:rw"],
+                    "PortBindings": {"8080/tcp": [{"HostPort": "18080"}]},
+                    "NanoCpus": 1_000_000_000,
+                },
+                "Labels": {"docker-rt.test": "yes"},
+            },
+        )
+    assert resp.status == 201
+
+    line = next(m for m in caplog.messages if m.startswith("[create]"))
+    assert "name=logged" in line
+    assert "cmd=['sleep', '30']" in line
+    assert "env=2" in line
+    assert "workdir=/app" in line
+    # The two the user could not see: where it is mounted and what is published.
+    # ``Binds`` keeps Docker's own ``src:dst:mode`` spelling; ``Mounts`` entries
+    # are rendered by ``_mount_summary`` as ``src -> dst (ro|rw)``.
+    assert "'/workspace/data:/data:rw'" in line
+    assert "0.0.0.0:18080->8080/tcp" in line
+    # Only docker-rt's own labels are worth logging; the rest are image metadata.
+    assert "docker-rt.test" in line
 
 
 @pytest.mark.asyncio
@@ -688,6 +858,34 @@ async def test_images_list_ignores_container_images(aiohttp_client):
 
 
 @pytest.mark.asyncio
+async def test_images_list_works_without_storage_credentials(monkeypatch, tmp_path):
+    """JupyterLab builds need no storage AK/SK; the local cache is listed."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from ..aio_server import create_aio_app
+    from ..backend import build_sandbox, context_staging
+
+    (tmp_path / "local.tar").write_bytes(b"not-a-real-archive")
+    (tmp_path / "local.tar.meta.json").write_text(
+        json.dumps({"tags": ["local/only:1"], "created": 1700000000}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(build_sandbox, "image_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        context_staging, "list_workspace_images", lambda *args, **kwargs: []
+    )
+
+    app = create_aio_app(run_reconcile=False)
+    async with TestClient(TestServer(app)) as client:
+        resp = await client.get("/images/json")
+        images = await resp.json()
+
+    assert resp.status == 200
+    tags = [tag for image in images for tag in (image.get("RepoTags") or [])]
+    assert "local/only:1" in tags
+
+
+@pytest.mark.asyncio
 async def test_images_list_reports_the_workspace_index_size(monkeypatch, tmp_path):
     """`docker images` takes DISK USAGE from the index entry's size."""
     from aiohttp.test_utils import TestClient, TestServer
@@ -861,17 +1059,17 @@ async def test_images_delete_removes_the_index_and_local_cache(
     archive.write_bytes(b"x")
     meta.write_text("{}")
     monkeypatch.setattr(build_sandbox, "image_cache_dir", lambda: tmp_path)
+    monkeypatch.setenv("DOCKER_RT_BUILD_STAGING_WORKSPACE", str(tmp_path))
+    workspace_archive = tmp_path / archive_key
+    workspace_archive.parent.mkdir()
+    workspace_archive.write_bytes(b"x")
+    workspace_meta = tmp_path / (archive_key + ".meta.json")
+    workspace_meta.write_text("{}")
     monkeypatch.setattr(aio_server, "_image_index_tags", lambda: {"ns/app:1"})
     monkeypatch.setattr(
         context_staging,
         "remove_image_from_index",
         lambda **kwargs: ([{"tag": "ns/app:1", "archive": archive_key}], set()),
-    )
-    # No storage in this test: deleting the workspace object is best-effort.
-    monkeypatch.setattr(
-        context_staging,
-        "connect_storage",
-        lambda cluster=None: (_ for _ in ()).throw(RuntimeError("no storage")),
     )
 
     app = create_aio_app(run_reconcile=False)
@@ -881,6 +1079,8 @@ async def test_images_delete_removes_the_index_and_local_cache(
 
     assert not archive.exists()
     assert not meta.exists()
+    assert not workspace_archive.exists()
+    assert not workspace_meta.exists()
 
 
 @pytest.mark.asyncio

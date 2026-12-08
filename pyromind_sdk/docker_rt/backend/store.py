@@ -64,12 +64,18 @@ class ContainerRecord:
     created: float = field(default_factory=time.time)
     env: dict[str, str] = field(default_factory=dict)
     cmd: list[str] = field(default_factory=list)
+    # docker --entrypoint：None=未指定（用镜像 Entrypoint），[]=显式清空
+    entrypoint: list[str] | None = None
     working_dir: str = "/"
     # `docker run --rm`（HostConfig.AutoRemove）—— 前台 run 跑完命令后据此删容器。
     auto_remove: bool = False
     # 前台 `docker run`（无 -d/-i/-t）：我们用 exec 跑这条 Cmd，退出码记在这里，
     # `POST /containers/{id}/wait` 直接回它（容器本身还活着，不能等它退出）。
     foreground_exit_code: int | None = None
+    # 前台 run 的 attach 已先于 start 打开（Docker CLI 的顺序）。此时沙箱 PID1
+    # 必须用长驻占位，Cmd 只由 attach 里的 exec 执行一次 —— 否则主进程也跑一份，
+    # 短命命令先退出会让 Pod 反复重启、平台判 failed（2026-12-01 现场）。
+    foreground_attach: bool = False
     namespace: str = ""
     kubeconfig: str | None = None
     kube_context: str | None = None
@@ -257,6 +263,7 @@ class ContainerStore:
         image: str,
         env: dict[str, str],
         cmd: list[str],
+        entrypoint: list[str] | None = None,
         working_dir: str,
         auto_remove: bool = False,
         namespace: str,
@@ -301,6 +308,7 @@ class ContainerStore:
                 image=image,
                 env=env,
                 cmd=cmd,
+                entrypoint=entrypoint,
                 working_dir=working_dir or "/",
             auto_remove=auto_remove,
                 namespace=namespace,
@@ -452,6 +460,8 @@ class ContainerStore:
         exposed_ports: dict[str, Any] | None = None,
         publish_all_ports: bool = False,
         state: ContainerState | None = None,
+        sandbox_id: str | None = None,
+        sandbox_status: str | None = None,
     ) -> ContainerRecord:
         """Re-register a running Pod after daemon restart."""
         async with self._lock:
@@ -466,6 +476,8 @@ class ContainerStore:
                 state=state or ContainerState.RUNNING,
                 namespace=namespace,
                 pod_name=pod_name,
+                sandbox_id=sandbox_id or pod_name,
+                sandbox_status=sandbox_status,
                 kube_env=kube_env,
                 started_at=time.time(),
                 port_bindings=dict(port_bindings or {}),
