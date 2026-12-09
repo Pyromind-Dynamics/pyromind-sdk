@@ -874,17 +874,18 @@ class TrainingFramework(str, Enum):
 
 
 class TrainingTaskCreateRequest(BaseModel):
-    """Request model for creating a training task"""
+    """Create a task with optional out_id and metadata in workflow.execution_argos."""
     name: str
     workflow: Dict[str, Any]  # Workflow JSON structure similar to convert_workflow_to_prompt's workflow field
-    out_id: str  # Map external system task ID
 
 
 class WorkflowRunRequest(BaseModel):
     """Request model for running a workflow with injected primitive node values"""
     workflow_name: str
     primitive_node_map: Dict[str, Any] = {}
-    execution_argos: Optional[list]
+    execution_argos: Optional[List[Optional[Dict[str, Any]]]] = Field(
+        default=None, description="Execution arguments, including optional out_id and metadata."
+    )
 
 
 class CreateTrainingNodeRequest(BaseModel):
@@ -903,8 +904,51 @@ class MoveNodeRequest(BaseModel):
     source_file_path: str = Field(..., description="New source file path")
 
 
-class TrainingTaskNodeInfo(BaseModel):
-    """Training task node information"""
+class TrainingTaskResultError(BaseModel):
+    """Structured error from a workflow or one of its nodes."""
+
+    code: str
+    message: Optional[str] = None
+    source: Optional[str] = None
+    node_code: Optional[str] = None
+    reason: Optional[str] = None
+    exit_code: Optional[int] = None
+    occurred_at: Optional[datetime] = None
+
+
+class TrainingTaskNodeParameter(BaseModel):
+    """Persisted input or output, including the original size after clipping."""
+
+    name: str
+    value: Any
+    truncated: bool
+    size_bytes: Optional[int] = None
+
+
+class TrainingTaskNodeResult(BaseModel):
+    """Persisted node result shared by task detail and single-node queries."""
+
+    name: Optional[str] = None
+    status: Optional[str] = None
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    input: Optional[List[TrainingTaskNodeParameter]] = None
+    outputs: Optional[List[TrainingTaskNodeParameter]] = None
+    error: Optional[TrainingTaskResultError] = None
+    feature: Optional[Dict[str, Any]] = None
+
+
+class TrainingTaskNodeResponse(BaseModel):
+    """Detail of a node addressed by its public code within a task."""
+
+    node_code: str
+    node: TrainingTaskNodeResult
+
+
+class TrainingTaskNodeInfo(TrainingTaskNodeResult):
+    """Task detail node result with legacy display and resource fields."""
+
+    node_code: Optional[str] = None
     node_id: int
     task_id: int
     node_name: str
@@ -1128,6 +1172,13 @@ class TrainingTaskResponse(BaseModel):
     completed_at: Optional[Union[str, datetime]] = None
     expires_at: Optional[Union[str, datetime]] = None
     error_message: Optional[str] = None
+    user_id: Optional[str] = None
+    workflow_name: Optional[str] = None
+    execution_mode: Optional[str] = None
+    out_id: Optional[str] = None
+    metadata: Optional[Dict[str, Any]] = None
+    finished_at: Optional[datetime] = None
+    error: Optional[TrainingTaskResultError] = None
     
     @field_validator('created_at', 'started_at', 'completed_at', 'expires_at', mode='before')
     @classmethod
@@ -1155,6 +1206,22 @@ class TrainingTaskResponse(BaseModel):
                 except (ValueError, TypeError):
                     return None
         return None
+
+
+class TrainingTaskSummary(BaseModel):
+    """Task returned by an external-ID lookup."""
+
+    task_id: str
+    out_id: str
+    name: Optional[str]
+    status: Optional[str]
+
+
+class TrainingTaskPage(BaseModel):
+    """One page of tasks ordered by descending task ID."""
+
+    items: List[TrainingTaskSummary]
+    next_cursor: Optional[str] = None
 
 
 class TrainingTaskListAPIResponse(BaseModel):

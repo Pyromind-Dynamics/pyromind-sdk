@@ -7,11 +7,20 @@ This module provides an async client for managing studio tasks via the PyroMind 
 import asyncio
 import logging
 from typing import List, Dict, Any, Optional
-from .async_base import PyroMindAsyncClient
+from .async_base import PyroMindAsyncClient, PyroMindAsyncAPIError
 from ._node_logs import build_node_logs_request, extract_node_logs
+from ._studio_results import (
+    StudioTaskId,
+    build_node_result_path,
+    build_task_lookup_params,
+    studio_result_error,
+    studio_result_log_body,
+)
 from .models import (
     TrainingTaskCreateRequest,
     TrainingTaskCreateResponse,
+    TrainingTaskNodeResponse,
+    TrainingTaskPage,
     TrainingTaskResponse,
     WorkflowRunRequest,
 )
@@ -48,6 +57,15 @@ class AsyncStudioClient(PyroMindAsyncClient):
 
         return [TrainingTaskResponse(**task) if isinstance(task, dict) else task for task in tasks_data]
 
+    async def list_tasks_by_out_id(
+        self, out_id: str, limit: int = 20, cursor: Optional[str] = None
+    ) -> TrainingTaskPage:
+        """Return one page of owned tasks matching an external ID."""
+        response = await self.get(
+            "/studio/tasks", params=build_task_lookup_params(out_id, limit, cursor)
+        )
+        return TrainingTaskPage.model_validate(self._extract_result_data(response))
+
     async def create(self, request: TrainingTaskCreateRequest) -> TrainingTaskCreateResponse:
         """
         Create a new studio task (async)
@@ -63,6 +81,20 @@ class AsyncStudioClient(PyroMindAsyncClient):
 
         return TrainingTaskCreateResponse(**data)
 
+    def _format_400_error(self, response: Any, error_data: Dict[str, Any]) -> str:
+        message = studio_result_error(error_data.get("detail"))
+        return message or super()._format_400_error(response, error_data)
+
+    def _extract_result_data(self, response: dict) -> Any:
+        message = studio_result_error(response)
+        if message is not None:
+            raise PyroMindAsyncAPIError(message, response=response)
+        return self._extract_data(response)
+
+    async def _get_task(self, task_id: str, **request_options: Any) -> TrainingTaskResponse:
+        response = await self.get(f"/studio/tasks/{task_id}", **request_options)
+        return TrainingTaskResponse(**self._extract_result_data(response))
+
     async def get_job(self, task_id: str) -> TrainingTaskResponse:
         """
         Get a specific studio task by ID (async)
@@ -73,14 +105,11 @@ class AsyncStudioClient(PyroMindAsyncClient):
         Returns:
             TrainingTaskResponse object
         """
-        response = await self.get(f"/studio/tasks/{task_id}")
-        data = self._extract_data(response)
-
-        return TrainingTaskResponse(**data)
+        return await self._get_task(task_id)
 
     async def get_task(self, task_id: str) -> TrainingTaskResponse:
         """
-        Get a specific studio task by ID (async) (alias for get_job)
+        Get a specific studio task by ID (async)
 
         Args:
             task_id: ID of the studio task to retrieve (can be int or str)
@@ -88,7 +117,7 @@ class AsyncStudioClient(PyroMindAsyncClient):
         Returns:
             TrainingTaskResponse object
         """
-        return await self.get_job(task_id)
+        return await self._get_task(task_id, response_log_filter=studio_result_log_body)
 
     async def delete(self, task_id: str, force: bool = False) -> None:
         """
@@ -117,6 +146,17 @@ class AsyncStudioClient(PyroMindAsyncClient):
         if isinstance(data, dict) and "task_id" in data:
             return await self.get_job(data["task_id"])
         return TrainingTaskResponse(**data)
+
+    async def get_node(
+        self, task_id: StudioTaskId, node_code: str
+    ) -> TrainingTaskNodeResponse:
+        """Fetch persisted input, output, and error details by public node code."""
+        response = await self.get(
+            build_node_result_path(task_id),
+            params={"node_code": node_code},
+            response_log_filter=studio_result_log_body,
+        )
+        return TrainingTaskNodeResponse.model_validate(self._extract_result_data(response))
 
     async def get_node_output(self, task_id: str, node_id: str) -> Optional[Dict[str, Any]]:
         """

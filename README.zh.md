@@ -176,12 +176,51 @@ with PyroMindAPIClient(
 | 方法 | 用途 |
 | --- | --- |
 | `list()` / `create()` / `get_job()` / `get_task()` | 列出、创建和查询训练任务。 |
+| `list_tasks_by_out_id(out_id, limit=20, cursor=None)` | 按外部标识查询当前用户的任务，按任务 ID 降序返回。 |
 | `stop()` / `delete()` | 停止或删除任务。 |
+| `get_node(task_id, node_code)` | 按公开节点编码查询已保存的输入、输出、状态和异常。 |
 | `get_node_output()` / `get_node_logs()` / `scroll_node_logs()` / `get_node_info()` / `reload_nodes()` | 查询节点日志、任务输出和可用节点定义。 |
 | `create_node()` / `delete_node_by_name()` / `move_node()` | 管理自定义节点定义。 |
 | `run_with_params()` | 为已保存工作流注入原始节点参数并运行。 |
 | `export_node_outputs()` | 导出指定工作流节点的输出。 |
 | `wait_for_task_completion()` / `create_and_wait()` | 等待任务完成，或从创建后开始等待。 |
+
+`get_task()` 可读取集群返回的节点结果、`out_id` 和工作流元数据。查询单个节点时传入公开的 `node_code`。异步客户端使用相同方法，通过 `await` 调用。
+
+```python
+task = client.studio.get_task(task_id)
+result = client.studio.get_node(task_id, node_code="Raw/Code")
+for output in result.node.outputs or []:
+    print(output.name, output.value)
+```
+
+`list_tasks_by_out_id()` 返回 `items` 和 `next_cursor`。查询下一页时传入返回的游标，游标为空表示已到最后一页。每页支持 1–100 条，同一外部标识可匹配多条任务。
+
+`create()` 从 `workflow.execution_argos` 接收 `out_id` 和 `metadata`，`run_with_params()` 从请求顶层的 `execution_argos` 接收这两个字段。同步和异步客户端使用相同的请求模型。
+
+```python
+from pyromind_sdk.client.models import TrainingTaskCreateRequest, WorkflowRunRequest
+
+submission = {"out_id": "agent#run", "metadata": {"run": "r42"}}
+create_request = TrainingTaskCreateRequest(
+    name="train",
+    workflow={
+        **workflow,
+        "execution_argos": [submission, *(workflow.get("execution_argos") or [])],
+    },
+)
+run_request = WorkflowRunRequest(workflow_name="train", execution_argos=[submission])
+```
+
+将 Kafka 消息值传给本地解码函数，可接收 JSON 字节串、JSON 字符串或字典。
+
+```python
+from pyromind_sdk import decode_workflow_event
+
+event = decode_workflow_event(record.value)
+```
+
+函数解码 `gzip+base64` 结果字段和使用 zlib 与 Base64 编码的旧 `data.error_msg`，保留 `null` 和 `"[Omit]"`。Kafka 省略整个 `input` 或 `outputs` 字段时，可用 `get_node()` 查询已保存的参数。入库时已裁剪的值仍显示为 `"[Omit]"`。压缩数据格式错误时抛出带字段路径的 `ValueError`。解压总量默认上限为 16 MiB，可通过 `max_decoded_bytes` 调整。
 
 ### JupyterLab (`client.jupyter`)
 

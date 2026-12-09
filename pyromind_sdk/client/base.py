@@ -8,7 +8,7 @@ HTTP requests, and error handling for all API clients.
 import os
 import logging
 import requests
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Callable
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -548,6 +548,8 @@ class PyroMindClient:
         endpoint: str,
         params: Optional[Dict[str, Any]] = None,
         json_data: Optional[Dict[str, Any]] = None,
+        *,
+        response_log_filter: Optional[Callable[[Any], Any]] = None,
         **kwargs
     ) -> Dict[str, Any]:
         """
@@ -558,6 +560,7 @@ class PyroMindClient:
             endpoint: API endpoint (relative to base_url)
             params: Query parameters
             json_data: JSON request body
+            response_log_filter: Optional projection of the response for DEBUG logs.
             **kwargs: Additional arguments to pass to requests
             
         Returns:
@@ -622,6 +625,8 @@ class PyroMindClient:
             try:
                 if response.content:
                     resp_json = response.json()
+                    if response_log_filter is not None:
+                        resp_json = response_log_filter(resp_json)
                     safe_resp = redact(resp_json)
                     resp_log += f" | body={safe_resp}"
             except Exception:

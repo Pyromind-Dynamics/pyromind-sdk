@@ -176,12 +176,51 @@ The following tables are a complete index of the public service methods. Request
 | Method | Purpose |
 | --- | --- |
 | `list()` / `create()` / `get_job()` / `get_task()` | List, create, and inspect training tasks. |
+| `list_tasks_by_out_id(out_id, limit=20, cursor=None)` | List the current user's matching tasks in descending task ID order. |
 | `stop()` / `delete()` | Stop or remove a task. |
+| `get_node(task_id, node_code)` | Read one node's saved inputs, outputs, status, and error by its public code. |
 | `get_node_output()` / `get_node_logs()` / `scroll_node_logs()` / `get_node_info()` / `reload_nodes()` | Inspect task logs, outputs, and available node definitions. |
 | `create_node()` / `delete_node_by_name()` / `move_node()` | Manage custom node definitions. |
 | `run_with_params()` | Run a stored workflow with supplied primitive-node values. |
 | `export_node_outputs()` | Export outputs for selected workflow nodes. |
 | `wait_for_task_completion()` / `create_and_wait()` | Wait for completion, optionally from task creation onward. |
+
+`get_task()` includes saved node results, `out_id`, and workflow metadata when the cluster returns them. To fetch one node, use its public `node_code`. The async client supports the same methods with `await`.
+
+```python
+task = client.studio.get_task(task_id)
+result = client.studio.get_node(task_id, node_code="Raw/Code")
+for output in result.node.outputs or []:
+    print(output.name, output.value)
+```
+
+For an external ID, `list_tasks_by_out_id()` returns `items` and `next_cursor`. Pass the cursor to fetch the next page. A null cursor marks the last page. The page size is 1–100. The same external ID may match several tasks.
+
+Pass `out_id` and `metadata` inside `workflow.execution_argos` with `create()`, or in the request's `execution_argos` with `run_with_params()`. Both sync and async clients use the same request models.
+
+```python
+from pyromind_sdk.client.models import TrainingTaskCreateRequest, WorkflowRunRequest
+
+submission = {"out_id": "agent#run", "metadata": {"run": "r42"}}
+create_request = TrainingTaskCreateRequest(
+    name="train",
+    workflow={
+        **workflow,
+        "execution_argos": [submission, *(workflow.get("execution_argos") or [])],
+    },
+)
+run_request = WorkflowRunRequest(workflow_name="train", execution_argos=[submission])
+```
+
+Decode a workflow or node Kafka event locally by passing the record value as JSON bytes, a JSON string, or a dictionary.
+
+```python
+from pyromind_sdk import decode_workflow_event
+
+event = decode_workflow_event(record.value)
+```
+
+The decoder restores `gzip+base64` result fields and legacy `data.error_msg` encoded with zlib and Base64. It preserves `null` and `"[Omit]"`. If Kafka omits a whole `input` or `outputs` field, use `get_node()` to read the saved parameters. Values truncated in storage still appear as `"[Omit]"`. Malformed compressed payloads raise `ValueError` with the field path. Use `max_decoded_bytes` to set the total decompression limit, which defaults to 16 MiB.
 
 ### JupyterLab (`client.jupyter`)
 
