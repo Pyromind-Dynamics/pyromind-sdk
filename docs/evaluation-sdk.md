@@ -31,11 +31,11 @@ client = PyroMindAPIClient(api_key="你的 API Key", cluster="目标集群")
 | 方法 | 接口 | 返回 / 说明 |
 |---|---|---|
 | `list_scripts()` | `GET /evaluations/scripts` | `items`、`display_types`（内置脚本目录） |
-| `list_workflows()` | `GET /evaluations/workflows` | `items`；只列当前用户保存的工作流，Studio 未开通时失败 |
-| `list_workflow_nodes(workflow_name)` | `GET /evaluations/workflow_nodes` | `items`，每项 `{value, label}`；只列可执行节点 |
-| `list_jobs(project_id=None, search_key=None, page_number=1, page_size=20)` | `GET /evaluations/jobs` | `items`、`total`、`page_number`、`page_size`；每项带 `latest_run`、`run_count`，不含脚本和 HTML 正文；`page_size` 最大 100 |
+| `list_workflows()` | `GET /workflow/workflows` | `items`；只列当前用户保存的工作流，Studio 未开通时失败 |
+| `list_workflow_nodes(workflow_name)` | `GET /workflow/workflow_nodes` | `items`，每项 `{value, label}`；只列可执行节点 |
+| `list_jobs(out_id=None, search_key=None, page_number=1, page_size=20)` | `GET /evaluations/jobs` | `items`、`total`、`page_number`、`page_size`；每项带 `latest_run`、`run_count`，不含脚本和 HTML 正文；`page_size` 最大 100 |
 | `create_job(payload)` | `POST /evaluations/jobs` | 任务，含服务端分配的 `id` |
-| `get_job(job_id)` | `GET /evaluations/jobs/{job_id}` | 任务全文，含 `script_content`、`html_template`、`render_script`；已保存过 `api_key` 时返回空字符串 |
+| `get_job(job_id)` | `GET /evaluations/jobs/{job_id}` | 任务全文，含 `script_content`、`html_template`；已保存过 `api_key` 时返回空字符串 |
 | `update_job(job_id, payload)` | `PUT /evaluations/jobs/{job_id}` | 更新后的任务；顶层字段只传要改的，`extra_params` 传了就整体替换，但没传或传空 `api_key` 时会保留已保存的密钥 |
 | `delete_job(job_id, force=False)` | `DELETE /evaluations/jobs/{job_id}` | `{"deleted": true}`；仍有活动运行且 `force` 为假时 `error_code="409"` |
 | `create_run(job_id)` | `POST /evaluations/jobs/{job_id}/runs` | 新运行；普通评测请求立即返回、`live` 通常为真；仅回放任务直接返回已完成记录 |
@@ -94,26 +94,25 @@ with PyroMindAPIClient(api_key="你的 API Key", cluster="目标集群") as clie
 
 `create_job` 的字典就是服务端的 `EvaluationJobCreateRequest`。
 
-`script_content`、`html_template`、`render_script` 的值是**文件全文**，不是本地路径，也不是存储路径：本机文件用 `Path("score.py").read_text(encoding="utf-8")` 读成字符串；文件已在对象存储时，先用 `StorageClient.download_file` 取出字节并解码，再放进同一个参数。
+`script_content`、`html_template` 的值是**文件全文**，不是本地路径，也不是存储路径：本机文件用 `Path("score.py").read_text(encoding="utf-8")` 读成字符串；文件已在对象存储时，先用 `StorageClient.download_file` 取出字节并解码，再放进同一个参数。
 
 | 字段 | 说明 |
 |---|---|
 | `name` | 必填，1–128 字符 |
-| `project_id` | 可选，用来筛选任务（≤128 字符） |
+| `out_id` | 可选，用来筛选任务（≤128 字符）。请求里的 `project_id` 会被忽略 |
 | `display_type` | 接口接受 7 种之一，默认 `multi_turn`；控制台只新建 `multi_turn` 或 `custom_html`（另有自定义工作流入口），PCB、Web Agent 用 `custom_html`。普通入口的 `workflow_name` 会写成 `builtin/{display_type}`，所以展示类型同时决定结果页和内置工作流；自定义工作流例外。别名由服务端归一 |
 | `sample_data` | 一个字符串。去掉前导空白后以 `{`/`[` 开头时按 JSON/JSONL 解析，否则当作用户存储路径，运行时改写成 Pod 内路径。内联内容存在 MySQL `TEXT` 字段里，样本较大时先上传存储，这里只填路径 |
 | `script_source` | `builtin`（默认）或 `custom` |
-| `script_id` | 内置脚本编号：`local_chat`、`external_chat`、`atif_replay`；不传时 API 默认 `openai_chat`，控制台按推理策略发送前三个编号。自定义脚本应显式传 `None` |
-| `script_name` / `script_content` | 自定义脚本文件名（`.py`/`.sh`）和全文（≤1 MB） |
+| `script_id` | 内置脚本编号：`local_chat`、`external_chat`、`atif_replay`。不传时内置脚本按 `local_chat` 保存。自定义脚本传 `null`。控制台按用户选择的推理策略发送这三个编号 |
+| `script_name` / `script_content` | 自定义脚本全文必填（≤1 MB）。文件名可选，有值时必须是纯 `.py`/`.sh`；不传或传空则保存为空，编辑时文件名回显为空 |
 | `workflow_name` | 留空使用 `builtin/{display_type}`；自定义工作流必须是当前用户存储里的 Xyflow JSON |
-| `extra_params` | 对象，不是 JSON 字符串。放模型参数、`output_path_mode`、`output_node_id`、`_workflow_group_values`、`_script_bindings` 等 |
+| `extra_params` | 对象，不是 JSON 字符串。放模型参数、`output_node_id`、`_workflow_group_values`、`_script_bindings` 等。仍可放 `output_path_mode`，请求没单独传该字段时使用这里的值 |
 | `input_bindings` | 把参数名绑定到工作流节点编号；内置工作流可以不传。控制台表单不提供，只能通过 SDK/API 传 |
-| `output_path` / `atif_output_path` | 结果目录和轨迹文件；实际路径由 `output_path_mode` 在每次运行时算出，见 5.5 节 |
-| `write_mode` | `overwrite`（默认）或 `append`；控制台固定提交 `overwrite`，`append` 只能通过 SDK/API 使用 |
-| `html_template_name` / `html_template` | `custom_html` 必填；自定义工作流可选上传，上传后任务按 `custom_html` 保存。文件名是纯文件名（`.html`/`.htm`，不能带目录），全文 ≤2 MB |
-| `render_script_name` / `render_script` | 非 `custom_html` 的结果页适配脚本；SDK/API only，控制台没有上传入口。纯文件名（`.js`，不能带目录），全文 ≤1 MB，必须写成 `function pyromindRender(...)` 或 `pyromindRender = ...` |
+| `atif_output_path` | `custom` 时是轨迹文件。`specified` 不带 `.json`/`.jsonl` 时是结果目录，否则只取文件名。`auto` 忽略。见 5.5 节 |
+| `output_path_mode` | 可选，`auto` / `specified` / `custom`。单独字段优先；不传、传空或传 `null` 时仍读取 `extra_params.output_path_mode`。保存后写回 `extra_params`，运行时从那里读取。查询结果也会带上这个字段 |
+| `html_template_name` / `html_template` | `custom_html` 必须提供模板全文（≤2 MB）。文件名可选；有值时必须是纯 `.html`/`.htm`。不传或传空则保存为空，编辑时文件名回显为空。自定义工作流上传 HTML 后按 `custom_html` 保存 |
 
-互斥规则由服务端清理：`custom_html` 只保留 HTML，其他展示类型只保留 JS。`custom_html` 必须同时提供 `html_template` 和 `html_template_name`；其他类型只传其中一个 `render_script*` 会被拒绝。
+`custom_html` 必须提供 `html_template`。`html_template_name` 可以不传。其它展示类型不保存 HTML。
 
 ### 4.1 控制台与直接调用 API 的差异
 
@@ -121,17 +120,17 @@ with PyroMindAPIClient(api_key="你的 API Key", cluster="目标集群") as clie
 
 | 交互 | 控制台行为 |
 |---|---|
-| 展示类型 | 只提供多轮对话、自定义渲染模板、自定义工作流。普通入口提交 `workflow_name=builtin/{display_type}`；自定义工作流默认按 `multi_turn` 保存，若同时上传 HTML 模板则按 `custom_html` 保存 |
+| 展示类型 | 只提供多轮对话、自定义渲染模板、自定义工作流。普通入口提交 `workflow_name=builtin/{display_type}`；自定义工作流必须上传 HTML，并按 `custom_html` 保存 |
 | 推理策略与脚本 | 多轮对话固定使用内置脚本，三种策略分别对应 `local_chat`/`external_chat`/`atif_replay`；`custom_html` 只有仅回放时可用内置 `atif_replay`，启动/调用推理服务时必须上传自定义脚本（`script_id=null`）；自定义工作流不显示这一步，固定保存 `inference_mode="local"`、`script_id="local_chat"`（仅元数据） |
 | 样本 | 除“自定义脚本 + 非回放”外必填；自定义工作流也要求填写。`atif_replay` 的样本必须是带 `steps` 的 ATIF，`messages` 对话样本会被拒绝。API 允许内置对话脚本建任务时留空，但运行时仍会因缺样本失败 |
-| 输出 | `write_mode` 固定 `overwrite`；自定义工作流 + 自动模式必须选择 `output_node_id`；`指定output路径`默认 `/workspace/evaluations/{jobId}/runs/{runId}/`；在输出路径框点“从存储选择”后切到“自定义轨迹文件”（`custom`），保存去掉 `/workspace/` 前缀的存储相对路径 |
-| 仅 SDK/API | `input_bindings`、`render_script`/`render_script_name`、`write_mode="append"`、可省略的 `output_node_id`、自定义脚本（非回放）可省略的 `sample_data`（内置脚本运行时仍需样本） |
+| 输出 | 只有两种：从 output 自动读取，或指定路径。指定路径默认不提交目录，服务端使用 `/workspace/evaluations/{jobId}/runs/{runId}/`。点“从存储选择”仍属于指定路径，用选中的目录替换默认地址，保存去掉 `/workspace/` 前缀的目录，不附带 json 文件名 |
+| 仅 SDK/API | `input_bindings`、可省略的 `output_node_id`、自定义脚本（非回放）可省略的 `sample_data`（内置脚本运行时仍需样本） |
 
 本地模式的模型目录在控制台也会先转成去掉 `/workspace/` 前缀的存储相对路径，运行时服务端再映射回 Pod 内路径；控制台要求选择推理镜像，但服务端准备运行时不读取它，也不会据此换镜像。
 
 ## 5. 执行方式与自定义脚本
 
-`local_chat`、`external_chat`、`atif_replay` 这三类内置脚本会在 `extra_params` 里锁定执行方式（`inference_mode` 传什么都会被覆盖）；遗留的 `openai_chat` 没有锁定，仍按是否传端点决定。自定义脚本同样按是否传 `openai_endpoint` 决定：有端点走外部调用，没有按本地推理处理；`inference_mode` 只额外影响 `"replay"`——自定义脚本传 `replay` 会被拒绝（回放不执行脚本），传 `local` 但同时带端点仍按外部运行。
+`local_chat`、`external_chat`、`atif_replay` 会锁定执行方式，请求里的 `inference_mode` 会被覆盖。执行方式由 `script_id` 决定，不再根据有没有 `openai_endpoint` 选择。库里仍保存着旧编号 `openai_chat` 的任务，读取和运行时会按当时有没有端点映射成 `external_chat` 或 `local_chat`。自定义脚本没有这三个编号，仍按是否传 `openai_endpoint` 决定：有端点走外部调用，没有按本地推理处理；`inference_mode` 只额外影响 `"replay"`——自定义脚本传 `replay` 会被拒绝（回放不执行脚本），传 `local` 但同时带端点仍按外部运行。
 
 ### 5.1 外部模型：`external_chat`
 
@@ -192,7 +191,7 @@ with PyroMindAPIClient(api_key="你的 API Key", cluster="目标集群") as clie
 | `display_type` | 任务的展示类型 |
 | `extra_params` | 任务参数；不含 `api_key`、`output_path_mode`、`output_node_id`、`_script_bindings` |
 | `output_path` / `atif_output_path` | 本次运行的结果目录 / 轨迹文件 |
-| `write_mode` | `overwrite` 或 `append` |
+| `write_mode` | 固定 `overwrite`。目标文件已存在时，脚本启动前删除 |
 | `run_id` | 本次运行编号 |
 | `runner_result_path` | 可选的结果说明文件；不写时运行器用 `atif_output_path` 和任务展示类型 |
 
@@ -241,19 +240,18 @@ with PyroMindAPIClient(api_key="你的 API Key", cluster="目标集群") as clie
 
 ### 5.5 结果路径
 
-每次运行前，服务端按 `extra_params.output_path_mode` 算出本次目录，并写成 Pod 内 `/workspace/...` 路径。服务端没有默认值：不传时走上表最后一行；控制台默认 `auto` 并总是发送它。脚本看到的 `extra_params` 里没有 `output_path_mode` 和 `output_node_id`（其余被去掉的键见 5.4）。
+每次运行前，服务端按已保存的 `extra_params.output_path_mode` 算出本次目录，并写成 Pod 内 `/workspace/...` 路径。创建或更新时可以在请求顶层传 `output_path_mode`；没传时才用 `extra_params` 里的值，两个都传时以顶层为准，然后写回 `extra_params`。服务端没有默认值：最终仍没有这个键时走上表最后一行；控制台默认 `auto`，并放在 `extra_params` 里提交。脚本看到的 `extra_params` 里没有 `output_path_mode` 和 `output_node_id`（其余被去掉的键见 5.4）。
 
 | `output_path_mode` | 运行时目录 |
 |---|---|
-| `auto`（控制台「从output自动读取」） | 内置脚本写到 `/workspace/evaluations/output/runs/{运行编号}/trajectory.atif.json`；自定义工作流从 `output_node_id` 指定节点的输出读结果，这个目录只是兜底。忽略任务上的 `output_path` 和 `atif_output_path` 文件名 |
-| `specified`，路径含 `{runId}`/`{run_id}`/`$run_id` | 替换上述运行占位符后作为目录，不再追加 `/runs/{runId}`；`{jobId}`/`{job_id}`/`$job_id` 仅替换，不影响是否追加。ATIF 文件名仍取 `atif_output_path` 的文件名或 `trajectory.atif.json`。`output_path` 为空时使用 `/workspace/evaluations/{jobId}/runs/{runId}`，按本行处理 |
-| `specified`，路径不含运行占位符 | `{output_path}/runs/{运行编号}/{轨迹文件名}`（`output_path` 里的 job 占位符同样先替换） |
-| `custom`（控制台「自定义轨迹文件」；在输出路径框点「从存储选择」后出现） | `atif_output_path` 原样使用，不追加运行编号；无扩展名时当目录并补 `trajectory.atif.json`；多次运行写同一个文件。`atif_output_path` 为空时，API 退回「不传」规则，控制台会合成 `evaluations/output/trajectory.atif.json` |
-| 不传 | `{output_path 或 evaluations/{任务编号}}/runs/{运行编号}/{轨迹文件名}` |
+| `auto`（控制台「从output自动读取」） | 内置脚本写到 `/workspace/evaluations/output/runs/{运行编号}/trajectory.atif.json`；自定义工作流从 `output_node_id` 指定节点的输出读结果，这个目录只是兜底。忽略 `atif_output_path` |
+| `specified`（控制台「指定output路径」，含从存储选择） | 未提供目录时固定 `/workspace/evaluations/{任务编号}/runs/{运行编号}/`。`atif_output_path` 以 `.json`/`.jsonl` 结尾时只取文件名；没有文件名时用 `trajectory.atif.json`。没有这些后缀时，该值就是结果目录，替换默认目录，运行时写入 `trajectory.atif.json`，不把文件名存进路径。不读取 `output_path` |
+| `custom`（仅 API；控制台已并入指定路径） | `atif_output_path` 原样使用，不追加运行编号；无扩展名时当目录并补 `trajectory.atif.json`；多次运行写同一个文件。为空时退回「不传」规则 |
+| 不传 | `evaluations/{任务编号}/runs/{运行编号}/{轨迹文件名}` |
 
-文件名规则：`auto` 固定用 `trajectory.atif.json`；其他模式取 `atif_output_path` 的文件名，没有文件名或没有扩展名时用 `trajectory.atif.json`。结果路径可以写成 `/workspace/...`，也可以写成用户存储内的相对路径；服务端按当前用户目录解析。
+文件名规则：`auto` 固定用 `trajectory.atif.json`。`specified` 在目录替换时也固定用这个文件名；只有 `atif_output_path` 本身是轨迹文件时才沿用它的文件名。`custom` 取该路径的文件名，没有扩展名时用 `trajectory.atif.json`。结果路径可以写成 `/workspace/...`，也可以写成用户存储内的相对路径；服务端按当前用户目录解析。
 
-`write_mode=append` 时，目标文件还不存在会先复制上一次成功运行的轨迹（连同 `assets/`）；`overwrite` 会在脚本启动前删掉本次目标文件。
+每次运行固定覆盖本次目标文件：文件已存在时，脚本启动前删除。创建和更新不再接收 `write_mode`。
 
 ### 5.6 一次运行产出多份 ATIF
 
@@ -323,19 +321,6 @@ window.__PYROMIND_EVALUATION__ = {
 
 脚本也要自定义时，保留 `display_type="custom_html"` 和 `html_template`/`html_template_name`，把 `script_source`、`script_id`、`script_name`、`script_content` 换成 5.4 的值即可。
 
-### 6.2 可选渲染脚本
-
-除 `custom_html` 外，历史任务或直接调用 API 的任务还可以使用内置展示类型并上传 `render_script_name` + `render_script`；控制台没有这个上传入口，编辑时只会保留任务上已保存的值，不能修改。函数签名 `pyromindRender(atif)`，返回值按展示类型解释：
-
-| 展示类型 | 返回值 |
-|---|---|
-| 三个对话类型 | `{messages, metrics}`，或另一份带 `steps` 的 ATIF |
-| `pcb` | 含 `sample`、`image` 或 `jobs` |
-| `defect` | 含 `cases` 或 `stats` |
-| `web_agent` | `steps`，且每一项都不要带 `source` 字段（任一步带 `source` 会被识别为另一份 ATIF） |
-
-SDK 只保存这段 JavaScript，不执行它。传法和其他文件字段相同：`render_script=Path("view.js").read_text(encoding="utf-8")`，`render_script_name="view.js"`。
-
 ## 7. 等待、读结果与资源
 
 `wait_run` 的 `timeout` 是总等待时间（默认 3600 秒），`interval` 是轮询间隔（默认 5 秒）；单次查询仍受客户端 `timeout` 限制。超时抛 `EvaluationRunTimeout`（从 `pyromind_sdk` 导入），异常上的 `run` 是最后一次查到的运行。
@@ -403,5 +388,5 @@ atif = asyncio.run(main())
 
 ## 10. 控制台与运行记录
 
-- 控制台「从output自动读取」保存 `output_path_mode=auto`；「指定output路径」默认填入 `/workspace/evaluations/{jobId}/runs/{runId}/`，用户可以改成任意目录，不含 run 占位符时服务端会追加 `/runs/{runId}`；在输出路径框点「从存储选择」后模式变为「自定义轨迹文件」（`custom`），保存选中的文件。
+- 控制台「从output自动读取」保存 `output_path_mode=auto`。「指定output路径」默认不提交目录，服务端使用 `/workspace/evaluations/{jobId}/runs/{runId}/`。同一项里点「从存储选择」后，选中目录替换该地址，仍保存 `specified`，`atif_output_path` 只写目录，不附带 json 文件名。
 - 运行历史里的「任务名称」来自 Studio 任务名。提交时工作流名称是 `{任务名称}-{运行编号}`，随后规范成 Kubernetes 名称；中文会被去掉，所以这一列可能只剩运行编号。`create_job` 返回值仍使用原始 `name`。

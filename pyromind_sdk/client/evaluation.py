@@ -184,14 +184,14 @@ class EvaluationClient(PyroMindClient):
         return self._data(self.get("/evaluations/scripts"))
 
     def list_workflows(self) -> JsonDict:
-        """GET /evaluations/workflows
+        """GET /workflow/workflows
 
         Returns ``items``. The server requires the Studio service to be activated.
         """
-        return self._data(self.get("/evaluations/workflows"))
+        return self._data(self.get("/workflow/workflows"))
 
     def list_workflow_nodes(self, workflow_name: str) -> JsonDict:
-        """GET /evaluations/workflow_nodes?workflow_name=...
+        """GET /workflow/workflow_nodes?workflow_name=...
 
         Returns ``items`` with ``value`` (template node id) and ``label`` for
         every executable node. Local value nodes (PrimitiveNode / StartNode)
@@ -201,13 +201,13 @@ class EvaluationClient(PyroMindClient):
         if not name:
             raise ValueError("workflow_name must be a non-empty string")
         return self._data(self.get(
-            "/evaluations/workflow_nodes",
+            "/workflow/workflow_nodes",
             params={"workflow_name": name},
         ))
 
     def list_jobs(
         self,
-        project_id: Optional[str] = None,
+        out_id: Optional[str] = None,
         search_key: Optional[str] = None,
         page_number: int = 1,
         page_size: int = 20,
@@ -221,7 +221,7 @@ class EvaluationClient(PyroMindClient):
         return self._data(self.get(
             "/evaluations/jobs",
             params=_query(
-                project_id=project_id,
+                out_id=out_id,
                 search_key=search_key,
                 page_number=_page(page_number, "page_number", 10**9),
                 page_size=_page(page_size, "page_size", 100),
@@ -233,7 +233,9 @@ class EvaluationClient(PyroMindClient):
 
         ``payload`` is the ``EvaluationJobCreateRequest`` body: ``name``,
         ``display_type``, ``sample_data``, ``script_source``, ``script_id`` or
-        ``script_content``, ``extra_params``, and the custom HTML fields.
+        ``script_content``, ``extra_params``, optional ``output_path_mode``,
+        and the custom HTML fields. ``output_path_mode`` may also stay inside
+        ``extra_params``; a top-level value wins.
         The returned job contains the server-assigned ``id``.
         """
         return self._data(self.post("/evaluations/jobs", json_data=_json_body(payload)))
@@ -241,8 +243,8 @@ class EvaluationClient(PyroMindClient):
     def get_job(self, job_id: int) -> JsonDict:
         """GET /evaluations/jobs/{job_id}
 
-        Returns the job, including ``script_content``, ``html_template``, and
-        ``render_script``. A stored API key is returned blank.
+        Returns the job, including ``script_content`` and ``html_template``.
+        A stored API key is returned blank.
         """
         job_id = _resource_id(job_id, "job_id")
         return self._data(self.get(f"/evaluations/jobs/{job_id}"))
@@ -448,22 +450,22 @@ class AsyncEvaluationClient(PyroMindAsyncClient):
         return self._data(await self.get("/evaluations/scripts"))
 
     async def list_workflows(self) -> JsonDict:
-        """GET /evaluations/workflows"""
-        return self._data(await self.get("/evaluations/workflows"))
+        """GET /workflow/workflows"""
+        return self._data(await self.get("/workflow/workflows"))
 
     async def list_workflow_nodes(self, workflow_name: str) -> JsonDict:
-        """GET /evaluations/workflow_nodes?workflow_name=..."""
+        """GET /workflow/workflow_nodes?workflow_name=..."""
         name = str(workflow_name or "").strip()
         if not name:
             raise ValueError("workflow_name must be a non-empty string")
         return self._data(await self.get(
-            "/evaluations/workflow_nodes",
+            "/workflow/workflow_nodes",
             params={"workflow_name": name},
         ))
 
     async def list_jobs(
         self,
-        project_id: Optional[str] = None,
+        out_id: Optional[str] = None,
         search_key: Optional[str] = None,
         page_number: int = 1,
         page_size: int = 20,
@@ -472,7 +474,7 @@ class AsyncEvaluationClient(PyroMindAsyncClient):
         return self._data(await self.get(
             "/evaluations/jobs",
             params=_query(
-                project_id=project_id,
+                out_id=out_id,
                 search_key=search_key,
                 page_number=_page(page_number, "page_number", 10**9),
                 page_size=_page(page_size, "page_size", 100),
