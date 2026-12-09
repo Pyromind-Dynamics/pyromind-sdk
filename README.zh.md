@@ -96,8 +96,10 @@ with PyroMindAPIClient() as client:
     task = client.studio.create(
         TrainingTaskCreateRequest(
             name="my-workflow",
-            workflow={"nodes": [...]},
-            out_id="external-task-001",
+            workflow={
+                "nodes": [...],
+                "execution_argos": [{"out_id": "external-task-001"}],
+            },
         )
     )
     print(task.task_id)

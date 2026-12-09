@@ -5,6 +5,7 @@ This module defines Pydantic models for request and response data structures.
 """
 
 import json
+from collections.abc import Mapping
 from typing import Optional, List, Dict, Any, Literal, Union
 from datetime import datetime, timedelta
 from enum import Enum
@@ -877,6 +878,13 @@ class TrainingTaskCreateRequest(BaseModel):
     """Create a task with optional out_id and metadata in workflow.execution_argos."""
     name: str
     workflow: Dict[str, Any]  # Workflow JSON structure similar to convert_workflow_to_prompt's workflow field
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_top_level_out_id(cls, data: Any) -> Any:
+        if isinstance(data, Mapping) and "out_id" in data:
+            raise ValueError("Pass out_id inside workflow.execution_argos.")
+        return data
 
 
 class WorkflowRunRequest(BaseModel):

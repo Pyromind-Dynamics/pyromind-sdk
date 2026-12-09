@@ -129,28 +129,32 @@ async def test_async_get_task_reads_new_results_and_legacy_responses(
 
 
 @pytest.mark.parametrize("method", ["get_job", "stop"])
-def test_sync_studio_existing_task_reads_do_not_filter_logs(method: str) -> None:
+def test_sync_studio_existing_task_reads_filter_materials(method: str) -> None:
     client = StudioClient(api_key="test-key")
     client.get = Mock(return_value=_task_response(legacy=False))
     client.post = Mock(return_value=_STOP_RESPONSE)
 
     _assert_task_result(getattr(client, method)("17"), legacy=False)
 
-    client.get.assert_called_once_with("/studio/tasks/17")
+    client.get.assert_called_once_with(
+        "/studio/tasks/17", response_log_filter=studio_result_log_body
+    )
     if method == "stop":
         client.post.assert_called_once_with("/studio/tasks/17/stop")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["get_job", "stop"])
-async def test_async_studio_existing_task_reads_do_not_filter_logs(method: str) -> None:
+async def test_async_studio_existing_task_reads_filter_materials(method: str) -> None:
     client = AsyncStudioClient(api_key="test-key")
     client.get = AsyncMock(return_value=_task_response(legacy=False))
     client.post = AsyncMock(return_value=_STOP_RESPONSE)
 
     _assert_task_result(await getattr(client, method)("17"), legacy=False)
 
-    client.get.assert_awaited_once_with("/studio/tasks/17")
+    client.get.assert_awaited_once_with(
+        "/studio/tasks/17", response_log_filter=studio_result_log_body
+    )
     if method == "stop":
         client.post.assert_awaited_once_with("/studio/tasks/17/stop")
 
@@ -237,59 +241,77 @@ def _debug_response(node_detail: bool) -> dict:
 
 
 def _assert_safe_result_logs(
-    node: TrainingTaskNodeResult, logs: pytest.LogCaptureFixture, path: str
+    node: TrainingTaskNodeResult,
+    logs: pytest.LogCaptureFixture,
+    path: str,
+    *,
+    debug_enabled: bool,
 ) -> None:
     assert node.input is not None and node.input[0].value == _DEBUG_INPUT
     assert node.outputs is not None and node.outputs[0].value == _DEBUG_OUTPUT
     debug_log = "\n".join(record.getMessage() for record in logs.records)
+    assert _DEBUG_INPUT not in debug_log
+    assert _DEBUG_OUTPUT not in debug_log
+    if not debug_enabled:
+        assert "[RESPONSE]" not in debug_log
+        return
+
     assert path in debug_log
     assert "200" in debug_log
     assert "'node_code': '007'" in debug_log
     assert "'status': 'Failed'" in debug_log
     assert "'input': '***'" in debug_log
     assert "'outputs': '***'" in debug_log
-    assert _DEBUG_INPUT not in debug_log
-    assert _DEBUG_OUTPUT not in debug_log
 
 
-@pytest.mark.parametrize("node_detail", [False, True], ids=["task", "node"])
+@pytest.mark.parametrize("method", ["get_task", "get_job", "get_node"])
+@pytest.mark.parametrize("debug_enabled", [True, False], ids=["debug", "info"])
 def test_sync_studio_debug_logs_hide_material_values(
     monkeypatch: pytest.MonkeyPatch,
     studio_debug_logs: pytest.LogCaptureFixture,
-    node_detail: bool,
+    method: str,
+    debug_enabled: bool,
 ) -> None:
     client = StudioClient(api_key="test-key", base_url="https://studio.example/api/v1")
     monkeypatch.setattr(client, "_tokens", None)
+    node_detail = method == "get_node"
     response = Mock(ok=True, status_code=200, headers={}, content=b"{}")
     response.json.return_value = _debug_response(node_detail)
     request = Mock(return_value=response)
     monkeypatch.setattr(client.session, "request", request)
 
-    if node_detail:
-        node = client.get_node(17, "007").node
-    else:
-        task = client.get_task("17")
-        assert task.nodes is not None
-        node = task.nodes[0]
+    level = logging.DEBUG if debug_enabled else logging.INFO
+    with studio_debug_logs.at_level(level, logger="pyromind_sdk"):
+        if node_detail:
+            node = client.get_node(17, "007").node
+        else:
+            task = getattr(client, method)("17")
+            assert task.nodes is not None
+            node = task.nodes[0]
+
+    assert response.json.call_count == (2 if debug_enabled else 1)
 
     path = "/studio/tasks/17/nodes" if node_detail else "/studio/tasks/17"
     request.assert_called_once()
     assert request.call_args.kwargs["url"] == f"https://studio.example/api/v1{path}"
     assert "response_log_filter" not in request.call_args.kwargs
-    _assert_safe_result_logs(node, studio_debug_logs, path)
+    _assert_safe_result_logs(node, studio_debug_logs, path, debug_enabled=debug_enabled)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("node_detail", [False, True], ids=["task", "node"])
+@pytest.mark.parametrize("method", ["get_task", "get_job", "get_node"])
+@pytest.mark.parametrize("debug_enabled", [True, False], ids=["debug", "info"])
 async def test_async_studio_debug_logs_hide_material_values(
     monkeypatch: pytest.MonkeyPatch,
     studio_debug_logs: pytest.LogCaptureFixture,
-    node_detail: bool,
+    method: str,
+    debug_enabled: bool,
 ) -> None:
     client = AsyncStudioClient(
         api_key="test-key", base_url="https://studio.example/api/v1"
     )
     monkeypatch.setattr(client, "_tokens", None)
+    node_detail = method == "get_node"
     response = Mock(ok=True, status=200, headers={}, content=b"{}")
     response.json = AsyncMock(return_value=_debug_response(node_detail))
     context = MagicMock()
@@ -297,18 +319,22 @@ async def test_async_studio_debug_logs_hide_material_values(
     request = Mock(return_value=context)
     monkeypatch.setattr(client, "_get_session", AsyncMock(return_value=Mock(request=request)))
 
-    if node_detail:
-        node = (await client.get_node(17, "007")).node
-    else:
-        task = await client.get_task("17")
-        assert task.nodes is not None
-        node = task.nodes[0]
+    level = logging.DEBUG if debug_enabled else logging.INFO
+    with studio_debug_logs.at_level(level, logger="pyromind_sdk"):
+        if node_detail:
+            node = (await client.get_node(17, "007")).node
+        else:
+            task = await getattr(client, method)("17")
+            assert task.nodes is not None
+            node = task.nodes[0]
+
+    assert response.json.await_count == (2 if debug_enabled else 1)
 
     path = "/studio/tasks/17/nodes" if node_detail else "/studio/tasks/17"
     request.assert_called_once()
     assert request.call_args.kwargs["url"] == f"https://studio.example/api/v1{path}"
     assert "response_log_filter" not in request.call_args.kwargs
-    _assert_safe_result_logs(node, studio_debug_logs, path)
+    _assert_safe_result_logs(node, studio_debug_logs, path, debug_enabled=debug_enabled)
 
 
 def test_sync_list_tasks_by_out_id_reads_typed_page() -> None:

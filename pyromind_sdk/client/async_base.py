@@ -621,16 +621,17 @@ class PyroMindAsyncClient:
                     **kwargs
                 ) as response:
                     # Log response
-                    logger.debug(f"[RESPONSE] {request_context} - Status: {response.status}")
-                    try:
-                        if response.content:
-                            resp_json = await response.json()
-                            if response_log_filter is not None:
-                                resp_json = response_log_filter(resp_json)
-                            safe_resp = redact(resp_json)
-                            logger.debug(f"[RESPONSE] body: {safe_resp}")
-                    except Exception:
-                        logger.debug(f"[RESPONSE] body: <non-JSON content>")
+                    if logger.isEnabledFor(logging.DEBUG):
+                        logger.debug(f"[RESPONSE] {request_context} - Status: {response.status}")
+                        try:
+                            if response.content:
+                                resp_json = await response.json()
+                                if response_log_filter is not None:
+                                    resp_json = response_log_filter(resp_json)
+                                safe_resp = redact(resp_json)
+                                logger.debug(f"[RESPONSE] body: {safe_resp}")
+                        except Exception:
+                            logger.debug(f"[RESPONSE] body: <non-JSON content>")
 
                     # Handle non-2xx responses
                     if not response.ok:

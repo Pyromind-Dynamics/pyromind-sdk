@@ -91,8 +91,10 @@ class AsyncStudioClient(PyroMindAsyncClient):
             raise PyroMindAsyncAPIError(message, response=response)
         return self._extract_data(response)
 
-    async def _get_task(self, task_id: str, **request_options: Any) -> TrainingTaskResponse:
-        response = await self.get(f"/studio/tasks/{task_id}", **request_options)
+    async def _get_task(self, task_id: str) -> TrainingTaskResponse:
+        response = await self.get(
+            f"/studio/tasks/{task_id}", response_log_filter=studio_result_log_body
+        )
         return TrainingTaskResponse(**self._extract_result_data(response))
 
     async def get_job(self, task_id: str) -> TrainingTaskResponse:
@@ -117,7 +119,7 @@ class AsyncStudioClient(PyroMindAsyncClient):
         Returns:
             TrainingTaskResponse object
         """
-        return await self._get_task(task_id, response_log_filter=studio_result_log_body)
+        return await self._get_task(task_id)
 
     async def delete(self, task_id: str, force: bool = False) -> None:
         """

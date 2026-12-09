@@ -98,8 +98,10 @@ class StudioClient(PyroMindClient):
             raise PyroMindAPIError(message, response=response)
         return self._extract_data(response)
 
-    def _get_task(self, task_id: str, **request_options: Any) -> TrainingTaskResponse:
-        response = self.get(f"/studio/tasks/{task_id}", **request_options)
+    def _get_task(self, task_id: str) -> TrainingTaskResponse:
+        response = self.get(
+            f"/studio/tasks/{task_id}", response_log_filter=studio_result_log_body
+        )
         return TrainingTaskResponse(**self._extract_result_data(response))
 
     def get_job(self, task_id: str) -> TrainingTaskResponse:
@@ -124,7 +126,7 @@ class StudioClient(PyroMindClient):
         Returns:
             TrainingTaskResponse object
         """
-        return self._get_task(task_id, response_log_filter=studio_result_log_body)
+        return self._get_task(task_id)
     
     def delete(self, task_id: str, force: bool = False) -> None:
         """
