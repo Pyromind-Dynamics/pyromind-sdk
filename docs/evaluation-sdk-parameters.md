@@ -1,5 +1,7 @@
 # 自定义渲染模板（custom_html）SDK 参数枚举
 
+> `script_content`、`html_template`、`sample_data` 在创建/更新时既可传全文，也可传已有存储路径；服务端会把内联内容转存到用户存储，数据库只保存路径。通过 `get_job` 读回时，这些字段是**存储路径**（历史任务可能是内联内容）；需要原文时用 `StorageClient.download_file` 按路径取回。
+
 适用范围：`display_type` 固定为 `"custom_html"`，即控制台的“自定义渲染模板”；只覆盖**启动推理服务**和**调用已有推理服务**两种执行方式。
 
 ## 1. 默认值与固定值

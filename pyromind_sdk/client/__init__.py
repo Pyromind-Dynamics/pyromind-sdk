@@ -15,6 +15,7 @@ from .evaluation import (
     AsyncEvaluationClient,
     EvaluationAsset,
     EvaluationClient,
+    EvaluationJobCreateRequest,
     EvaluationRunTimeout,
 )
 from .profile import ProfileClient
@@ -66,6 +67,7 @@ __all__ = [
     "StorageClient",
     "EchoMindClient",
     "EvaluationClient",
+    "EvaluationJobCreateRequest",
     "EvaluationRunTimeout",
     "EvaluationAsset",
     "ProfileClient",

@@ -14,11 +14,12 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Optional, Union
+from typing import Any, Dict, Literal, Mapping, Optional, Union
 from urllib.parse import unquote
 
 import aiohttp
 import requests
+from pydantic import BaseModel, Field
 
 from .async_base import PyroMindAsyncAPIError, PyroMindAsyncClient
 from .base import PyroMindAPIError, PyroMindClient
@@ -43,6 +44,43 @@ class EvaluationRunTimeout(TimeoutError):
         super().__init__(
             f"Evaluation run {run_id} is still {status} after {timeout:g} seconds"
         )
+
+
+class EvaluationJobCreateRequest(BaseModel):
+    """Fixed body for ``POST /evaluations/jobs``.
+
+    ``create_job`` also accepts a dict with these fields and converts it to
+    this model. Only fields the caller sets are sent.
+    """
+
+    name: str = Field(min_length=1, max_length=128)
+    out_id: Optional[str] = Field(default=None, max_length=128)
+    sample_data: Optional[str] = None
+    display_type: str = "multi_turn"
+    html_template_name: Optional[str] = Field(default=None, max_length=255)
+    html_template: Optional[str] = None
+    script_source: Literal["builtin", "custom"] = "builtin"
+    script_id: Optional[str] = None
+    script_name: Optional[str] = None
+    script_content: Optional[str] = None
+    workflow_name: Optional[str] = Field(default=None, max_length=255)
+    extra_params: Dict[str, Any] = Field(default_factory=dict)
+    input_bindings: Dict[str, str] = Field(default_factory=dict)
+    atif_output_path: Optional[str] = None
+    output_path_mode: Optional[Literal["auto", "specified", "custom"]] = None
+
+
+def _create_job_body(payload: Any) -> JsonDict:
+    if not isinstance(payload, EvaluationJobCreateRequest):
+        if not isinstance(payload, Mapping):
+            raise TypeError(
+                "Evaluation job payload must be an EvaluationJobCreateRequest or a dict"
+            )
+        payload = EvaluationJobCreateRequest.model_validate(dict(payload))
+    body = payload.model_dump(exclude_unset=True)
+    if not isinstance(body, dict):
+        raise TypeError("Evaluation job payload must be a dict")
+    return body
 
 
 @dataclass(frozen=True)
@@ -228,23 +266,24 @@ class EvaluationClient(PyroMindClient):
             ),
         ))
 
-    def create_job(self, payload: Payload) -> JsonDict:
+    def create_job(self, payload: EvaluationJobCreateRequest) -> JsonDict:
         """POST /evaluations/jobs
 
-        ``payload`` is the ``EvaluationJobCreateRequest`` body: ``name``,
-        ``display_type``, ``sample_data``, ``script_source``, ``script_id`` or
-        ``script_content``, ``extra_params``, optional ``output_path_mode``,
-        and the custom HTML fields. ``output_path_mode`` may also stay inside
+        ``payload`` is an ``EvaluationJobCreateRequest``. A dict with the same
+        fields is accepted and converted to that model. Only fields the caller
+        sets are sent. ``output_path_mode`` may also stay inside
         ``extra_params``; a top-level value wins.
         The returned job contains the server-assigned ``id``.
         """
-        return self._data(self.post("/evaluations/jobs", json_data=_json_body(payload)))
+        return self._data(self.post("/evaluations/jobs", json_data=_create_job_body(payload)))
 
     def get_job(self, job_id: int) -> JsonDict:
         """GET /evaluations/jobs/{job_id}
 
-        Returns the job, including ``script_content`` and ``html_template``.
-        A stored API key is returned blank.
+        Returns the job. ``script_content`` and ``html_template`` are storage
+        paths (inline text only for legacy jobs; the server converts inline
+        input to a stored file on create/update). A stored API key is returned
+        blank.
         """
         job_id = _resource_id(job_id, "job_id")
         return self._data(self.get(f"/evaluations/jobs/{job_id}"))
@@ -481,15 +520,16 @@ class AsyncEvaluationClient(PyroMindAsyncClient):
             ),
         ))
 
-    async def create_job(self, payload: Payload) -> JsonDict:
+    async def create_job(self, payload: EvaluationJobCreateRequest) -> JsonDict:
         """POST /evaluations/jobs
 
         Non-idempotent: the request is never retried, so a transient gateway
-        error cannot create a second job.
+        error cannot create a second job. A dict with the
+        ``EvaluationJobCreateRequest`` fields is accepted.
         """
         return self._data(await self.post(
             "/evaluations/jobs",
-            json_data=_json_body(payload),
+            json_data=_create_job_body(payload),
             retry=False,
         ))
 

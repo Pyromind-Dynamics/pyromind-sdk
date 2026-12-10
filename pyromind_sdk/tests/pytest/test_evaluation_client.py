@@ -13,6 +13,7 @@ from pyromind_sdk.client.base import PyroMindAPIError
 from pyromind_sdk.client.evaluation import (
     AsyncEvaluationClient,
     EvaluationAsset,
+    EvaluationJobCreateRequest,
     EvaluationClient,
     EvaluationRunTimeout,
 )
@@ -258,25 +259,22 @@ def test_create_job_forwards_the_caller_payload(async_mode):
 
 
 @pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
-def test_create_job_uses_model_dump_and_rejects_a_non_dict(async_mode):
-    class Body:
-        def model_dump(self, exclude_unset=False):
-            assert exclude_unset is True
-            return {"name": "only-set", "script_name": None}
-
+def test_create_job_sends_only_fields_set_on_the_request(async_mode):
     client, calls = _client(async_mode, _ok({"id": 1}))
-    _call(client.create_job(Body()))
+    request = EvaluationJobCreateRequest(name="only-set", script_name=None)
+
+    _call(client.create_job(request))
+
     assert calls[0]["json"] == {"name": "only-set", "script_name": None}
+    assert "display_type" not in calls[0]["json"]
+    assert "write_mode" not in calls[0]["json"]
 
-    class BadBody:
-        def model_dump(self, exclude_unset=False):
-            return ["not", "a", "dict"]
+    _call(client.create_job({"name": "from-dict", "write_mode": "append", "output_path": "/tmp/out"}))
+    assert calls[1]["json"] == {"name": "from-dict"}
 
-    with pytest.raises(TypeError, match="dict"):
-        _call(client.create_job(BadBody()))
     with pytest.raises(TypeError, match="dict"):
         _call(client.create_job("name"))
-    assert len(calls) == 1
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])

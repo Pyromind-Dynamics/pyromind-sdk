@@ -35,7 +35,7 @@ client = PyroMindAPIClient(api_key="你的 API Key", cluster="目标集群")
 | `list_workflow_nodes(workflow_name)` | `GET /workflow/workflow_nodes` | `items`，每项 `{value, label}`；只列可执行节点 |
 | `list_jobs(out_id=None, search_key=None, page_number=1, page_size=20)` | `GET /evaluations/jobs` | `items`、`total`、`page_number`、`page_size`；每项带 `latest_run`、`run_count`，不含脚本和 HTML 正文；`page_size` 最大 100 |
 | `create_job(payload)` | `POST /evaluations/jobs` | 任务，含服务端分配的 `id` |
-| `get_job(job_id)` | `GET /evaluations/jobs/{job_id}` | 任务全文，含 `script_content`、`html_template`；已保存过 `api_key` 时返回空字符串 |
+| `get_job(job_id)` | `GET /evaluations/jobs/{job_id}` | 任务全文；`script_content`、`html_template` 返回存储路径（历史任务可能仍是内联全文）；已保存过 `api_key` 时返回空字符串 |
 | `update_job(job_id, payload)` | `PUT /evaluations/jobs/{job_id}` | 更新后的任务；顶层字段只传要改的，`extra_params` 传了就整体替换，但没传或传空 `api_key` 时会保留已保存的密钥 |
 | `delete_job(job_id, force=False)` | `DELETE /evaluations/jobs/{job_id}` | `{"deleted": true}`；仍有活动运行且 `force` 为假时 `error_code="409"` |
 | `create_run(job_id)` | `POST /evaluations/jobs/{job_id}/runs` | 新运行；普通评测请求立即返回、`live` 通常为真；仅回放任务直接返回已完成记录 |
@@ -94,23 +94,23 @@ with PyroMindAPIClient(api_key="你的 API Key", cluster="目标集群") as clie
 
 `create_job` 的字典就是服务端的 `EvaluationJobCreateRequest`。
 
-`script_content`、`html_template` 的值是**文件全文**，不是本地路径，也不是存储路径：本机文件用 `Path("score.py").read_text(encoding="utf-8")` 读成字符串；文件已在对象存储时，先用 `StorageClient.download_file` 取出字节并解码，再放进同一个参数。
+`script_content`、`html_template` 在**创建/更新时传文件全文**，不是本地路径：本机文件用 `Path("score.py").read_text(encoding="utf-8")` 读成字符串；文件已在对象存储时，先用 `StorageClient.download_file` 取出字节并解码，再放进同一个参数。服务端会把内联内容转存到用户存储，数据库只保存路径，因此 `get_job` 返回的是**存储路径**；需要原文时用 `StorageClient.download_file` 按该路径取回（它接收对象键；若路径以 `/workspace/` 或 `workspace/` 开头，先去掉前缀）。历史任务的这两个字段可能仍是内联全文。修改已有任务的脚本/模板时，先下载原文、改完再以全文提交 `update_job`；直接修改 `get_job` 返回的路径字符串不会改到源码。
 
 | 字段 | 说明 |
 |---|---|
 | `name` | 必填，1–128 字符 |
 | `out_id` | 可选，用来筛选任务（≤128 字符）。请求里的 `project_id` 会被忽略 |
 | `display_type` | 接口接受 7 种之一，默认 `multi_turn`；控制台只新建 `multi_turn` 或 `custom_html`（另有自定义工作流入口），PCB、Web Agent 用 `custom_html`。普通入口的 `workflow_name` 会写成 `builtin/{display_type}`，所以展示类型同时决定结果页和内置工作流；自定义工作流例外。别名由服务端归一 |
-| `sample_data` | 一个字符串。去掉前导空白后以 `{`/`[` 开头时按 JSON/JSONL 解析，否则当作用户存储路径，运行时改写成 Pod 内路径。内联内容存在 MySQL `TEXT` 字段里，样本较大时先上传存储，这里只填路径 |
+| `sample_data` | 一个字符串。去掉前导空白后以 `{`/`[` 开头时按 JSON/JSONL 解析并转存到用户存储，否则当作已有存储路径；数据库只保存路径，运行时改写成 Pod 内路径。`get_job` 返回路径；历史任务可能仍是内联内容 |
 | `script_source` | `builtin`（默认）或 `custom` |
 | `script_id` | 内置脚本编号：`local_chat`、`external_chat`、`atif_replay`。不传时内置脚本按 `local_chat` 保存。自定义脚本传 `null`。控制台按用户选择的推理策略发送这三个编号 |
-| `script_name` / `script_content` | 自定义脚本全文必填（≤1 MB）。文件名可选，有值时必须是纯 `.py`/`.sh`；不传或传空则保存为空，编辑时文件名回显为空 |
+| `script_name` / `script_content` | 自定义脚本必填。`script_content` 传脚本全文（≤1 MB），服务端转存后数据库保存路径；也可直接传已有存储路径。`script_name` 可选，有值时必须是纯 `.py`/`.sh`；传全文时服务端会生成文件名，传路径且不传文件名时编辑回显为空 |
 | `workflow_name` | 留空使用 `builtin/{display_type}`；自定义工作流必须是当前用户存储里的 Xyflow JSON |
 | `extra_params` | 对象，不是 JSON 字符串。放模型参数、`output_node_id`、`_workflow_group_values`、`_script_bindings` 等。仍可放 `output_path_mode`，请求没单独传该字段时使用这里的值 |
 | `input_bindings` | 把参数名绑定到工作流节点编号；内置工作流可以不传。控制台表单不提供，只能通过 SDK/API 传 |
 | `atif_output_path` | `custom` 时是轨迹文件。`specified` 不带 `.json`/`.jsonl` 时是结果目录，否则只取文件名。`auto` 忽略。见 5.5 节 |
 | `output_path_mode` | 可选，`auto` / `specified` / `custom`。单独字段优先；不传、传空或传 `null` 时仍读取 `extra_params.output_path_mode`。保存后写回 `extra_params`，运行时从那里读取。查询结果也会带上这个字段 |
-| `html_template_name` / `html_template` | `custom_html` 必须提供模板全文（≤2 MB）。文件名可选；有值时必须是纯 `.html`/`.htm`。不传或传空则保存为空，编辑时文件名回显为空。自定义工作流上传 HTML 后按 `custom_html` 保存 |
+| `html_template_name` / `html_template` | `custom_html` 必须提供模板内容（≤2 MB）。`html_template` 可传完整 HTML 全文（服务端转存为路径），也可直接传已有存储路径。`html_template_name` 可选，有值时必须是纯 `.html`/`.htm`；传全文时服务端会生成文件名。自定义工作流上传 HTML 后按 `custom_html` 保存 |
 
 `custom_html` 必须提供 `html_template`。`html_template_name` 可以不传。其它展示类型不保存 HTML。
 
@@ -186,7 +186,7 @@ with PyroMindAPIClient(api_key="你的 API Key", cluster="目标集群") as clie
 | 配置字段 | 内容 |
 |---|---|
 | `job_id` | 恒为 `null`，预留给运行器 |
-| `sample_data` | 样本字符串，或改写后的 Pod 内路径 |
+| `sample_data` | 样本的 Pod 内路径（新任务）；历史任务可能仍是内联字符串 |
 | `openai_endpoint` | 外部模式是保存的地址；本地模式在保存时为空，运行时由推理节点写入 |
 | `display_type` | 任务的展示类型 |
 | `extra_params` | 任务参数；不含 `api_key`、`output_path_mode`、`output_node_id`、`_script_bindings` |
