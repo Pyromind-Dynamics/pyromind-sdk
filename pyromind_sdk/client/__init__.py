@@ -15,6 +15,7 @@ from .profile import ProfileClient
 from .storage_api import FileShareResource, StorageAPIClient
 from .client import PyroMindAPIClient
 from .workflow import (
+    decode_workflow_event,
     validate_workflow,
     ValidationError
 )
@@ -46,6 +47,9 @@ from .models import (
     ListQuery,
     SandboxPage,
     SandboxExecStreamChunk,
+    TrainingTaskNodeResponse,
+    TrainingTaskPage,
+    TrainingTaskSummary,
 )
 
 __all__ = [
@@ -62,6 +66,7 @@ __all__ = [
     "StorageAPIClient",
     "FileShareResource",
     "PyroMindAPIClient",
+    "decode_workflow_event",
     "validate_workflow",
     "ValidationError",
     # Async clients
@@ -92,4 +97,7 @@ __all__ = [
     "FileShareDeleteResponse",
     "ListQuery",
     "SandboxExecStreamChunk",
+    "TrainingTaskNodeResponse",
+    "TrainingTaskPage",
+    "TrainingTaskSummary",
 ]

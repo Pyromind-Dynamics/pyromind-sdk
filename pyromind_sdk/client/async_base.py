@@ -10,7 +10,7 @@ import logging
 from contextlib import asynccontextmanager
 import asyncio
 import aiohttp
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Callable
 
 from .base import append_trace_id, extract_trace_id
 from ..common.utils import api_base_url_for_cluster
@@ -556,6 +556,8 @@ class PyroMindAsyncClient:
         params: Optional[Dict[str, Any]] = None,
         json_data: Optional[Dict[str, Any]] = None,
         retry: bool = True,
+        *,
+        response_log_filter: Optional[Callable[[Any], Any]] = None,
         **kwargs
     ) -> Dict[str, Any]:
         """
@@ -568,6 +570,7 @@ class PyroMindAsyncClient:
             json_data: JSON request body
             retry: Whether transient transport failures may be retried. This
                 must be False for non-idempotent create-style operations.
+            response_log_filter: Optional projection of the response for DEBUG logs.
             **kwargs: Additional arguments to pass to aiohttp
 
         Returns:
@@ -618,14 +621,17 @@ class PyroMindAsyncClient:
                     **kwargs
                 ) as response:
                     # Log response
-                    logger.debug(f"[RESPONSE] {request_context} - Status: {response.status}")
-                    try:
-                        if response.content:
-                            resp_json = await response.json()
-                            safe_resp = redact(resp_json)
-                            logger.debug(f"[RESPONSE] body: {safe_resp}")
-                    except Exception:
-                        logger.debug(f"[RESPONSE] body: <non-JSON content>")
+                    if logger.isEnabledFor(logging.DEBUG):
+                        logger.debug(f"[RESPONSE] {request_context} - Status: {response.status}")
+                        try:
+                            if response.content:
+                                resp_json = await response.json()
+                                if response_log_filter is not None:
+                                    resp_json = response_log_filter(resp_json)
+                                safe_resp = redact(resp_json)
+                                logger.debug(f"[RESPONSE] body: {safe_resp}")
+                        except Exception:
+                            logger.debug(f"[RESPONSE] body: <non-JSON content>")
 
                     # Handle non-2xx responses
                     if not response.ok:

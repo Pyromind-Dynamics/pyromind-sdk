@@ -12,6 +12,7 @@ This module provides tools for working with workflows:
 from .dsl_converter import DslConverter
 
 from .dsl_formatter import DslFormatter
+from .event import decode_workflow_event
 
 from .dsl_validator import (
     DslValidator,
@@ -53,6 +54,7 @@ __all__ = [
     "DslValidationError",
     "DslFormatError",
     "DslCycleError",
+    "decode_workflow_event",
     # Converter
     "WorkflowLiteConverter",
     "WorkflowMapper",
