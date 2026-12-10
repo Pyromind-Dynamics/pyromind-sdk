@@ -190,6 +190,36 @@ def test_sync_get_node_queries_public_node_code_and_parses_detail() -> None:
     )
 
 
+@pytest.mark.parametrize("placeholder", ["", "-"])
+def test_studio_task_and_node_queries_accept_placeholder_timestamps(placeholder: str) -> None:
+    client = StudioClient(api_key="test-key")
+    node = {**_NODE, "started_at": placeholder, "finished_at": placeholder}
+    task = {
+        **_TASK,
+        "completed_at": placeholder,
+        "finished_at": placeholder,
+        "nodes": [{**_LEGACY_NODE, **node, "node_code": "007", "start_at": _NODE["started_at"]}],
+    }
+    client.get = Mock(
+        side_effect=[
+            {"success": True, "data": task},
+            {"success": True, "data": {"node_code": "007", "node": node}},
+        ]
+    )
+
+    result = client.get_task("17")
+    detail = client.get_node("17", node_code="007")
+
+    assert result.finished_at is None
+    assert result.completed_at is None
+    assert result.nodes is not None
+    assert result.nodes[0].start_at.isoformat() == "2026-12-02T06:09:00+00:00"
+    for node_result in (result.nodes[0], detail.node):
+        assert node_result.started_at is None
+        assert node_result.finished_at is None
+        assert node_result.outputs is not None
+
+
 def test_sync_get_task_and_node_keep_legacy_error_objects_and_sizes() -> None:
     client = StudioClient(api_key="test-key")
     legacy_node = {

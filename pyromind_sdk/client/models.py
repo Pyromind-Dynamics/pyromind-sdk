@@ -945,6 +945,28 @@ class TrainingTaskNodeParameter(BaseModel):
     size_bytes: Optional[int] = None
 
 
+def _parse_studio_datetime(value: Any) -> Optional[datetime]:
+    """Parse Studio timestamps and treat invalid values as absent."""
+    if isinstance(value, datetime):
+        return value
+    if not isinstance(value, str):
+        return None
+
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        for date_format in (
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S.%f",
+        ):
+            try:
+                return datetime.strptime(value, date_format)
+            except ValueError:
+                continue
+    return None
+
+
 class TrainingTaskNodeResult(BaseModel):
     """Persisted node result shared by task detail and single-node queries."""
 
@@ -956,6 +978,11 @@ class TrainingTaskNodeResult(BaseModel):
     outputs: Optional[List[TrainingTaskNodeParameter]] = None
     error: Optional[_TrainingTaskResultErrorValue] = None
     feature: Optional[Dict[str, Any]] = None
+
+    @field_validator("started_at", "finished_at", mode="before")
+    @classmethod
+    def parse_result_datetime(cls, value: Any) -> Optional[datetime]:
+        return _parse_studio_datetime(value)
 
 
 class TrainingTaskNodeResponse(BaseModel):
@@ -1142,30 +1169,8 @@ class TrainingTaskNodeInfo(TrainingTaskNodeResult):
     
     @field_validator('start_at', 'end_at', mode='before')
     @classmethod
-    def parse_datetime(cls, v):
-        """Parse datetime from string if needed"""
-        if v is None:
-            return None
-        if isinstance(v, datetime):
-            return v
-        if isinstance(v, str):
-            try:
-                # Try ISO format first (most common)
-                return datetime.fromisoformat(v.replace('Z', '+00:00'))
-            except (ValueError, AttributeError):
-                try:
-                    # Try common datetime formats
-                    from datetime import datetime as dt
-                    # Try various formats
-                    for fmt in ['%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S', '%Y-%m-%dT%H:%M:%S.%f']:
-                        try:
-                            return dt.strptime(v, fmt)
-                        except ValueError:
-                            continue
-                    return None
-                except (ValueError, TypeError):
-                    return None
-        return None
+    def parse_datetime(cls, value: Any) -> Optional[datetime]:
+        return _parse_studio_datetime(value)
     
 
 
@@ -1200,32 +1205,13 @@ class TrainingTaskResponse(BaseModel):
     finished_at: Optional[datetime] = None
     error: Optional[_TrainingTaskResultErrorValue] = None
     
-    @field_validator('created_at', 'started_at', 'completed_at', 'expires_at', mode='before')
+    @field_validator(
+        "created_at", "started_at", "completed_at", "expires_at", "finished_at",
+        mode="before",
+    )
     @classmethod
-    def parse_datetime(cls, v):
-        """Parse datetime from string if needed"""
-        if v is None:
-            return None
-        if isinstance(v, datetime):
-            return v
-        if isinstance(v, str):
-            try:
-                # Try ISO format first (most common)
-                return datetime.fromisoformat(v.replace('Z', '+00:00'))
-            except (ValueError, AttributeError):
-                try:
-                    # Try common datetime formats
-                    from datetime import datetime as dt
-                    # Try various formats
-                    for fmt in ['%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S', '%Y-%m-%dT%H:%M:%S.%f']:
-                        try:
-                            return dt.strptime(v, fmt)
-                        except ValueError:
-                            continue
-                    return None
-                except (ValueError, TypeError):
-                    return None
-        return None
+    def parse_datetime(cls, value: Any) -> Optional[datetime]:
+        return _parse_studio_datetime(value)
 
 
 class TrainingTaskSummary(BaseModel):
