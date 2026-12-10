@@ -82,8 +82,15 @@ class AsyncStudioClient(PyroMindAsyncClient):
         return TrainingTaskCreateResponse(**data)
 
     def _format_400_error(self, response: Any, error_data: Dict[str, Any]) -> str:
-        message = studio_result_error(error_data.get("detail"))
-        return message or super()._format_400_error(response, error_data)
+        detail = error_data.get("detail")
+        message = studio_result_error(detail)
+        if message is not None:
+            return message
+        if isinstance(detail, str) and detail.strip():
+            error = error_data.get("error")
+            if not isinstance(error, dict) or not (error.get("code") or error.get("message")):
+                return detail.strip()
+        return super()._format_400_error(response, error_data)
 
     def _extract_result_data(self, response: dict) -> Any:
         message = studio_result_error(response)

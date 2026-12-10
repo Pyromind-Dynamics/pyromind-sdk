@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import sys
 import zlib
 from typing import Any, Dict, Mapping, Optional, Tuple, Type, Union
@@ -16,14 +17,25 @@ _NODE_RESULT_FIELDS = {"input": (list,), "outputs": (list,), "error": _ERROR_TYP
 _JSON_TYPE_NAMES: Dict[Type[Any], str] = {list: "array", dict: "object"}
 
 
-def _reject_json_constant(_constant: str) -> None:
+def _reject_non_finite_number(_number: str) -> None:
     raise ValueError("Non-finite numbers are not valid JSON")
+
+
+def _parse_finite_float(number: str) -> float:
+    value = float(number)
+    if not math.isfinite(value):
+        _reject_non_finite_number(number)
+    return value
 
 
 def _read_json(raw: Union[str, bytes], path: str) -> Any:
     try:
         text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-        return json.loads(text, parse_constant=_reject_json_constant)
+        return json.loads(
+            text,
+            parse_constant=_reject_non_finite_number,
+            parse_float=_parse_finite_float,
+        )
     except (ValueError, RecursionError):
         raise ValueError(f"{path}: expected valid UTF-8 JSON") from None
 
@@ -38,10 +50,10 @@ def _gzip_payload(value: Any, path: str) -> Optional[str]:
     if not isinstance(value, dict):
         return None
     encoding = value.get("encoding")
-    if encoding != _GZIP_BASE64 and value.keys() != {"encoding", "payload"}:
-        return None
     if encoding != _GZIP_BASE64:
-        raise ValueError(f"{path}.encoding: expected gzip+base64")
+        if "encoding" in value and "payload" in value:
+            raise ValueError(f"{path}.encoding: expected gzip+base64")
+        return None
     payload = value.get("payload")
     if not isinstance(payload, str) or not payload:
         raise ValueError(f"{path}.payload: expected a nonempty Base64 string")

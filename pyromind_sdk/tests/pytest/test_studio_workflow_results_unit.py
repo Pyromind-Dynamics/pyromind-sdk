@@ -489,6 +489,36 @@ async def test_async_result_preserves_nested_invalid_parameter_error() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_data", "message"),
+    [
+        ({"detail": " Unknown cluster: demo "}, "Unknown cluster: demo"),
+        (
+            {
+                "detail": "Fallback detail",
+                "error": {"code": "INVALID_PARAMETER", "message": "Invalid cursor"},
+            },
+            "INVALID_PARAMETER: Invalid cursor",
+        ),
+    ],
+    ids=["string-detail", "structured-error"],
+)
+async def test_async_result_formats_bad_request_detail(
+    error_data: dict, message: str
+) -> None:
+    client = AsyncStudioClient(api_key="test-key")
+    response = Mock(status=400, headers={"x-trace-id": "async-trace"})
+    response.json = AsyncMock(return_value=error_data)
+
+    with pytest.raises(PyroMindAsyncAPIError, match=message) as raised:
+        await client._handle_error_response(response, "GET /studio/tasks")
+
+    assert raised.value.status_code == 400
+    assert raised.value.response == error_data
+    assert raised.value.trace_id == "async-trace"
+
+
+@pytest.mark.asyncio
 async def test_async_get_node_preserves_api_exception() -> None:
     client = AsyncStudioClient(api_key="test-key")
     client.get = AsyncMock(

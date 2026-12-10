@@ -28,7 +28,8 @@ def test_decode_workflow_event_preserves_nodes_flags_and_unrelated_fields():
         {"name": "epochs", "value": 12, "truncated": False, "size_bytes": 2}
     ]
     output_values = [
-        {"name": "log", "value": "[Omit]", "truncated": True, "size_bytes": 4096}
+        {"name": "log", "value": "[Omit]", "truncated": True, "size_bytes": 4096},
+        {"name": "score", "value": 0.125, "truncated": False, "size_bytes": 5},
     ]
     error = {"message": "工作流失败", "payload": "错误上下文"}
     node_error = {"reason": "ProcessFailed", "event": {"exit_code": 1}}
@@ -156,6 +157,41 @@ def test_decode_workflow_event_reports_malformed_payload_path():
     }
 
     with pytest.raises(ValueError, match=r"data\.node\.outputs"):
+        decode_workflow_event(event)
+
+
+@pytest.mark.parametrize("extra_fields", [{}, {"size": 42}])
+def test_decode_workflow_event_rejects_unsupported_encoding(extra_fields):
+    event = {
+        "data": {
+            "error": {"encoding": "unsupported", "payload": "opaque", **extra_fields},
+        }
+    }
+
+    with pytest.raises(
+        ValueError, match=r"data\.error\.encoding: expected gzip\+base64"
+    ):
+        decode_workflow_event(event)
+
+
+@pytest.mark.parametrize("number", ["NaN", "1e400", "-1e400"])
+def test_decode_workflow_event_rejects_non_finite_numbers_in_json(number):
+    event = '{"data": {}, "metadata": {"score": ' + number + "}}"
+
+    with pytest.raises(ValueError, match="message: expected valid UTF-8 JSON"):
+        decode_workflow_event(event)
+
+
+def test_decode_workflow_event_rejects_float_overflow_in_compressed_json():
+    compressed = gzip.compress(b'[{"name":"score","value":1e400}]', mtime=0)
+    payload = base64.b64encode(compressed).decode("ascii")
+    event = {
+        "data": {"node": {"outputs": {"encoding": "gzip+base64", "payload": payload}}}
+    }
+
+    with pytest.raises(
+        ValueError, match=r"data\.node\.outputs: expected valid UTF-8 JSON"
+    ):
         decode_workflow_event(event)
 
 
