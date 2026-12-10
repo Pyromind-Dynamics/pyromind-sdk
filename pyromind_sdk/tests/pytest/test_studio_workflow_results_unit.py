@@ -1,5 +1,6 @@
 import logging
-from typing import Iterator
+from datetime import datetime, timezone
+from typing import Iterator, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
@@ -220,17 +221,37 @@ def test_studio_task_and_node_queries_accept_placeholder_timestamps(placeholder:
         assert node_result.outputs is not None
 
 
-def test_sync_get_task_and_node_keep_legacy_error_objects_and_sizes() -> None:
+@pytest.mark.parametrize(
+    ("occurred_at", "expected_occurred_at"),
+    [
+        ("", None),
+        ("-", None),
+        ("2026-12-02T06:10:00Z", datetime(2026, 12, 2, 6, 10, tzinfo=timezone.utc)),
+    ],
+    ids=["empty", "dash", "iso"],
+)
+def test_sync_get_task_and_node_keep_legacy_error_objects_and_sizes(
+    occurred_at: str, expected_occurred_at: Optional[datetime]
+) -> None:
     client = StudioClient(api_key="test-key")
     legacy_node = {
         **_NODE,
         "input": [{**_NODE["input"][0], "size_bytes": 1}],
         "outputs": [{**_NODE["outputs"][0], "size_bytes": 70_000}],
-        "error": {"code": "NODE_FAILED", "message": "Process failed", "exit_code": 1},
+        "error": {
+            "code": "NODE_FAILED",
+            "message": "Process failed",
+            "exit_code": 1,
+            "occurred_at": occurred_at,
+        },
     }
     legacy_task = {
         **_TASK,
-        "error": {"code": "WORKFLOW_FAILED", "message": "Execution failed"},
+        "error": {
+            "code": "WORKFLOW_FAILED",
+            "message": "Execution failed",
+            "occurred_at": occurred_at,
+        },
         "nodes": [{**_LEGACY_NODE, **legacy_node, "node_code": "007"}],
     }
     client.get = Mock(
@@ -243,10 +264,12 @@ def test_sync_get_task_and_node_keep_legacy_error_objects_and_sizes() -> None:
     task = client.get_task("17")
     assert isinstance(task.error, TrainingTaskResultError)
     assert task.error.code == "WORKFLOW_FAILED"
+    assert task.error.occurred_at == expected_occurred_at
     assert task.nodes is not None
     for node in (task.nodes[0], client.get_node(17, "007").node):
         assert isinstance(node.error, TrainingTaskResultError)
         assert node.error.exit_code == 1
+        assert node.error.occurred_at == expected_occurred_at
         assert node.input is not None and node.input[0].size_bytes == 1
         assert node.outputs is not None and node.outputs[0].size_bytes == 70_000
 

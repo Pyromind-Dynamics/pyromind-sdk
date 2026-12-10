@@ -912,6 +912,28 @@ class MoveNodeRequest(BaseModel):
     source_file_path: str = Field(..., description="New source file path")
 
 
+def _parse_studio_datetime(value: Any) -> Optional[datetime]:
+    """Parse Studio timestamps and treat invalid values as absent."""
+    if isinstance(value, datetime):
+        return value
+    if not isinstance(value, str):
+        return None
+
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        for date_format in (
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S.%f",
+        ):
+            try:
+                return datetime.strptime(value, date_format)
+            except ValueError:
+                continue
+    return None
+
+
 class TrainingTaskResultError(BaseModel):
     """Historical structured error from a workflow or one of its nodes."""
 
@@ -922,6 +944,11 @@ class TrainingTaskResultError(BaseModel):
     reason: Optional[str] = None
     exit_code: Optional[int] = None
     occurred_at: Optional[datetime] = None
+
+    @field_validator("occurred_at", mode="before")
+    @classmethod
+    def parse_occurred_at(cls, value: Any) -> Optional[datetime]:
+        return _parse_studio_datetime(value)
 
 
 class TrainingTaskResultErrorEntry(BaseModel):
@@ -943,28 +970,6 @@ class TrainingTaskNodeParameter(BaseModel):
     value: Any
     truncated: bool
     size_bytes: Optional[int] = None
-
-
-def _parse_studio_datetime(value: Any) -> Optional[datetime]:
-    """Parse Studio timestamps and treat invalid values as absent."""
-    if isinstance(value, datetime):
-        return value
-    if not isinstance(value, str):
-        return None
-
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        for date_format in (
-            "%Y-%m-%d %H:%M:%S",
-            "%Y-%m-%dT%H:%M:%S",
-            "%Y-%m-%dT%H:%M:%S.%f",
-        ):
-            try:
-                return datetime.strptime(value, date_format)
-            except ValueError:
-                continue
-    return None
 
 
 class TrainingTaskNodeResult(BaseModel):
@@ -1195,6 +1200,7 @@ class TrainingTaskResponse(BaseModel):
     created_at: Optional[Union[str, datetime]] = None
     started_at: Optional[Union[str, datetime]] = None
     completed_at: Optional[Union[str, datetime]] = None
+    finished_at: Optional[datetime] = None
     expires_at: Optional[Union[str, datetime]] = None
     error_message: Optional[str] = None
     user_id: Optional[str] = None
@@ -1202,11 +1208,10 @@ class TrainingTaskResponse(BaseModel):
     execution_mode: Optional[str] = None
     out_id: Optional[str] = None
     metadata: Optional[Dict[str, Any]] = None
-    finished_at: Optional[datetime] = None
     error: Optional[_TrainingTaskResultErrorValue] = None
     
     @field_validator(
-        "created_at", "started_at", "completed_at", "expires_at", "finished_at",
+        "created_at", "started_at", "completed_at", "finished_at", "expires_at",
         mode="before",
     )
     @classmethod
