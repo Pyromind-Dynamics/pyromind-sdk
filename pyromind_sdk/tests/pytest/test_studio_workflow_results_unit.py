@@ -10,7 +10,11 @@ from pyromind_sdk.client._studio_results import studio_result_log_body
 from pyromind_sdk.client.async_base import PyroMindAsyncAPIError
 from pyromind_sdk.client.async_studio import AsyncStudioClient
 from pyromind_sdk.client.base import PyroMindAPIError
-from pyromind_sdk.client.models import TrainingTaskNodeResult, TrainingTaskResponse
+from pyromind_sdk.client.models import (
+    TrainingTaskNodeResult,
+    TrainingTaskResponse,
+    TrainingTaskResultError,
+)
 from pyromind_sdk.client.studio import StudioClient
 
 _NODE = {
@@ -18,11 +22,9 @@ _NODE = {
     "status": "Failed",
     "started_at": "2026-12-02T06:09:00Z",
     "finished_at": "2026-12-02T06:10:00Z",
-    "input": [{"name": "epochs", "value": 5, "truncated": False, "size_bytes": 1}],
-    "outputs": [
-        {"name": "report", "value": "[Omit]", "truncated": True, "size_bytes": 70000}
-    ],
-    "error": {"code": "NODE_FAILED", "message": "Process failed", "exit_code": 1},
+    "input": [{"name": "epochs", "value": 5, "truncated": False}],
+    "outputs": [{"name": "report", "value": "[Omit]", "truncated": True}],
+    "error": [{"message": "Process failed", "truncated": False}],
     "feature": {"wandb_url": "https://wandb.ai/run/7", "annotation": {"retry": False}},
 }
 _LEGACY_NODE = {
@@ -48,7 +50,7 @@ _TASK = {
     "workflow_name": "training-argo",
     "execution_mode": "workflow",
     "finished_at": _NODE["finished_at"],
-    "error": {"code": "WORKFLOW_FAILED", "message": "Execution failed"},
+    "error": [{"message": "Execution failed", "truncated": False}],
     "nodes": [{**_LEGACY_NODE, **_NODE, "node_code": "007"}],
 }
 
@@ -61,6 +63,19 @@ def _task_response(legacy: bool) -> dict:
         "metadata": {"request_id": "request-id"},
         "data": _LEGACY_TASK if legacy else _TASK,
     }
+
+
+def _assert_node_result(node: TrainingTaskNodeResult) -> None:
+    assert node.finished_at is not None
+    assert node.input is not None
+    inputs = [item.model_dump(exclude_unset=True) for item in node.input]
+    assert inputs == _NODE["input"]
+    assert node.outputs is not None
+    outputs = [item.model_dump(exclude_unset=True) for item in node.outputs]
+    assert outputs == _NODE["outputs"]
+    assert isinstance(node.error, list)
+    assert [error.model_dump() for error in node.error] == _NODE["error"]
+    assert node.feature == _NODE["feature"]
 
 
 def _assert_task_result(task: TrainingTaskResponse, legacy: bool) -> None:
@@ -91,14 +106,10 @@ def _assert_task_result(task: TrainingTaskResponse, legacy: bool) -> None:
     assert task.workflow_name == "training-argo"
     assert task.execution_mode == "workflow"
     assert task.finished_at == task.completed_at
-    assert task.error is not None and task.error.code == "WORKFLOW_FAILED"
+    assert isinstance(task.error, list)
+    assert [error.model_dump() for error in task.error] == _TASK["error"]
     assert node.node_code == "007"
-    assert node.finished_at is not None
-    assert node.input is not None and node.input[0].value == 5
-    assert node.outputs is not None
-    assert node.outputs[0].model_dump() == _NODE["outputs"][0]
-    assert node.error is not None and node.error.exit_code == 1
-    assert node.feature == _NODE["feature"]
+    _assert_node_result(node)
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -171,8 +182,7 @@ def test_sync_get_node_queries_public_node_code_and_parses_detail() -> None:
     assert isinstance(result, ClientNodeResponse)
     assert result.node_code == "007"
     assert "node_id" not in result.node.model_dump()
-    assert result.node.outputs is not None
-    assert result.node.outputs[0].model_dump() == _NODE["outputs"][0]
+    _assert_node_result(result.node)
     client.get.assert_called_once_with(
         "/studio/tasks/17/nodes",
         params={"node_code": "007"},
@@ -180,10 +190,42 @@ def test_sync_get_node_queries_public_node_code_and_parses_detail() -> None:
     )
 
 
+def test_sync_get_task_and_node_keep_legacy_error_objects_and_sizes() -> None:
+    client = StudioClient(api_key="test-key")
+    legacy_node = {
+        **_NODE,
+        "input": [{**_NODE["input"][0], "size_bytes": 1}],
+        "outputs": [{**_NODE["outputs"][0], "size_bytes": 70_000}],
+        "error": {"code": "NODE_FAILED", "message": "Process failed", "exit_code": 1},
+    }
+    legacy_task = {
+        **_TASK,
+        "error": {"code": "WORKFLOW_FAILED", "message": "Execution failed"},
+        "nodes": [{**_LEGACY_NODE, **legacy_node, "node_code": "007"}],
+    }
+    client.get = Mock(
+        side_effect=[
+            {"success": True, "data": legacy_task},
+            {"success": True, "data": {"node_code": "007", "node": legacy_node}},
+        ]
+    )
+
+    task = client.get_task("17")
+    assert isinstance(task.error, TrainingTaskResultError)
+    assert task.error.code == "WORKFLOW_FAILED"
+    assert task.nodes is not None
+    for node in (task.nodes[0], client.get_node(17, "007").node):
+        assert isinstance(node.error, TrainingTaskResultError)
+        assert node.error.exit_code == 1
+        assert node.input is not None and node.input[0].size_bytes == 1
+        assert node.outputs is not None and node.outputs[0].size_bytes == 70_000
+
+
 @pytest.mark.asyncio
-async def test_async_get_node_preserves_slashes_and_explicit_empty_values() -> None:
+@pytest.mark.parametrize("empty", [False, True], ids=["results", "empty"])
+async def test_async_get_node_preserves_slashes_and_result_values(empty: bool) -> None:
     client = AsyncStudioClient(api_key="test-key")
-    node = {**_NODE, "input": None, "outputs": [], "error": None}
+    node = {**_NODE, "input": None, "outputs": [], "error": None} if empty else _NODE
     client.get = AsyncMock(
         return_value={
             "success": True,
@@ -195,9 +237,12 @@ async def test_async_get_node_preserves_slashes_and_explicit_empty_values() -> N
 
     assert isinstance(result, TrainingTaskNodeResponse)
     assert result.node_code == "Raw/Code #2"
-    assert result.node.input is None
-    assert result.node.outputs == []
-    assert result.node.error is None
+    if empty:
+        assert result.node.input is None
+        assert result.node.outputs == []
+        assert result.node.error is None
+    else:
+        _assert_node_result(result.node)
     client.get.assert_awaited_once_with(
         "/studio/tasks/17/nodes",
         params={"node_code": "Raw/Code #2"},

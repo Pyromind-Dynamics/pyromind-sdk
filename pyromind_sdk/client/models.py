@@ -913,7 +913,7 @@ class MoveNodeRequest(BaseModel):
 
 
 class TrainingTaskResultError(BaseModel):
-    """Structured error from a workflow or one of its nodes."""
+    """Historical structured error from a workflow or one of its nodes."""
 
     code: str
     message: Optional[str] = None
@@ -924,8 +924,20 @@ class TrainingTaskResultError(BaseModel):
     occurred_at: Optional[datetime] = None
 
 
+class TrainingTaskResultErrorEntry(BaseModel):
+    """Error entry shared by workflow and node results."""
+
+    message: str
+    truncated: bool
+
+
+_TrainingTaskResultErrorValue = Union[
+    List[TrainingTaskResultErrorEntry], TrainingTaskResultError
+]
+
+
 class TrainingTaskNodeParameter(BaseModel):
-    """Persisted input or output, including the original size after clipping."""
+    """Persisted input or output with an optional size from historical responses."""
 
     name: str
     value: Any
@@ -942,7 +954,7 @@ class TrainingTaskNodeResult(BaseModel):
     finished_at: Optional[datetime] = None
     input: Optional[List[TrainingTaskNodeParameter]] = None
     outputs: Optional[List[TrainingTaskNodeParameter]] = None
-    error: Optional[TrainingTaskResultError] = None
+    error: Optional[_TrainingTaskResultErrorValue] = None
     feature: Optional[Dict[str, Any]] = None
 
 
@@ -1186,7 +1198,7 @@ class TrainingTaskResponse(BaseModel):
     out_id: Optional[str] = None
     metadata: Optional[Dict[str, Any]] = None
     finished_at: Optional[datetime] = None
-    error: Optional[TrainingTaskResultError] = None
+    error: Optional[_TrainingTaskResultErrorValue] = None
     
     @field_validator('created_at', 'started_at', 'completed_at', 'expires_at', mode='before')
     @classmethod

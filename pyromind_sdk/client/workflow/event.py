@@ -6,12 +6,14 @@ import base64
 import json
 import sys
 import zlib
-from typing import Any, Dict, Optional, Tuple, Type, Union
+from typing import Any, Dict, Mapping, Optional, Tuple, Type, Union
 
 _DEFAULT_MAX_DECODED_BYTES = 16 * 1024 * 1024
 _GZIP_BASE64 = "gzip+base64"
-_WORKFLOW_RESULT_FIELDS = {"error": dict}
-_NODE_RESULT_FIELDS = {"input": list, "outputs": list, "error": dict}
+_ERROR_TYPES = (list, dict)
+_WORKFLOW_RESULT_FIELDS = {"error": _ERROR_TYPES}
+_NODE_RESULT_FIELDS = {"input": (list,), "outputs": (list,), "error": _ERROR_TYPES}
+_JSON_TYPE_NAMES: Dict[Type[Any], str] = {list: "array", dict: "object"}
 
 
 def _reject_json_constant(_constant: str) -> None:
@@ -47,7 +49,12 @@ def _gzip_payload(value: Any, path: str) -> Optional[str]:
 
 
 def _decode_payload(
-    payload: str, path: str, expected_type: Type[Any], remaining: int, *, wbits: int
+    payload: str,
+    path: str,
+    expected_types: Tuple[Type[Any], ...],
+    remaining: int,
+    *,
+    wbits: int,
 ) -> Tuple[Any, int]:
     try:
         compressed = base64.b64decode(payload, validate=True)
@@ -66,10 +73,10 @@ def _decode_payload(
         raise ValueError(f"{path}: expected one complete compressed stream")
 
     value = _read_json(raw, path)
-    if isinstance(value, expected_type):
+    if isinstance(value, expected_types):
         return value, len(raw)
-    type_name = "array" if expected_type is list else "object"
-    raise ValueError(f"{path}: decoded payload must be a JSON {type_name}")
+    type_names = " or ".join(_JSON_TYPE_NAMES[expected] for expected in expected_types)
+    raise ValueError(f"{path}: decoded payload must be a JSON {type_names}")
 
 
 def decode_workflow_event(
@@ -79,8 +86,9 @@ def decode_workflow_event(
 ) -> Dict[str, Any]:
     """Decode compressed results from an event dictionary or UTF-8 JSON.
 
-    Accepts gzip+base64 results and legacy zlib+base64 error messages. The
-    limit applies to the sum of decompressed JSON bytes across the event.
+    Accepts gzip+base64 results, including error arrays and legacy error
+    objects, and legacy zlib+base64 error messages. The limit applies to the
+    sum of decompressed JSON bytes across the event.
     Raises ValueError for invalid events or payloads without modifying the input.
     """
     if (
@@ -98,17 +106,19 @@ def decode_workflow_event(
     remaining = max_decoded_bytes
 
     def decode_fields(
-        fields: Dict[str, Any], field_types: Dict[str, Type[Any]], path: str
+        fields: Dict[str, Any],
+        field_types: Mapping[str, Tuple[Type[Any], ...]],
+        path: str,
     ) -> None:
         nonlocal remaining
-        for field, expected_type in field_types.items():
+        for field, expected_types in field_types.items():
             field_path = f"{path}.{field}"
             payload = _gzip_payload(fields.get(field), field_path)
             if payload is not None:
                 fields[field], size = _decode_payload(
                     payload,
                     field_path,
-                    expected_type,
+                    expected_types,
                     remaining,
                     wbits=zlib.MAX_WBITS + 16,
                 )
@@ -118,7 +128,7 @@ def decode_workflow_event(
     legacy_error = data.get("error_msg")
     if isinstance(legacy_error, str) and legacy_error:
         data["error_msg"], size = _decode_payload(
-            legacy_error, "data.error_msg", dict, remaining, wbits=zlib.MAX_WBITS
+            legacy_error, "data.error_msg", (dict,), remaining, wbits=zlib.MAX_WBITS
         )
         remaining -= size
     elif legacy_error is not None and not isinstance(legacy_error, (dict, str)):

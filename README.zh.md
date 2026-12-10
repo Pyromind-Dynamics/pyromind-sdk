@@ -189,11 +189,16 @@ with PyroMindAPIClient(
 
 `get_task()` 可读取集群返回的节点结果、`out_id` 和工作流元数据。查询单个节点时传入公开的 `node_code`。异步客户端使用相同方法，通过 `await` 调用。
 
+任务和节点详情使用与 Kafka 解码结果相同的字段。`input` 和 `outputs` 每项包含 `name`、`value` 和 `truncated`，`error` 数组每项包含 `message` 和 `truncated`。HTTP 接口直接返回 JSON。SDK 仍可读取旧响应中的错误对象和 `size_bytes`。使用 `model_dump(exclude_unset=True)` 可只导出接口实际返回的字段。
+
 ```python
 task = client.studio.get_task(task_id)
 result = client.studio.get_node(task_id, node_code="Raw/Code")
 for output in result.node.outputs or []:
     print(output.name, output.value)
+if isinstance(result.node.error, list):
+    for error in result.node.error:
+        print(error.message)
 ```
 
 `list_tasks_by_out_id()` 返回 `items` 和 `next_cursor`。查询下一页时传入返回的游标，游标为空表示已到最后一页。每页支持 1–100 条，同一外部标识可匹配多条任务。
@@ -222,7 +227,9 @@ from pyromind_sdk import decode_workflow_event
 event = decode_workflow_event(record.value)
 ```
 
-函数解码 `gzip+base64` 结果字段和使用 zlib 与 Base64 编码的旧 `data.error_msg`，保留 `null` 和 `"[Omit]"`。Kafka 省略整个 `input` 或 `outputs` 字段时，可用 `get_node()` 查询已保存的参数。入库时已裁剪的值仍显示为 `"[Omit]"`。压缩数据格式错误时抛出带字段路径的 `ValueError`。解压总量默认上限为 16 MiB，可通过 `max_decoded_bytes` 调整。
+函数解码 `gzip+base64` 结果字段。工作流和节点的 `error` 解压后是数组，每项包含 `message` 和 `truncated`。历史消息中的错误对象和使用 zlib 与 Base64 编码的 `data.error_msg` 仍可解码。Kafka 的 `input` 和 `outputs` 每项包含 `name`、`value` 和 `truncated`。历史 Kafka 消息带有 `size_bytes` 时，解码会保留该字段。
+
+解码保留 `null` 和 `"[Omit]"`。Kafka 省略整个 `input` 或 `outputs` 字段时，可用 `get_node()` 查询已保存的参数。入库时已裁剪的值仍显示为 `"[Omit]"`。压缩数据格式错误时抛出带字段路径的 `ValueError`。解压总量默认上限为 16 MiB，可通过 `max_decoded_bytes` 调整。
 
 ### JupyterLab (`client.jupyter`)
 
