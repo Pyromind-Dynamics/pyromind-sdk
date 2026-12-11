@@ -103,12 +103,16 @@ from .client.models import (
     TransferActionResponse,
     TransferClearResponse,
     SandboxExecStreamChunk,
+    TrainingTaskNodeResponse,
+    TrainingTaskPage,
+    TrainingTaskSummary,
 )
 
 # Export workflow functionality
 from .client.workflow import (
     WorkflowLiteConverter,
     LayoutGenerator,
+    decode_workflow_event,
     to_workflow_lite,
     to_workflow_standard,
     validate_standard_format,
@@ -194,6 +198,9 @@ __all__ = [
     "VolumeMount",
     "PortMapping",
     "SandboxExecStreamChunk",
+    "TrainingTaskNodeResponse",
+    "TrainingTaskPage",
+    "TrainingTaskSummary",
     "TransferRequest",
     "TransferLocation",
     "TransferTask",
@@ -205,6 +212,7 @@ __all__ = [
     # Workflow functionality
     "WorkflowLiteConverter",
     "LayoutGenerator",
+    "decode_workflow_event",
     "to_workflow_lite",
     "to_workflow_standard",
     "validate_standard_format",

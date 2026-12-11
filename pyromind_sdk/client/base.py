@@ -8,7 +8,7 @@ HTTP requests, and error handling for all API clients.
 import os
 import logging
 import requests
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Callable
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -601,6 +601,8 @@ class PyroMindClient:
         endpoint: str,
         params: Optional[Dict[str, Any]] = None,
         json_data: Optional[Dict[str, Any]] = None,
+        *,
+        response_log_filter: Optional[Callable[[Any], Any]] = None,
         **kwargs
     ) -> Dict[str, Any]:
         """
@@ -611,6 +613,7 @@ class PyroMindClient:
             endpoint: API endpoint (relative to base_url)
             params: Query parameters
             json_data: JSON request body
+            response_log_filter: Optional projection of the response for DEBUG logs.
             **kwargs: Additional arguments to pass to requests
             
         Returns:
@@ -666,20 +669,23 @@ class PyroMindClient:
                 logger.info("[AUTH] token rejected, refreshing once: %s", request_context)
 
             # Log response (single line)
-            resp_log = f"[RESPONSE] {request_context} - Status: {response.status_code}"
-            try:
-                safe_resp_headers = redact(dict(response.headers))
-                resp_log += f" | headers={safe_resp_headers}"
-            except Exception:
-                pass
-            try:
-                if response.content:
-                    resp_json = response.json()
-                    safe_resp = redact(resp_json)
-                    resp_log += f" | body={safe_resp}"
-            except Exception:
-                pass
-            logger.debug(resp_log)
+            if logger.isEnabledFor(logging.DEBUG):
+                resp_log = f"[RESPONSE] {request_context} - Status: {response.status_code}"
+                try:
+                    safe_resp_headers = redact(dict(response.headers))
+                    resp_log += f" | headers={safe_resp_headers}"
+                except Exception:
+                    pass
+                try:
+                    if response.content:
+                        resp_json = response.json()
+                        if response_log_filter is not None:
+                            resp_json = response_log_filter(resp_json)
+                        safe_resp = redact(resp_json)
+                        resp_log += f" | body={safe_resp}"
+                except Exception:
+                    pass
+                logger.debug(resp_log)
             
             # Handle non-2xx responses
             if not response.ok:
