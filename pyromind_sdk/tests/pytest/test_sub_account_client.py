@@ -93,14 +93,65 @@ class TestAccountClientPaths:
 
 
 class TestAssignmentClientPaths:
-    def test_assignment_paths_target_resource_router(self):
+    """路径必须用**集群**的形状，不是 Portal 的。
+
+    2026-12-11 修：旧实现写 `/account/sub_accounts/{id}/assignments`，但
+    `KEEP_PORTAL_BASE = False` 让请求打到集群，而集群只挂 `/resource` 前缀
+    （`k8s_middleware/app/main.py:323`）——三条调用全部 404。
+    """
+
+    def test_list_assignment_path_targets_resource_router(self):
         client = _assignment_client()
         client.get = MagicMock(return_value={"success": True, "data": {}})
         try:
             client.list_assignments(sub_id=42)
         finally:
             client.close()
-        assert client.get.call_args.args[0] == "/account/sub_accounts/42/assignments"
+        assert client.get.call_args.args[0] == "/resource/42/assignments"
+
+    def test_assign_uses_bulk_endpoint_with_body(self):
+        """`assign` 收的是 `resource_ids` 列表 → 对应集群的 bulk 端点。
+
+        单条端点（`POST /resource/{id}/assignments`）只收一个实例，
+        用它接列表会让集群侧 Pydantic 校验失败。
+        """
+        client = _assignment_client()
+        client.post = MagicMock(return_value={"success": True, "data": {}})
+        try:
+            client.assign(sub_id=42, cluster_code="us-west-1", resource_ids=[1, 2])
+        finally:
+            client.close()
+        assert client.post.call_args.args[0] == "/resource/42/assignments/bulk"
+        assert client.post.call_args.kwargs["json_data"] == {"resource_ids": [1, 2]}
+
+    def test_revoke_uses_delete_bulk_with_body(self):
+        """`revoke` 用 DELETE + body：批量入参不能放进 URL。"""
+        client = _assignment_client()
+        client.delete = MagicMock(return_value={"success": True, "data": {}})
+        try:
+            client.revoke(sub_id=42, cluster_code="us-west-1", resource_ids=[3])
+        finally:
+            client.close()
+        assert client.delete.call_args.args[0] == "/resource/42/assignments/bulk"
+        assert client.delete.call_args.kwargs["json_data"] == {"resource_ids": [3]}
+
+    def test_body_does_not_include_cluster_code(self):
+        """**body 只有 `resource_ids`**——集群自己知道自己是哪个。
+
+        带上 `cluster_code` 会让集群侧 Pydantic 忽略该字段（多键不报错）
+        但契约上是噪声，且暗示「客户端能选集群」——实际由构造时的
+        `cluster=` 决定。
+        """
+        client = _assignment_client()
+        client.post = MagicMock(return_value={"success": True, "data": {}})
+        try:
+            client.assign(sub_id=42, cluster_code="us-west-1", resource_ids=[1])
+        finally:
+            client.close()
+        body = client.post.call_args.kwargs["json_data"]
+        assert "cluster_code" not in body, (
+            "body 不该带 cluster_code——目标集群由构造时的 cluster= 决定"
+        )
 
     def test_assignment_client_base_url_differs_from_portal(self, monkeypatch):
         client = _assignment_client()
