@@ -118,7 +118,9 @@ The synchronous client exposes these service clients:
 | `client.jupyter` | JupyterLab instances |
 | `client.inference` | Inference jobs |
 | `client.echomind` | EchoMind instances |
+| `client.evaluations` | Evaluation jobs, runs, ATIF results, and assets |
 | `client.profile` | User profile and SSH keys |
+| `client.storage` | Cross-cluster file-share tasks |
 
 For asynchronous applications, use `PyroMindAsyncAPIClient`:
 
@@ -149,6 +151,26 @@ with PyroMindAPIClient(
     cluster="us-west-1",
 ) as client:
     sandboxes = client.sandboxes.list()
+```
+
+### Cluster GPUs
+
+`get_gpu_info()` lists the GPU products for the current cluster and whether each is available. The response includes `name`, `display_name`, `memory`, `disable`, `status`, and `available`. `status="exhausted"` means the GPU is sold out; `disable=true` means the product is not enabled in this region.
+`available` is true only for `sufficient` / `moderate` / `critical` statuses on enabled products. A missing or `unknown` status is treated as unavailable so callers do not select a GPU whose capacity could not be verified.
+
+When passing a GPU to an evaluation workflow, use `display_name` for `extra_params.gpu_product` (for example `NVIDIA-H100-NVL`); `name` is the short resource value (for example `H100`).
+
+```python
+gpus = client.get_gpu_info()
+available = client.get_gpu_info(available_only=True)
+for gpu in available:
+    print(gpu.name, gpu.display_name, gpu.memory, gpu.status)
+```
+
+The async client exposes the same method:
+
+```python
+gpus = await client.get_gpu_info(available_only=True)
 ```
 
 ### Storage client
@@ -261,6 +283,30 @@ The async client exposes this service as `client.instances`.
 | `get_internal_ip()` | Get a job's cluster-internal IP address. |
 | `pause()` / `resume()` | Suspend or resume a job. |
 
+### Evaluation (`client.evaluations`)
+
+| Method | Purpose |
+| --- | --- |
+| `list_scripts()` / `list_workflows()` / `list_workflow_nodes()` | Discover built-in scripts, saved workflows, and the executable nodes of one workflow. |
+| `list_jobs()` / `create_job()` / `get_job()` / `update_job()` / `delete_job()` | Create and manage evaluation jobs. |
+| `create_run()` / `list_runs()` / `get_run()` / `wait_run()` / `stop_run()` / `delete_run()` | Submit, poll, wait for, stop, and delete runs. |
+| `read_atif()` / `read_atifs()` | Read one ATIF document (the first when a run produced several) or every ATIF of a run. |
+| `read_asset()` | Read a file stored next to the run's ATIF or at an absolute `/workspace/...` path, such as images referenced by the trajectory. |
+
+Both clients expose this service as `client.evaluations`. `wait_run()` raises `EvaluationRunTimeout` (importable from `pyromind_sdk`) when the run is still active at the deadline. Business errors come back as HTTP 400; branch on `PyroMindAPIError.error_code` (`"404"`, `"409"`, `"413"`, ...) rather than `status_code`.
+
+### File share API (`client.storage`)
+
+| Method | Purpose |
+| --- | --- |
+| `list()` / `list_page()` | List file-share tasks, optionally paged. |
+| `submit()` | Submit a cross-cluster file-share task. |
+| `cancel()` | Cancel a pending share task. |
+| `clear_finished()` | Clear finished tasks from the task list. |
+| `delete()` | Hide terminal tasks from the current user's list. |
+
+Both clients expose this service as `client.storage`.
+
 ### Profile (`client.profile`)
 
 | Method | Purpose |
@@ -269,6 +315,7 @@ The async client exposes this service as `client.instances`.
 | `get_user_clusters()` | List the cluster codes enabled for the account. |
 | `get_access_key()` / `get_storage_info()` | Get an access key or storage credentials. |
 | `add_key()` / `list_keys()` | Add and list SSH public keys. |
+| `get_user_clusters()` | List the cluster codes enabled for the signed-in account. |
 
 ### Storage API (`client.storage_api`)
 

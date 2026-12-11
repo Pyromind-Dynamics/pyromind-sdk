@@ -28,6 +28,7 @@ from pyromind_sdk.client import (
     async_storage_api,
     async_studio,
     echomind,
+    evaluation,
     inference,
     jupyterLab,
     profile,
@@ -48,12 +49,14 @@ _SECTIONS: dict[str, tuple[type, ...]] = {
     "client.jupyter": (jupyterLab.JupyterLabClient, async_jupyterlab.AsyncJupyterLabClient),
     "client.inference": (inference.InferenceClient, async_inference.AsyncInferenceClient),
     "client.echomind": (echomind.EchoMindClient, async_echomind.AsyncEchoMindClient),
+    "client.evaluations": (evaluation.EvaluationClient, evaluation.AsyncEvaluationClient),
     "client.profile": (profile.ProfileClient,),
     "client.storage_api": (
         storage_api.StorageAPIClient,
         async_storage_api.AsyncStorageAPIClient,
     ),
     "StorageClient": (storage.StorageClient,),
+    "client.storage": (storage_api.StorageAPIClient, async_storage_api.AsyncStorageAPIClient),
 }
 
 #: 故意不写进方法表的东西：这里放的都是"存在但对用户没意义/不写"的名字。
