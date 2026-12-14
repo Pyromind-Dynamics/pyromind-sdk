@@ -9,15 +9,25 @@ active parameters with ANSI colors after a successful connection.
 from __future__ import annotations
 
 import getpass
+import logging
 import os
 import sys
+from pathlib import Path
 try:
     import readline  # noqa: F401 - enables line editing for input()
 except ImportError:
     pass
 from typing import Any
 
+from ..common.utils import (
+    DEFAULT_API_BASE_URL,
+    api_base_url_for_cluster,
+    cluster_value,
+    normalise_cluster_value,
+)
 from ..log_redaction import mask_secret
+
+logger = logging.getLogger("docker_rt.bootstrap")
 
 DOCKER_LINUX_INSTALL_HINT = """\
 Docker CLI is required but was not found.
@@ -37,10 +47,10 @@ _CYAN = "\033[36m"
 _YELLOW = "\033[33m"
 _RESET = "\033[0m"
 
-#: 预发环境：portal 只对内部用户（user_type=internal/internal_test）下发；
-#: SDK 仅据此给出更明确的拒绝提示
+#: 预发环境：prod 门户通常不下发，输入时提示切换到对应门户
 _PRE_ENVS = ("pre", "pre2")
 
+_PRE_PORTAL_HINT = "https://pre-api-portal.pyromind.ai/api/v1"
 
 def check_docker_cli(*, stderr: Any | None = None) -> bool:
     """Return True when a Docker CLI binary is available on PATH."""
@@ -87,6 +97,34 @@ def _prompt(
     return input(message).strip()
 
 
+def _cluster_choices_from_discovery(
+    clusters: list[dict],
+) -> tuple[list[str], dict[str, list[str]]]:
+    """门户发现结果 → 展示值 + 按集群代码归组的环境。
+
+    ``#prod`` 是默认环境，统一收敛成裸集群名；``#pre`` / ``#pre2`` 保留后缀。
+    """
+    entries: list[str] = []
+    envs_by_code: dict[str, list[str]] = {}
+    for item in clusters:
+        raw = str(item.get("cluster") or "").strip()
+        code, _, env = raw.partition("#")
+        code = code.strip()
+        env = env.strip().lower() or "prod"
+        if not code:
+            continue
+        value = cluster_value(code, env)
+        if value not in entries:
+            entries.append(value)
+        envs = envs_by_code.setdefault(code, [])
+        if env not in envs:
+            envs.append(env)
+    entries.sort()
+    for envs in envs_by_code.values():
+        envs.sort()
+    return entries, envs_by_code
+
+
 def _ask_environment(
     envs: list[str],
     *,
@@ -94,6 +132,7 @@ def _ask_environment(
     stdout: Any,
     color: bool,
 ) -> str:
+    """同一集群有多个非 prod 环境时，逐行追问一次。"""
     env_choices = ", ".join(envs)
     env_prompt = (
         f"{_BOLD}{_CYAN}environment ({env_choices}){_RESET}: "
@@ -108,6 +147,32 @@ def _ask_environment(
         stdout.flush()
 
 
+def _reject_cluster_choice(
+    candidate: str,
+    *,
+    envs_by_code: dict[str, list[str]],
+    stdout: Any,
+) -> None:
+    """说明这一行输入为什么不能用；只解释，不改写候选值。"""
+    cluster_code, _, environment = candidate.partition("#")
+    if environment in _PRE_ENVS and cluster_code in envs_by_code:
+        # prod 门户通常不下发 pre/pre2，提示用户换到对应门户，而不是
+        # 误报成“需要内部用户”。
+        portal = f" ({_PRE_PORTAL_HINT})" if environment == "pre" else ""
+        stdout.write(
+            f"Environment {environment!r} is not available on this portal; set "
+            f"PYROMIND_BASE_URL to the {environment} portal{portal} and retry\n"
+        )
+        stdout.flush()
+        return
+
+    stdout.write(
+        f"Unknown cluster {candidate!r}; "
+        "choose one of the clusters listed above\n"
+    )
+    stdout.flush()
+
+
 def _ask_cluster(
     *,
     api_key: str,
@@ -115,45 +180,30 @@ def _ask_cluster(
     stdin: Any | None,
     stdout: Any,
     color: bool,
+    clusters: list[dict] | None = None,
 ) -> str:
     """向门户查询这份 key 可用的集群，再交互选择一个。
 
     门户发现接口（console ``user_clusters_list`` 背后的实现）返回
-    ``[{"cluster", "host"}]``，``unapply`` 条目已过滤，``cluster`` 自带
-    环境后缀。所有可用组合逐行打印；也接受裸集群代码，多环境时再追问一次。
+    ``[{"cluster", "host"}]``，``unapply`` 条目已过滤。可选值逐行原样打印，
+    输入必须与其中某一条完全一致；选中的值原样作为 ``PYROMIND_CLUSTER``。
+    ``clusters`` 传入时复用调用方已经查到的结果（校验失败后重选，避免重复请求）。
     """
-    from ..client.base import DEFAULT_API_BASE_URL, ENV_BASE_URL
+    from ..client.base import ENV_BASE_URL
     from ..token import fetch_cluster_hosts
 
-    base = (os.getenv(ENV_BASE_URL) or "").strip() or DEFAULT_API_BASE_URL
-    clusters = fetch_cluster_hosts(base, api_key)
-
-    entries: list[str] = []
-    envs_by_code: dict[str, list[str]] = {}
-    for item in clusters:
-        raw = item.get("cluster") or ""
-        code, _, env = raw.partition("#")
-        code = code.strip()
-        env = env.strip() or "prod"
-        if not code:
-            continue
-        value = f"{code}#{env}"
-        if value in entries:
-            continue
-        entries.append(value)
-        envs_by_code.setdefault(code, []).append(env)
-    entries.sort()
-    for envs in envs_by_code.values():
-        envs.sort()
+    if clusters is None:
+        base = (os.getenv(ENV_BASE_URL) or "").strip() or DEFAULT_API_BASE_URL
+        clusters = fetch_cluster_hosts(base, api_key)
+    entries, envs_by_code = _cluster_choices_from_discovery(clusters)
 
     if not entries:
         raise RuntimeError("no clusters are enabled for this account")
 
-    choices = ", ".join(entries)
     if not interactive:
         raise RuntimeError(
             "PYROMIND_CLUSTER is not set and no interactive terminal is "
-            f"available; available clusters: {choices}"
+            f"available; available clusters: {', '.join(entries)}"
         )
 
     # 组合较多时内联提示太长：选项逐行输出，提示行只留变量名。
@@ -168,31 +218,162 @@ def _ask_cluster(
         else "PYROMIND_CLUSTER: "
     )
     while True:
-        candidate = _prompt(prompt, stdin=stdin, stdout=stdout)
+        candidate = normalise_cluster_value(
+            _prompt(prompt, stdin=stdin, stdout=stdout)
+        )
         if candidate in entries:
             return candidate
         if candidate in envs_by_code:
             envs = envs_by_code[candidate]
             if len(envs) == 1:
-                return f"{candidate}#{envs[0]}"
+                return cluster_value(candidate, envs[0])
             env = _ask_environment(envs, stdin=stdin, stdout=stdout, color=color)
-            return f"{candidate}#{env}"
+            return cluster_value(candidate, env)
         code, _, env = candidate.partition("#")
-        env = env.strip()
-        if env in _PRE_ENVS and code.strip() in envs_by_code:
-            # 预发只对内部用户下发：portal 已过滤，这里给出明确原因，
-            # 避免落到含混的 "Unknown cluster"。
-            stdout.write(
-                f"Environment {env!r} requires an internal user; "
-                "choose one of the clusters listed above\n"
-            )
-            stdout.flush()
-            continue
-        stdout.write(
-            f"Unknown cluster {candidate!r}; "
-            "choose one of the clusters listed above\n"
+        code = code.strip()
+        env = env.strip().lower()
+        if env and code in envs_by_code:
+            # 线上集群是裸名；带环境后缀就是预发，直接切到对应门户，
+            # 不再要求用户手填 PYROMIND_BASE_URL。
+            return cluster_value(code, env)
+        _reject_cluster_choice(
+            candidate, envs_by_code=envs_by_code, stdout=stdout
         )
-        stdout.flush()
+
+
+def _verify_cluster_against_portal(
+    cluster: str,
+    *,
+    api_key: str,
+    interactive: bool,
+    stdin: Any | None,
+    stdout: Any,
+    color: bool,
+) -> str:
+    """核对环境变量/CLI 指定的集群是否在门户的可用列表里。
+
+    交互选择那条路本来就会列选项；但 ``PYROMIND_CLUSTER`` 来自环境时以前不做
+    任何核对，换票被拒只剩一行状态码。这里提前查一次发现接口：不在列表就列出
+    真实可选值并说明原因（例如 pre 要换 pre 门户），交互终端直接重选。发现接
+    口本身不可用（网络/老门户）时不拦截，交给换票报错。
+    """
+    from ..client.base import DEFAULT_API_BASE_URL, ENV_BASE_URL
+    from ..token import fetch_cluster_hosts
+
+    base = (os.getenv(ENV_BASE_URL) or "").strip() or DEFAULT_API_BASE_URL
+    try:
+        clusters = fetch_cluster_hosts(base, api_key)
+    except Exception as exc:  # noqa: BLE001 — 核对是尽力而为，不能挡住启动
+        logger.warning(
+            "cannot verify PYROMIND_CLUSTER=%r against %s: %s", cluster, base, exc
+        )
+        return cluster
+
+    entries, envs_by_code = _cluster_choices_from_discovery(clusters)
+    if cluster in entries:
+        return cluster
+
+    # 只在这里给出归因；列表交给 _ask_cluster 统一打印，不重复输出。
+    stdout.write(f"PYROMIND_CLUSTER={cluster!r} is not offered by {base}.\n")
+    stdout.flush()
+    _reject_cluster_choice(cluster, envs_by_code=envs_by_code, stdout=stdout)
+
+    if not interactive:
+        raise RuntimeError(
+            f"PYROMIND_CLUSTER={cluster!r} is not available for this account; "
+            f"choose one of: {', '.join(entries) or '(none)'}"
+        )
+    return _ask_cluster(
+        api_key=api_key,
+        interactive=interactive,
+        stdin=stdin,
+        stdout=stdout,
+        color=color,
+        clusters=clusters,
+    )
+
+
+#: Registry settings that survive a restart. The daemon reads env at start, so
+#: an `export` made after it started is invisible — and a new shell loses it.
+#: These are the only keys persisted (API key/cluster stay where the user put
+#: them); the password is written 0600 under ~/.pyromind.
+REGISTRY_ENV_KEYS = (
+    "DOCKER_RT_BUILD_REGISTRY",
+    "DOCKER_RT_REGISTRY_NAMESPACE",
+    "DOCKER_RT_REGISTRY_USERNAME",
+    "DOCKER_RT_REGISTRY_PASSWORD",
+)
+
+
+def registry_env_file() -> Path:
+    return Path(
+        os.getenv("DOCKER_RT_REGISTRY_ENV_FILE")
+        or (Path.home() / ".pyromind" / "registry.env")
+    )
+
+
+def _read_registry_env(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            if key.strip() in REGISTRY_ENV_KEYS:
+                values[key.strip()] = value.strip()
+    except OSError:
+        pass
+    return values
+
+
+def _write_registry_env(path: Path, values: dict[str, str]) -> None:
+    merged = _read_registry_env(path)
+    merged.update({k: v for k, v in values.items() if v})
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(
+            "".join(f"{k}={merged[k]}\n" for k in REGISTRY_ENV_KEYS if merged.get(k)),
+            encoding="utf-8",
+        )
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError as exc:  # noqa: BLE001 - persistence is best effort
+        logger.warning("cannot persist registry settings to %s: %s", path, exc)
+
+
+def load_registry_env() -> dict[str, str]:
+    """Persist registry settings from env, or load them when env has none.
+
+    Resolution: values in the environment win (and are saved for next time);
+    otherwise ``~/.pyromind/registry.env`` supplies the missing keys. This is
+    what makes "export once, restart any time" work — a daemon started from a
+    fresh shell no longer loses the registry configuration.
+    """
+    path = registry_env_file()
+    provided = {
+        key: os.environ[key].strip()
+        for key in REGISTRY_ENV_KEYS
+        if (os.environ.get(key) or "").strip()
+    }
+    if provided:
+        _write_registry_env(path, provided)
+        logger.info(
+            "registry settings updated from environment (%s)", ", ".join(sorted(provided))
+        )
+        # 用户可能只 export 了部分键：文件里其余键仍要补回环境，
+        # 否则 push 时会读到空凭据（与 docstring 的承诺不符）。
+        merged = _read_registry_env(path)
+        for key, value in merged.items():
+            os.environ.setdefault(key, value)
+        return merged
+    loaded = _read_registry_env(path)
+    for key, value in loaded.items():
+        os.environ.setdefault(key, value)
+    if loaded:
+        logger.info("registry settings loaded from %s", path)
+    return loaded
 
 
 def prepare_env(
@@ -208,9 +389,11 @@ def prepare_env(
     result = {"api_key": None, "cluster": None}
 
     provided_api = api_key.strip() if api_key is not None else None
-    provided_cluster = cluster.strip() if cluster is not None else None
+    provided_cluster = normalise_cluster_value(cluster) if cluster is not None else None
     api_key = provided_api or (os.getenv("PYROMIND_API_KEY") or "").strip()
-    cluster = provided_cluster or (os.getenv("PYROMIND_CLUSTER") or "").strip()
+    cluster = provided_cluster or normalise_cluster_value(
+        os.getenv("PYROMIND_CLUSTER") or ""
+    )
     if provided_api:
         os.environ["PYROMIND_API_KEY"] = provided_api
     if provided_cluster:
@@ -272,6 +455,28 @@ def prepare_env(
             color=color,
         )
         os.environ["PYROMIND_CLUSTER"] = cluster
+    else:
+        # 环境变量/CLI 给的集群也要和门户核对：否则换票 403 时没有任何提示。
+        cluster = _verify_cluster_against_portal(
+            cluster,
+            api_key=api_key,
+            interactive=interactive,
+            stdin=stdin,
+            stdout=stdout,
+            color=color,
+        )
+        os.environ["PYROMIND_CLUSTER"] = cluster
+
+    if cluster:
+        from ..client.base import ENV_BASE_URL
+
+        configured_base = (os.getenv(ENV_BASE_URL) or "").strip()
+        # 默认 prod 门户不足以覆盖 pre/pre2 集群；选到预发环境时自动切到
+        # 对应门户。显式配置的自定义基址始终优先。
+        if not configured_base or (
+            configured_base.rstrip("/") == DEFAULT_API_BASE_URL.rstrip("/")
+        ):
+            os.environ[ENV_BASE_URL] = api_base_url_for_cluster(cluster)
 
     result["api_key"] = api_key
     result["cluster"] = cluster
@@ -292,18 +497,22 @@ async def check_connection(
 ) -> int:
     """Verify PyroMind API access and return the number of visible sandboxes."""
     from pyromind_sdk.client.async_sandbox import AsyncSandboxClient
-    from pyromind_sdk.client.base import DEFAULT_API_BASE_URL, ENV_BASE_URL
+    from pyromind_sdk.client.base import ENV_BASE_URL
 
+    selected_cluster = cluster or os.getenv("PYROMIND_CLUSTER") or ""
     owns_client = client is None
     client = client or AsyncSandboxClient(
         api_key=api_key or os.getenv("PYROMIND_API_KEY"),
-        cluster=cluster or os.getenv("PYROMIND_CLUSTER"),
+        cluster=selected_cluster,
         # Every request starts at the portal: it hands back the token and the
         # cluster-direct address this daemon will talk to afterwards.
-        base_url=(os.getenv(ENV_BASE_URL) or DEFAULT_API_BASE_URL),
+        base_url=api_base_url_for_cluster(
+            selected_cluster, os.getenv(ENV_BASE_URL)
+        ),
         timeout=_CONNECTION_CHECK_TIMEOUT_S,
     )
     try:
+        logger.info("checking PyroMind API connectivity...")
         return len(await client.list())
     finally:
         if owns_client:

@@ -461,6 +461,57 @@ async def test_create_allows_foreground_run_shape(
     assert resp_it.status == 201, await resp_it.text()
 
 
+@pytest.mark.asyncio
+async def test_foreground_attach_start_uses_placeholder_pid1(
+    aiohttp_client: Any, fake_kube: Any
+) -> None:
+    """前台 run 启动沙箱时 PID1 必须是占位进程，Cmd 只由 attach 的 exec 跑一次。
+
+    回归 2026-12-01 现场：``docker run ubuntu:22.04 echo drt042`` 把 Cmd 同时
+    当作 Pod PID1 和 attach 里的 exec 跑两份；PID1 先退出 ⇒ Pod 被 STS 反复
+    拉起 ⇒ 平台判 ``failed``（CLI exit 125）或进行中的 exec 流 4500 断开。
+    """
+    from .. import aio_server as mod
+    from ..aio_server import create_aio_app
+
+    app = create_aio_app(run_reconcile=False)
+    captured: list[dict[str, Any]] = []
+
+    def _start(**kw: Any) -> Any:
+        captured.append(kw)
+        return fake_kube
+
+    mod.start_kube_environment = _start  # type: ignore
+    client = await aiohttp_client(app)
+
+    resp = await client.post(
+        "/containers/create?name=fg3",
+        json={"Image": "ubuntu:22.04", "Cmd": ["echo", "drt042"]},
+    )
+    assert resp.status == 201, await resp.text()
+    cid = (await resp.json())["Id"]
+    record = app["store"].get(cid)
+    assert record is not None
+    # attach_container 会在回 101 之前打这个标记（Docker CLI 先 attach 再 start）
+    record.foreground_attach = True
+
+    start = await client.post(f"/containers/{cid}/start")
+    assert start.status in (204, 304), await start.text()
+    assert captured[-1]["command"] == ["sleep", "infinity"]
+    assert record.foreground_attach is False, "标记只对本次 start 生效"
+
+    # 对照：`docker run -d`（没有先 attach）仍由用户 Cmd 当 PID1
+    resp_d = await client.post(
+        "/containers/create?name=bg1",
+        json={"Image": "ubuntu:22.04", "Cmd": ["sleep", "300"]},
+    )
+    assert resp_d.status == 201, await resp_d.text()
+    cid_d = (await resp_d.json())["Id"]
+    start_d = await client.post(f"/containers/{cid_d}/start")
+    assert start_d.status in (204, 304), await start_d.text()
+    assert captured[-1]["command"] == ["sleep", "300"]
+
+
 def test_resolve_gpu_resources(monkeypatch: pytest.MonkeyPatch) -> None:
     from ..aio_server import _resolve_gpu_resources
 

@@ -35,10 +35,13 @@ docker-rt exists so that tools written for Docker keep working unchanged. The on
 | Area | Commands | Notes |
 | --- | --- | --- |
 | System | `version`, `info`, `ps`, `inspect` | `inspect` returns the Docker shape by default; `DOCKER_RT_INSPECT_MODE=sandbox` returns the raw sandbox object. |
-| Lifecycle | `run`, `create`, `start`, `stop`, `kill`, `restart`, `rm`, `rename`, `wait` | `run -d` returns once the sandbox is running; foreground mode attaches and waits for the command to finish. |
+| Lifecycle | `run`, `create`, `start`, `stop`, `kill`, `restart`, `rm`, `rename`, `wait` | `run -d` returns once the sandbox is running; foreground mode attaches a terminal (see the attach note below). |
 | Exec and attach | `exec`, `exec -i`, `exec -it`, `attach`, terminal resize | `exec` uses the command stream and reports an exit code; `-it` uses the terminal channel. |
+
+> **Foreground run / attach semantics**: a foreground `docker run` finishes like Docker when the attach session ends — the exit code is returned to the CLI and the **sandbox is stopped** (resumable with `docker start`); `--rm` removes the container. `docker attach` / `docker start -a` target an already-running container and disconnecting does not stop it. `docker run IMG` without a command keeps the container alive with a `sleep infinity` placeholder (like `-d`; run commands via `docker exec`). A foreground run with a command keeps the same placeholder as PID 1 and runs the command once through the attach session's exec, so a short-lived command cannot crash-loop the Pod. True PID1 stdio attach needs a new capability in the rift protocol and is not provided yet.
 | Files | `cp` in both directions | A single transfer is limited by `DOCKER_RT_CP_MAX_BYTES` (1 GiB by default). |
 | Images | `images`, `inspect`, `pull`, `rmi`, `build` | `pull` and `rmi` only touch registry bookkeeping; see below. |
+| Auth | `login` | `POST /auth` lets the CLI store the credential in `~/.docker/config.json`; `docker push` reads that file. |
 | Volumes | `volume create`, `ls`, `inspect`, `rm` | Named volume data is persisted in the workspace and survives sandbox removal. |
 | Ports | TCP `-p` / `--publish`, `port` | TCP only. |
 
@@ -78,13 +81,13 @@ These are unimplemented. docker-rt never succeeds silently — the CLI wrapper e
 | `docker network` | The CLI wrapper **blocks every subcommand**, pointing at `-p` or Pod IPs. The underlying API remains for direct callers such as docker-py. |
 | `docker buildx` | The CLI wrapper **blocks every subcommand** (including `ls` / `create`); it points at `docker build`. |
 | BuildKit | `docker build` forces `DOCKER_BUILDKIT=0` and uses the classic builder path. |
-| Other Docker commands | `docker commit`, `docker push`, `docker tag`, `docker save`, `docker load`, `docker pause`, `docker top`, `docker stats`, `docker diff`, `docker system df`, `docker login`, `docker swarm` and similar commands have no Engine API route and return 404. |
+| Other Docker commands | `docker commit`, `docker save`, `docker load`, `docker pause`, `docker top`, `docker stats`, `docker diff`, `docker system df`, `docker swarm` and similar commands have no Engine API route and return 404. |
 
 Also unavailable: UDP publishing, privileged execution, Docker detach-key handling, and process IDs in `inspect`.
 
 ## Differences from the official Docker CLI
 
-1. **Builds run inside a sandbox in the cluster.** Every step of `docker build` uses the cluster's outbound network and storage: the build context is relayed through workspace storage to the build sandbox, and the final result is archived to `/workspace/docker_images/<image-tag>.tar`. The archive is written whether or not the image is pushed; rebuilding the same destination replaces its archive.
+1. **Builds run inside a sandbox in the cluster.** Every step of `docker build` uses the cluster's outbound network. docker-rt runs in JupyterLab, so the daemon and the sandbox share `/workspace`: the context is copied straight there and the final result is archived to `/workspace/docker_images/<image-tag>.tar`. The archive is written whether or not the image is pushed; rebuilding the same destination replaces its archive.
 2. **An archive is not a runnable image.** An archive-only build does not make the image available to `docker run` — the cluster still pulls images from a registry.
 3. **`docker compose`, `docker network` and `docker buildx` are not available.** The CLI wrapper blocks every subcommand of these three; use `docker run` / `exec` / `cp`, and connect workloads with `-p` or Pod IPs.
 
@@ -100,45 +103,67 @@ On the `cn-east-1` (Shanghai) cluster, builds and pushes have the following extr
 
 ### Build
 
-The build uses Storage as temporary file storage; the final result is stored at:
+docker-rt builds in **JupyterLab**: the context is copied directly to the shared workspace (`/workspace`) and the final archive stays there:
 
 ```text
 /workspace/docker_images/<image-tag>.tar
 ```
 
+The build context reaches the sandbox automatically. docker-rt builds from a **JupyterLab** terminal: the daemon and the sandbox share the same `/workspace` filesystem, so the context is unpacked straight onto it and kaniko builds from that directory — nothing is uploaded and nothing is copied inside the sandbox (the log says `Unpacking the build context into … (shared workspace filesystem — no upload)`). There is no object-storage upload path.
+
+`-t` is required. A build without it fails immediately — the CLI wrapper rejects it before the context is uploaded, and the daemon rejects any other client:
+
+```text
+docker.io/namespace_1/sandbox_example:test-01
+  docker.io=registry (the final repository to push to)
+  namespace_1=namespace (repository namespace)
+  sandbox_example=image name
+  test-01=tag
+```
+
+### Tag an image
+
+`docker tag <source> <target>` adds a name to an existing image; it does not copy the archive and does not push. The source must already be known (built, pulled, or listed), and the target defaults to `:latest` when no tag is given. The tag is recorded in the workspace image index and its metadata sidecar, so it survives a daemon restart or an index rebuild. Push the new name to make it pullable:
+
+```bash
+docker tag myapp:dev docker.io/namespace_1/sandbox_example:test-01
+docker push docker.io/namespace_1/sandbox_example:test-01
+```
+
+Repository names must be lowercase and tags must follow Docker's character rules; an invalid target returns 400, and an unknown source returns 404 `No such image`.
+
 ### Push to a registry
 
-Builds do **not** push by default (`DOCKER_RT_BUILD_PUSH=false`); after a successful build, push the archive explicitly with `docker push <tag>`. Short image names require a registry prefix and credentials with push permission:
+Builds never push. Log in once, then publish explicitly:
 
 ```bash
-export DOCKER_RT_BUILD_REGISTRY="registry.example.com/team"
-export DOCKER_RT_REGISTRY_USERNAME="registry-user"
-export DOCKER_RT_REGISTRY_PASSWORD="registry-token"
+docker login registry.example.com
+docker build -t registry.example.com/team/myapp:dev .
+docker push registry.example.com/team/myapp:dev
+```
 
+Credentials come **only** from the Docker CLI config file — `~/.docker/config.json`, or `$DOCKER_CONFIG/config.json` when that variable is set. `docker login` writes it (the daemon answers `POST /auth`); `docker push` reads the `auths` entry for the target registry. `X-Registry-Auth` is ignored, and there are no credential environment variables.
+
+Only plain `auths` entries are read. Credentials stored by a helper (`credsStore` / `credHelpers`, common on Docker Desktop) are not in the file and are not visible to docker-rt.
+
+Short tags are expanded with `DOCKER_RT_BUILD_REGISTRY` or the cluster's configured registry; a fully qualified tag is used as written. For ACR, create the repository first — docker-rt no longer pre-creates it.
+
+### Archive-only builds
+
+```bash
 docker build -t myapp:dev .
 ```
 
-Fully qualified tags are used as written; short tags are expanded with `DOCKER_RT_BUILD_REGISTRY` or the cluster's configured registry. Credentials come only from `DOCKER_RT_REGISTRY_USERNAME` + `DOCKER_RT_REGISTRY_PASSWORD`: docker-rt never reads a Docker `config.json` and ignores `X-Registry-Auth` on push.
-
-`DOCKER_RT_BUILD_PUSH_CHECK` defaults to `fail`: before building, docker-rt probes reachability from the build sandbox to the registry, so an unreachable registry fails immediately instead of wasting a full build.
-
-### Build without pushing
-
-```bash
-export DOCKER_RT_BUILD_PUSH=false
-docker build -t myapp:dev .
-```
-
-The result is `/workspace/docker_images/myapp_dev.tar`, stored in the remote PyroMind workspace and not downloaded automatically to your machine. Retrieve it through a workspace mount or the storage client, then load it with a local Docker Engine (`docker load` is not implemented by docker-rt).
+The result is `/workspace/docker_images/myapp_dev.tar`, stored in the shared workspace and not downloaded automatically to your machine. Retrieve it through a workspace mount, then load it with a local Docker Engine (`docker load` is not implemented by docker-rt).
 
 ## Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
 | Sandbox cannot pull an image | Verify the target cluster can reach the registry and that the image is accessible to the platform. |
-| Build cannot start | Check that the builder image is pullable and has a shell and `sleep`; raise builder memory if the sandbox is OOM-killed (`DOCKER_RT_BUILD_SANDBOX_MEMORY`). |
+| Build cannot start | Check that the builder image is pullable and has a shell and `sleep`. The sandbox is 16Gi/8cpu by default (`DOCKER_RT_BUILD_SANDBOX_MEMORY` / `_CPU`; the platform requires CPU:memory = 1:2); if it dies before reporting an exit code it is retried once with doubled resources (`build sandbox died before reporting an exit code … Retried with 32Gi`). A **failed** build keeps its sandbox for inspection (`DOCKER_RT_BUILD_SANDBOX_KEEP=true` by default; successful builds are always cleaned up). |
 | Build hangs while fetching dependencies / DNS failures | The build runs on the cluster's network; every networked address in the Dockerfile must be reachable from the cluster — see "China region cluster differences". |
-| Build completes but push fails | Check registry reachability and credentials, and that the prefix includes a namespace (see "China region cluster differences"). The image archive may still exist in `/workspace/docker_images/`. |
+| Build completes but push fails | Run `docker login <registry-host>` first; credentials are read from `~/.docker/config.json`. For ACR, make sure the repository exists and the prefix includes a namespace (see "China region cluster differences"). The image archive may still exist in `/workspace/docker_images/`. |
 | `docker exec` fails with `[EXEC_STREAM_LOST]` / `[EXEC_STREAM_RELAY_FAILED]` | The platform reported the reason: the exec stream died before the command announced an exit status. The message carries the diagnosis and how many bytes had been delivered: `0 stdout / 0 stderr` almost certainly means the command never started; delivered bytes mean it ran and only the tail was lost — do **not** re-run blindly, retry only idempotent commands. |
 | `docker exec` intermittently fails with `exec stream connection lost before any exit event` | No reason was available: the exec WebSocket was cut by something outside the platform (proxy / LB / idle timeout). If frequent, check `HTTP_PROXY` / `HTTPS_PROXY` in the service environment and add the cluster domain to `NO_PROXY` if needed. |
 | `docker ps` shows `0.0.0.0:8635` but nothing answers locally | When the Pod CIDR is unreachable the PyroMind backend records the mapping only (see "Port publishing modes"); look for the fallback warning in the daemon log. Confirm the Pod IP is routable from your machine, or force direct dialing with `DOCKER_RT_PORT_FORWARD_MODE=direct`. |
@@ -168,23 +193,13 @@ The daemon protects its API **only** with the transport. There is no token and n
 
 ### Build and push
 
-> The build context is staged through workspace storage, which needs its own credential pair: `PYROMIND_STORAGE_ACCESS_KEY` + `PYROMIND_STORAGE_SECRET_KEY`. These are separate from the platform API credential (`PYROMIND_API_KEY`) and are not interchangeable.
+> Builds require a **Jupyter Pod** — `HOSTNAME` must match the Jupyter pod naming rule (`jupyter` / `jupyterlab`, optionally followed by `-<pod suffix>`) — and a writable `/workspace`; the context is copied directly there. There are **no storage credentials**: the workspace index and metadata sidecars are plain files under `/workspace/docker_images`, and neither `PYROMIND_STORAGE_ACCESS_KEY` nor `PYROMIND_STORAGE_SECRET_KEY` is read.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `DOCKER_RT_BUILD_REGISTRY` | Cluster profile | Registry prefix (with namespace) used to expand short tags. |
-| `DOCKER_RT_BUILD_PUSH` | `false` | Push the workspace archive automatically after a successful build. Off by default: the build container runs every Dockerfile `RUN` as root, so a credential placed in it is readable by the Dockerfile's author. Pushing always happens from the daemon, **after** the sandbox is gone. Use `docker push <tag>` to push on demand. |
-| `DOCKER_RT_BUILD_PUSH_CHECK` | `fail` | Pre-push registry reachability check: `fail`, `warn` or `off`. |
 | `DOCKER_RT_BUILD_IMAGE` | Cluster-specific | Builder sandbox image; must include shell and `sleep` (the `-debug` variant). |
-| `DOCKER_RT_BUILD_CONTEXT_MODE` | `storage` | How the build context reaches the cluster: `storage` (the only default — staged through workspace storage, then copied locally inside the sandbox) or `upload` (the old direct upload, opt-in for environments without storage). **There is no automatic fallback**: a misconfigured storage fails the build instead of quietly taking the slow route. |
-| `PYROMIND_STORAGE_ACCESS_KEY` | unset | The storage **access key**. Independent of the platform `PYROMIND_API_KEY`; when missing or wrong the build fails with `storage connection failed`. |
-| `PYROMIND_STORAGE_SECRET_KEY` | unset | The storage **secret key**, paired with the access key above. `/storage_info` no longer returns it; set it yourself. |
-| `PYROMIND_STORAGE_ENDPOINT` | per cluster (automatic) | Storage endpoint, taken from `CLUSTER_RESOURCE` (every cluster has one). Normally no need to set it. |
-| `DOCKER_RT_REGISTRY_USERNAME` / `DOCKER_RT_REGISTRY_PASSWORD` | unset | Registry credentials. |
-| `DOCKER_RT_REGISTRY_DOCKERCONFIG` | removed | No longer read. Credentials come only from `DOCKER_RT_REGISTRY_USERNAME` + `DOCKER_RT_REGISTRY_PASSWORD`; there is no config-file fallback. |
 | `DOCKER_RT_REGISTRY_NAMESPACE` | Cluster profile | Namespace for short tags. |
-| `DOCKER_RT_ACR_ACCESS_KEY_ID` / `DOCKER_RT_ACR_ACCESS_KEY_SECRET` | unset | Only needed for automatic ACR repository creation; not needed for an existing repository. |
-| `DOCKER_RT_ACR_INSTANCE_ID` | unset | ACR instance id (`cri-...`); together with the two above it enables repository creation — missing any of them skips it. |
 
 ### Ports
 

@@ -7,12 +7,21 @@ This module provides a client for managing studio tasks via the PyroMind API.
 import logging
 import time
 from typing import List, Dict, Any, Optional
-from .base import PyroMindClient
+from .base import PyroMindClient, PyroMindAPIError
 from ._node_logs import build_node_logs_request, extract_node_logs
+from ._studio_results import (
+    StudioTaskId,
+    build_node_result_path,
+    build_task_lookup_params,
+    studio_result_error,
+    studio_result_log_body,
+)
 from .models import (
 
     TrainingTaskCreateRequest,
     TrainingTaskCreateResponse,
+    TrainingTaskNodeResponse,
+    TrainingTaskPage,
     TrainingTaskResponse,
     WorkflowRunRequest,
 )
@@ -53,6 +62,15 @@ class StudioClient(PyroMindClient):
         # Convert each task data to TrainingTaskResponse
         return [TrainingTaskResponse(**task) if isinstance(task, dict) else task for task in tasks_data]
     
+    def list_tasks_by_out_id(
+        self, out_id: str, limit: int = 20, cursor: Optional[str] = None
+    ) -> TrainingTaskPage:
+        """Return one page of owned tasks matching an external ID."""
+        response = self.get(
+            "/studio/tasks", params=build_task_lookup_params(out_id, limit, cursor)
+        )
+        return TrainingTaskPage.model_validate(self._extract_result_data(response))
+
     def create(self, request: TrainingTaskCreateRequest) -> TrainingTaskCreateResponse:
         """
         Create a new studio task
@@ -70,6 +88,22 @@ class StudioClient(PyroMindClient):
         # Backend returns the task data directly in the data field
         return TrainingTaskCreateResponse(**data)
     
+    def _format_400_error(self, response: Any, error_data: Dict[str, Any]) -> str:
+        message = studio_result_error(error_data.get("detail"))
+        return message or super()._format_400_error(response, error_data)
+
+    def _extract_result_data(self, response: dict) -> Any:
+        message = studio_result_error(response)
+        if message is not None:
+            raise PyroMindAPIError(message, response=response)
+        return self._extract_data(response)
+
+    def _get_task(self, task_id: str) -> TrainingTaskResponse:
+        response = self.get(
+            f"/studio/tasks/{task_id}", response_log_filter=studio_result_log_body
+        )
+        return TrainingTaskResponse(**self._extract_result_data(response))
+
     def get_job(self, task_id: str) -> TrainingTaskResponse:
         """
         Get a specific studio task by ID
@@ -80,16 +114,11 @@ class StudioClient(PyroMindClient):
         Returns:
             TrainingTaskResponse object
         """
-        response = self.get(f"/studio/tasks/{task_id}")
-        # API returns {success: True, data: {...}} format
-        data = self._extract_data(response)
-        
-        # Backend returns the job data directly in the data field
-        return TrainingTaskResponse(**data)
+        return self._get_task(task_id)
     
     def get_task(self, task_id: str) -> TrainingTaskResponse:
         """
-        Get a specific studio task by ID (alias for get_job)
+        Get a specific studio task by ID
         
         Args:
             task_id: ID of the studio task to retrieve (can be int or str)
@@ -97,7 +126,7 @@ class StudioClient(PyroMindClient):
         Returns:
             TrainingTaskResponse object
         """
-        return self.get_job(task_id)
+        return self._get_task(task_id)
     
     def delete(self, task_id: str, force: bool = False) -> None:
         """
@@ -131,6 +160,17 @@ class StudioClient(PyroMindClient):
         # Fallback: try to construct from available data
         return TrainingTaskResponse(**data)
     
+    def get_node(
+        self, task_id: StudioTaskId, node_code: str
+    ) -> TrainingTaskNodeResponse:
+        """Fetch persisted input, output, and error details by public node code."""
+        response = self.get(
+            build_node_result_path(task_id),
+            params={"node_code": node_code},
+            response_log_filter=studio_result_log_body,
+        )
+        return TrainingTaskNodeResponse.model_validate(self._extract_result_data(response))
+
     def get_node_output(self, task_id: str, node_id: str) -> Optional[Dict[str, Any]]:
         """
         Get output results for a specific node in a studio task

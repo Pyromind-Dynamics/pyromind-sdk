@@ -53,6 +53,47 @@ def token_url(base_url: str) -> str:
     return f"{base_url.rstrip('/')}/{TOKEN_PATH}"
 
 
+#: 服务端 detail 的展示上限：足够定位（内部用户校验/集群权限），又不回显整段响应。
+_FAILURE_DETAIL_MAX = 200
+
+
+def _detail_from_payload(payload: object) -> str:
+    """取出门户给的原因（FastAPI 的 ``detail``），脱敏并截断。"""
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    if not isinstance(detail, str):
+        return ""
+    return redact_text(detail).strip()[:_FAILURE_DETAIL_MAX]
+
+
+def _failure_detail(response) -> str:
+    """尽力从错误响应里取 ``detail``；不是 JSON 就放弃（例如 WAF 的 HTML）。"""
+    try:
+        return _detail_from_payload(response.json())
+    except ValueError:
+        return ""
+
+
+def _rejected_message(
+    action: str, status: int, url: str, detail: str = ""
+) -> str:
+    """换票/发现被拒时的报错：带上门户的原因，404 再补基址归因。
+
+    门户的 403 有两类显式判断（非内部用户不能选 pre、账号没有该集群/环境权限），
+    只报状态码会让调用方无从下手；``detail`` 已在 :func:`_detail_from_payload`
+    脱敏。404 基本等于基址漏了 ``/api/v1`` 前缀——门户只在
+    ``/api/v1/auth/token`` 提供该路由。这里只补归因，不自动改写基址。
+    """
+    message = f"{action} rejected (HTTP {status}) at {url}"
+    if detail:
+        message += f": {detail}"
+    if status == 404:
+        message += (
+            " — the base URL must include the API version prefix, e.g. "
+            "https://api-portal.pyromind.ai/api/v1"
+        )
+    return message
+
+
 def _request_body(
     purpose: str,
     resource_type: Optional[str],
@@ -69,15 +110,25 @@ def _request_body(
     return body
 
 
-def _parse_token_response(payload: object, status: int) -> Tuple[str, int, str]:
+def _parse_token_response(
+    payload: object, status: int
+) -> Tuple[str, int, str, str]:
     if isinstance(payload, dict):
         data = payload.get("data")
         if isinstance(data, dict):
             token = str(data.get("token") or "")
             expires_in = int(data.get("expires_in") or 0)
             api_base_url = str(data.get("api_base_url") or "").strip()
+            # 公共参数：该集群 rift-gateway 的公网地址（host[:port]）。
+            # 平台未配置时为空串；docker-rt 连接数据面时会显式报错。
+            rift_gateway = str(data.get("rift_gateway") or "").strip()
             if token and expires_in > 0 and api_base_url:
-                return token, expires_in, api_base_url.rstrip("/")
+                return (
+                    token,
+                    expires_in,
+                    api_base_url.rstrip("/"),
+                    rift_gateway,
+                )
     raise TokenError(f"token exchange failed (HTTP {status}): malformed response")
 
 
@@ -111,7 +162,12 @@ def fetch_cluster_hosts(base_url: str, api_key: str) -> list[dict]:
         ) from exc
     if not response.ok:
         raise TokenError(
-            f"cluster discovery rejected (HTTP {response.status_code}) at {url}"
+            _rejected_message(
+                "cluster discovery",
+                response.status_code,
+                url,
+                _failure_detail(response),
+            )
         )
     try:
         payload = response.json()
@@ -147,13 +203,15 @@ def fetch_token(
     resource_id: Optional[str] = None,
     cluster: Optional[str] = None,
     timeout: int = REQUEST_TIMEOUT_S,
-) -> Tuple[str, int, str]:
+) -> Tuple[str, int, str, str]:
     """Exchange the long-lived key on the portal.
 
     ``resource_type``/``resource_id`` bind a WebSocket token to one object
-    (e.g. ``sandbox`` + ``sb-...``).  Returns ``(token, ttl_s, api_base_url)``
-    where ``api_base_url`` is the cluster-direct base URL every later request
-    must target.
+    (e.g. ``sandbox`` + ``sb-...``).  Returns
+    ``(token, ttl_s, api_base_url, rift_gateway)`` where ``api_base_url`` is
+    the cluster-direct base URL every later request must target and
+    ``rift_gateway`` is the platform-provided rift-gateway address
+    (``host[:port]``, empty when the platform has none for this cluster).
     """
     if not cluster:
         raise TokenError(
@@ -197,7 +255,12 @@ def fetch_token(
 
     if not response.ok:
         raise TokenError(
-            f"token exchange rejected (HTTP {response.status_code}) at {url}"
+            _rejected_message(
+                "token exchange",
+                response.status_code,
+                url,
+                _failure_detail(response),
+            )
         )
     try:
         payload = response.json()
@@ -217,7 +280,7 @@ async def async_fetch_token(
     resource_id: Optional[str] = None,
     cluster: Optional[str] = None,
     timeout: int = REQUEST_TIMEOUT_S,
-) -> Tuple[str, int, str]:
+) -> Tuple[str, int, str, str]:
     """Async variant of :func:`fetch_token`."""
     if not cluster:
         raise TokenError(
@@ -275,7 +338,11 @@ async def async_fetch_token(
         ) from last_exc
 
     if status >= 400:
-        raise TokenError(f"token exchange rejected (HTTP {status}) at {url}")
+        raise TokenError(
+            _rejected_message(
+                "token exchange", status, url, _detail_from_payload(payload)
+            )
+        )
     return _parse_token_response(payload, status)
 
 
@@ -299,6 +366,8 @@ class HttpTokenCache:
         self._lock = threading.Lock()
         #: Cluster-direct base URL returned by the portal exchange.
         self.api_base_url: Optional[str] = None
+        #: rift-gateway address (``host[:port]``) returned by the portal exchange.
+        self.api_rift_gateway: Optional[str] = None
 
     def _fresh_token(self) -> Optional[str]:
         """Cached token still inside its validity window (no I/O, no lock)."""
@@ -316,7 +385,7 @@ class HttpTokenCache:
                 return cached
         # 网络交换放在锁外：刷新期间其他线程仍能读到旧值，不会整段阻塞；
         # 并发刷新最多多换一次票，写入用锁保证不撕裂。
-        token, ttl, api_base_url = fetch_token(
+        token, ttl, api_base_url, rift_gateway = fetch_token(
             self._exchange_url,
             self._api_key,
             purpose=PURPOSE_HTTP,
@@ -326,6 +395,7 @@ class HttpTokenCache:
             self._token = token
             self._expires_at = time.monotonic() + ttl
             self.api_base_url = api_base_url
+            self.api_rift_gateway = rift_gateway
         return token
 
     def invalidate(self) -> None:
@@ -359,6 +429,8 @@ class AsyncHttpTokenCache:
         self._expires_at = 0.0
         #: Cluster-direct base URL returned by the portal exchange.
         self.api_base_url: Optional[str] = None
+        #: rift-gateway address (``host[:port]``) returned by the portal exchange.
+        self.api_rift_gateway: Optional[str] = None
 
     def _fresh_token(self) -> Optional[str]:
         if (
@@ -373,7 +445,7 @@ class AsyncHttpTokenCache:
             cached = self._fresh_token()
             if cached is not None:
                 return cached
-        token, ttl, api_base_url = await async_fetch_token(
+        token, ttl, api_base_url, rift_gateway = await async_fetch_token(
             self._exchange_url,
             self._api_key,
             purpose=PURPOSE_HTTP,
@@ -382,6 +454,7 @@ class AsyncHttpTokenCache:
         self._token = token
         self._expires_at = time.monotonic() + ttl
         self.api_base_url = api_base_url
+        self.api_rift_gateway = rift_gateway
         return token
 
     async def invalidate(self) -> None:

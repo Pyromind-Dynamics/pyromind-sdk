@@ -197,6 +197,28 @@ class TestStorageClientEndpoint:
         assert client.endpoint == "storage-us-west-2.pyromind.ai"
 
 
+class TestStorageClientCredentials:
+    """Storage has its own access key; the platform API key is not a fallback."""
+
+    def test_storage_access_key_overrides_api_key(self, monkeypatch):
+        monkeypatch.setenv("PYROMIND_API_KEY", "api-key")
+        monkeypatch.setenv("PYROMIND_STORAGE_ACCESS_KEY", "storage-ak")
+        client = StorageClient(secret_key="sk")
+        assert client.access_key == "storage-ak"
+
+    def test_api_key_not_used_when_storage_access_key_unset(self, monkeypatch):
+        import pytest
+        monkeypatch.setenv("PYROMIND_API_KEY", "api-key")
+        monkeypatch.delenv("PYROMIND_STORAGE_ACCESS_KEY", raising=False)
+        with pytest.raises(ValueError):
+            StorageClient(secret_key="sk")
+
+    def test_explicit_access_key_wins(self, monkeypatch):
+        monkeypatch.setenv("PYROMIND_STORAGE_ACCESS_KEY", "storage-ak")
+        client = StorageClient(access_key="explicit", secret_key="sk")
+        assert client.access_key == "explicit"
+
+
 class TestInferenceStartupArgs:
     def test_dict_startup_args_are_serialized_to_argv(self):
         request = InferenceJobRequest(
@@ -225,14 +247,25 @@ class TestInferenceStartupArgs:
 
 # --- control plane vs data plane ---
 
-class TestNonProdRequiresPortal:
-    def test_pre_cluster_without_base_url_fails_fast(self, monkeypatch):
-        """非 prod 集群 + 未设 PYROMIND_BASE_URL：显式失败，不能落到 prod 门户。"""
+class TestEnvironmentPortalSelection:
+    def test_pre_cluster_uses_the_pre_portal(self, monkeypatch):
+        """选中 pre 集群时直接使用 pre 门户，不需要显式基址。"""
         monkeypatch.delenv("PYROMIND_BASE_URL", raising=False)
-        with pytest.raises(ValueError, match="PYROMIND_BASE_URL"):
-            PyroMindClient(api_key="test-key", cluster="us-west-2#pre")
+        client = PyroMindClient(api_key="test-key", cluster="us-west-2#pre")
+        try:
+            assert client.base_url == "https://pre-api-portal.pyromind.ai/api/v1"
+        finally:
+            client.close()
 
-    def test_pre_cluster_with_base_url_is_ok(self, monkeypatch):
+    def test_pre2_cluster_uses_the_pre2_portal(self, monkeypatch):
+        monkeypatch.delenv("PYROMIND_BASE_URL", raising=False)
+        client = PyroMindClient(api_key="test-key", cluster="us-west-2#pre2")
+        try:
+            assert client.base_url == "https://pre2-api-portal.pyromind.ai/api/v1"
+        finally:
+            client.close()
+
+    def test_explicit_base_url_wins_for_pre_cluster(self, monkeypatch):
         monkeypatch.delenv("PYROMIND_BASE_URL", raising=False)
         client = PyroMindClient(
             api_key="test-key",
@@ -243,6 +276,11 @@ class TestNonProdRequiresPortal:
             assert client.exchange_base_url.startswith("https://pre-api-portal")
         finally:
             client.close()
+
+    def test_unknown_environment_fails_fast(self, monkeypatch):
+        monkeypatch.delenv("PYROMIND_BASE_URL", raising=False)
+        with pytest.raises(ValueError, match="unknown cluster environment"):
+            PyroMindClient(api_key="test-key", cluster="us-west-2#staging")
 
 
 class TestProfileClientBaseUrl:
@@ -283,3 +321,24 @@ class TestStorageCredentials:
             StorageClient(endpoint="https://storage.example.com")
 
         assert "PYROMIND_STORAGE_ACCESS_KEY" in str(exc.value)
+
+
+def test_rift_gateway_comes_from_the_platform_not_a_local_table(monkeypatch):
+    """网关地址由平台换票下发；本地不再有 cluster→gateway 硬编码表。"""
+    from pyromind_sdk import client  # noqa: F401
+    import pyromind_sdk.client.base as base_mod
+
+    assert not hasattr(base_mod, "resolve_rift_target_from_cluster")
+
+    monkeypatch.delenv("DOCKER_RT_RIFT_GATEWAY", raising=False)
+    monkeypatch.delenv("DOCKER_RT_RIFT_GATEWAY_TLS", raising=False)
+
+    from pyromind_sdk.rift.config import load_rift_config
+
+    cfg = load_rift_config("platform-rift.example:443")
+    assert cfg.gateway == "platform-rift.example:443"
+    assert cfg.gateway_tls is True
+
+    # 显式环境变量仍可在本地/调试时覆盖平台下发值。
+    monkeypatch.setenv("DOCKER_RT_RIFT_GATEWAY", "localhost:18080")
+    assert load_rift_config("platform-rift.example:443").gateway == "localhost:18080"

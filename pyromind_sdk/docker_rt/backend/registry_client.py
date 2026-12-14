@@ -13,9 +13,9 @@ moved out of it: kaniko always builds with ``--no-push`` and writes
 ``/workspace/docker_images/<tag>.tar``; this module pushes that archive from the
 daemon, after the sandbox is gone.
 
-Credentials come from ``DOCKER_RT_REGISTRY_USERNAME`` / ``..._PASSWORD`` only
-(see :func:`registry_push._credentials_from_env`). They are never written to a
-file, never passed to a sandbox, and never logged.
+Credentials are supplied by the caller. The push endpoint reads them from the
+Docker CLI config file (``~/.docker/config.json``, via :mod:`docker_config`);
+this module never reads the environment or a credential file itself.
 """
 
 from __future__ import annotations
@@ -27,10 +27,7 @@ import json
 import logging
 import os
 import re
-import shutil
 import tarfile
-import tempfile
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Callable
@@ -428,7 +425,8 @@ class _Registry:
             if response.status >= 400:
                 raise PushError(
                     f"registry {self.host} rejected the token request "
-                    f"({response.status}) — check DOCKER_RT_REGISTRY_USERNAME/PASSWORD"
+                    f"({response.status}) — check the `docker login {self.host}` "
+                    "credentials in ~/.docker/config.json"
                 )
             doc = json.loads(payload.decode("utf-8"))
         except OSError as exc:
@@ -553,9 +551,10 @@ def push_archive(
     dropped with this frame.
     """
     if not username or not password:
+        host, _repo, _tag = parse_destination(destination)
         raise PushError(
-            "no push credentials: set DOCKER_RT_REGISTRY_USERNAME and "
-            "DOCKER_RT_REGISTRY_PASSWORD (there is no config-file fallback)"
+            f"not logged in to {host}: run 'docker login {host}' so the Docker "
+            "CLI writes credentials to ~/.docker/config.json"
         )
     path = Path(archive_path)
     if not path.is_file():
@@ -565,7 +564,14 @@ def push_archive(
     if progress:
         progress(f"Pushing {destination} from {path.name}")
     client = _Registry(host, repo, username, password, insecure=insecure)
-    client.authenticate()
+    try:
+        client.authenticate()
+    except PushError as exc:
+        # ACR 不会自动建仓：仓库/命名空间缺失时通常就是 401/404 的裸拒绝。
+        raise PushError(
+            f"cannot push to {host}/{repo}: {exc} — the repository must already "
+            "exist in the registry (docker-rt does not create ACR repositories)"
+        ) from exc
     # One tar pass for the whole push: re-indexing per layer is O(layers²) on a
     # machine image with dozens of layers.
     with tarfile.open(path, "r:*") as tf:
@@ -606,137 +612,19 @@ def _archive_from_meta(directory: Path, destination: str) -> Path | None:
     return None
 
 
-def _find_archive_by_listing(
-    storage: object, bucket: str, prefix: str, destination: str
-) -> tuple[str, int]:
-    """Last resort when the index and the canonical name both miss."""
-    from .context_staging import _tag_variants
-    from .kaniko import image_archive_name
-
-    candidates = {image_archive_name(v) for v in _tag_variants(destination)}
-    entries = storage.list_files(prefix, bucket_name=bucket, recursive=True)  # type: ignore[attr-defined]
-    available: list[str] = []
-    hits: list[tuple[str, int]] = []
-    for entry in entries:
-        name = str(entry.get("object_name") or "")
-        if not name.endswith(".tar"):
-            continue
-        available.append(name.rsplit("/", 1)[-1])
-        base = name.rsplit("/", 1)[-1]
-        if any(base == cand or base.endswith("_" + cand) for cand in candidates):
-            hits.append((name, int(entry.get("size") or 0)))
-    if len(hits) == 1:
-        return hits[0]
-    if len(hits) > 1:
-        names = ", ".join(sorted(name.rsplit("/", 1)[-1] for name, _ in hits))
-        raise ArchiveNotFound(
-            f"{destination!r} matches several archives ({names}); push a fully "
-            "qualified image name"
-        )
-    shown = sorted(available)
-    repo = destination.rsplit(":", 1)[0]
-    needle = repo.rsplit("/", 1)[-1]
-    related = [name for name in shown if needle and needle in name]
-    if related:
-        tags = []
-        for name in related:
-            tail = name[name.index(needle) + len(needle) + 1 : -len(".tar")]
-            if tail:
-                tags.append(tail)
-        example = f"{repo}:{sorted(tags)[0]}" if tags else repo
-        raise ArchiveNotFound(
-            f"no archive for {destination!r}; this repository has tags: "
-            + ", ".join(sorted(tags))
-            + f" — push the full tag (e.g. docker push {example})"
-        )
-    trimmed = shown[:8]
-    more = f" … (+{len(shown) - len(trimmed)} more)" if len(shown) > len(trimmed) else ""
-    raise ArchiveNotFound(
-        f"no archive for {destination!r} in {prefix}/ (available: "
-        + (", ".join(trimmed) or "none")
-        + more
-        + ")"
-    )
-
-
-def _workspace_archive(
-    storage: object, bucket: str, destination: str
-) -> tuple[str, int | None]:
-    """Workspace object key and size for ``destination`` (index first)."""
-    from .context_staging import image_archive_object_name, lookup_image_archive
-
-    try:
-        entry = lookup_image_archive(destination)
-    except Exception:  # noqa: BLE001 - index is an optimisation, not a dependency
-        entry = None
-    if entry and entry.get("archive"):
-        key = str(entry["archive"])
-        size = int(entry.get("size") or 0)
-        if size <= 0:
-            # An index entry written by a build whose local cache fetch failed
-            # carries size 0. Ask storage for the real size, otherwise the
-            # download falls back to one slow stream instead of parallel ranges.
-            from . import workspace_storage
-
-            size = int(workspace_storage.object_size(storage, bucket, key) or 0)
-        return key, size or None
-    return image_archive_object_name(destination), None
-
-
-def _persist_to_cache(fetched: Path, destination: str, archive_key: str) -> None:
-    """Keep a gateway-downloaded archive locally: the next push skips the trip.
-
-    The gateway reads at ~0.1 MiB/s here, so re-downloading a 10 MiB archive on
-    every push costs minutes. Best-effort: a cache miss only costs speed.
-    """
-    try:
-        from .build_sandbox import image_cache_dir
-        from .kaniko import image_archive_name
-
-        cache_dir = image_cache_dir()
-        target = cache_dir / image_archive_name(destination)
-        if target.is_file():
-            return
-        tmp = target.with_name(target.name + ".part")
-        shutil.copyfile(fetched, tmp)
-        tmp.replace(target)
-        (cache_dir / (target.name + ".meta.json")).write_text(
-            json.dumps(
-                {
-                    "tags": [destination],
-                    "digest": "",
-                    "created": int(time.time()),
-                    "archive": archive_key,
-                },
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-    except Exception as exc:  # noqa: BLE001 - a cache miss only costs speed
-        logger.debug("could not cache %s locally: %s", destination, exc)
-
-
-def _download_message(name: str, done: int, total: int) -> str:
-    if total > 0:
-        pct = min(100, int(done * 100 / total))
-        return f"Downloading {name} — {_human_size(done)} / {_human_size(total)} ({pct}%)"
-    return f"Downloading {name} — {_human_size(done)}"
-
-
 def locate_archive(
     destination: str,
     *,
     images_dir: str,
-    progress: Callable[[str], None] | None = None,
 ) -> tuple[Path, Callable[[], None]]:
-    """Find the archive for ``destination``, downloading it if needed.
+    """Find the archive for ``destination`` on the local/shared filesystem.
 
-    Resolution order — each step is cheap and local before the slow gateway
-    read path is touched:
+    Resolution order — every step is a cheap local ``stat``, nothing is
+    downloaded:
 
     1. the local image cache written at build time (middleware file channel);
     2. the workspace mount, when the daemon runs in the same pod;
-    3. the workspace object storage, streamed into a temporary file.
+    3. the workspace index, whose archive path is on the same shared filesystem.
 
     Returns ``(path, cleanup)``; ``cleanup`` is a no-op for a local file.
     """
@@ -767,72 +655,22 @@ def locate_archive(
     if found is not None:
         return found, lambda: None
 
-    temp_name = ""
+    # 3) The workspace index names the archive on the same shared filesystem
+    #    (`docker_images/...`). This is the JupyterLab deployment: no storage
+    #    client, no download — either the file is on the mount or it is gone.
     try:
-        from . import workspace_storage
-        from .context_staging import (
-            _images_prefix,
-            connect_storage,
-            storage_cluster,
-        )
+        from .context_staging import lookup_image_archive, staging_workspace
 
-        storage, bucket = connect_storage(storage_cluster())
-        object_key, size = _workspace_archive(storage, bucket, destination)
-        name = object_key.rsplit("/", 1)[-1]
+        entry = lookup_image_archive(destination)
+        if entry and entry.get("archive"):
+            candidate = Path(staging_workspace()) / str(entry["archive"])
+            if candidate.is_file():
+                return candidate, lambda: None
+    except Exception as exc:  # noqa: BLE001 - index is a convenience, not a gate
+        logger.debug("workspace index lookup failed for %s: %s", destination, exc)
 
-        def report(done: int, total: int) -> None:
-            if progress is not None:
-                progress(_download_message(name, done, total))
-
-        temp = tempfile.NamedTemporaryFile(
-            prefix="docker-rt-push-", suffix=".tar", delete=False
-        )
-        temp.close()
-        temp_name = temp.name
-        try:
-            workspace_storage.download_to_file(
-                storage,
-                bucket,
-                object_key,
-                temp_name,
-                size=size,
-                progress=report,
-            )
-        except FileNotFoundError:
-            object_key, size = _find_archive_by_listing(
-                storage, bucket, _images_prefix(), destination
-            )
-            name = object_key.rsplit("/", 1)[-1]
-            if progress is not None:
-                progress(f"Found {name} in the workspace — downloading")
-            workspace_storage.download_to_file(
-                storage,
-                bucket,
-                object_key,
-                temp_name,
-                size=size or None,
-                progress=report,
-            )
-        _persist_to_cache(Path(temp_name), destination, object_key)
-    except ArchiveNotFound:
-        raise
-    except Exception as exc:  # noqa: BLE001 — surface as a push error, not a crash
-        if temp_name:
-            try:
-                os.unlink(temp_name)
-            except OSError:
-                pass
-        raise PushError(
-            f"image archive {local} is not readable here and could not be fetched "
-            f"from workspace storage: {exc}"
-        ) from exc
-
-    fetched = Path(temp_name)
-
-    def cleanup() -> None:
-        try:
-            fetched.unlink()
-        except OSError:
-            pass
-
-    return fetched, cleanup
+    raise ArchiveNotFound(
+        f"no local archive for {destination!r}: the image archive must exist in "
+        f"{images_dir} or the local image cache; docker-rt no longer downloads "
+        "from workspace storage"
+    )

@@ -4,11 +4,18 @@ Data models for PyroMind API Client SDK
 This module defines Pydantic models for request and response data structures.
 """
 
+import json
+from collections.abc import Mapping
 from typing import Optional, List, Dict, Any, Literal, Union
 from datetime import datetime, timedelta
 from enum import Enum
 from math import isfinite
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+#: Maximum serialized size of ``SandboxRequest.command`` / ``entrypoint``
+#: (JSON bytes, 60KB by default; the server uses the same limit).
+SANDBOX_COMMAND_MAX_BYTES = 60 * 1024
 
 
 # Common Models
@@ -219,6 +226,10 @@ class SandboxRequest(BaseModel):
             should not change it.
         env: **CUSTOM only.** Container environment variables (docker ``-e``
             style). Applied when the sandbox is created; ignored on update.
+        command: **CUSTOM only.** Container command (``docker run IMG cmd``),
+            overrides the image Cmd. Applied when the sandbox is created.
+        entrypoint: **CUSTOM only.** Entrypoint override (``docker
+            --entrypoint``); an explicit value voids the image Cmd.
     """
     sandbox_type: SandboxType
     resources: Optional[ResourceConfig] = None
@@ -281,6 +292,45 @@ class SandboxRequest(BaseModel):
             "Applied when the sandbox is created; ignored on update."
         ),
     )
+    command: Optional[List[str]] = Field(
+        default=None,
+        description=(
+            "CUSTOM only: container command (docker run IMG cmd), overrides "
+            "the image Cmd. Serialized size is limited to 60KB."
+        ),
+    )
+    entrypoint: Optional[List[str]] = Field(
+        default=None,
+        description=(
+            "CUSTOM only: entrypoint override (docker --entrypoint). An "
+            "explicit value (even an empty list) replaces the image "
+            "Entrypoint and voids the image Cmd. Serialized size is limited "
+            "to 60KB."
+        ),
+    )
+
+    @field_validator("command", "entrypoint", mode="before")
+    @classmethod
+    def _validate_argv_size(cls, value, info):
+        """Reject argv whose serialized form exceeds SANDBOX_COMMAND_MAX_BYTES."""
+        if value is None or not isinstance(value, (list, tuple)):
+            return value
+        # 与真实请求体口径一致：requests/aiohttp 的 json= 序列化都用
+        # ensure_ascii=True（非 ASCII 会转义成 \uXXXX），用 False 会低估报文大小。
+        payload = json.dumps(
+            [str(item) for item in value],
+            ensure_ascii=True,
+            separators=(",", ":"),
+        )
+        size = len(payload.encode("utf-8"))
+        if size > SANDBOX_COMMAND_MAX_BYTES:
+            label = info.field_name
+            raise ValueError(
+                f"sandbox {label} exceeds "
+                f"{SANDBOX_COMMAND_MAX_BYTES // 1024}KB limit "
+                f"({size} bytes; max {SANDBOX_COMMAND_MAX_BYTES})"
+            )
+        return value
 
     @field_validator("name", mode="before")
     @classmethod
@@ -381,6 +431,29 @@ class SandboxResponse(BaseModel):
         description=(
             "CUSTOM: whether the platform's shared read-only directories are "
             "mounted under /public/<dir>."
+        ),
+    )
+    rift_password: Optional[str] = Field(
+        default=None,
+        description=(
+            "Per-sandbox rift data-plane password used by docker-rt to "
+            "authenticate against rift-gateway. Sandbox-scoped; never the "
+            "account access key."
+        ),
+    )
+    rift_enabled: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Whether the sandbox template injects rift-client. False means a "
+            "legacy sandbox: docker-rt falls back to the middleware "
+            "terminal/exec-stream WebSockets for exec and cp."
+        ),
+    )
+    fail_reason: Optional[str] = Field(
+        default=None,
+        description=(
+            "Why the sandbox failed to start, from the platform's "
+            "last_event_reason feature."
         ),
     )
 
@@ -552,6 +625,19 @@ class SandboxExecResponse(BaseModel):
     returncode: int = Field(default=-1, description="Process exit code (0 = success, -1 = unknown)")
     exception_info: str = Field(default="", description="Infrastructure-level error message (empty on normal exec)")
     extra: Optional[Dict[str, Any]] = Field(default=None, description="Optional server-side metadata")
+    channel: Literal["rift", "middleware"] = Field(
+        default="middleware",
+        description=(
+            "数据面通道：rift 表示经 rift-gateway；middleware 表示回退到了"
+            "middleware 的 exec-stream。"
+        ),
+    )
+    fallback_reason: str = Field(
+        default="",
+        description=(
+            "channel=middleware 且确实发生过回退时的脱敏原因；正常路径为空。"
+        ),
+    )
 
 
 class SandboxExecStreamChunk(BaseModel):
@@ -568,6 +654,14 @@ class SandboxExecStreamChunk(BaseModel):
     returncode: Optional[int] = Field(
         default=None,
         description="Process exit code on the final exit chunk",
+    )
+    channel: Optional[Literal["rift", "middleware"]] = Field(
+        default=None,
+        description="数据面通道，只在 exit 块上给出。",
+    )
+    fallback_reason: Optional[str] = Field(
+        default=None,
+        description="回退到 middleware 的脱敏原因，只在 exit 块上给出。",
     )
 
 
@@ -781,17 +875,25 @@ class TrainingFramework(str, Enum):
 
 
 class TrainingTaskCreateRequest(BaseModel):
-    """Request model for creating a training task"""
+    """Create a task with optional out_id and metadata in workflow.execution_argos."""
     name: str
     workflow: Dict[str, Any]  # Workflow JSON structure similar to convert_workflow_to_prompt's workflow field
-    out_id: str  # Map external system task ID
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_top_level_out_id(cls, data: Any) -> Any:
+        if isinstance(data, Mapping) and "out_id" in data:
+            raise ValueError("Pass out_id inside workflow.execution_argos.")
+        return data
 
 
 class WorkflowRunRequest(BaseModel):
     """Request model for running a workflow with injected primitive node values"""
     workflow_name: str
     primitive_node_map: Dict[str, Any] = {}
-    execution_argos: Optional[list]
+    execution_argos: Optional[List[Optional[Dict[str, Any]]]] = Field(
+        default=None, description="Execution arguments, including optional out_id and metadata."
+    )
 
 
 class CreateTrainingNodeRequest(BaseModel):
@@ -810,8 +912,95 @@ class MoveNodeRequest(BaseModel):
     source_file_path: str = Field(..., description="New source file path")
 
 
-class TrainingTaskNodeInfo(BaseModel):
-    """Training task node information"""
+def _parse_studio_datetime(value: Any) -> Optional[datetime]:
+    """Parse Studio timestamps and treat invalid values as absent."""
+    if isinstance(value, datetime):
+        return value
+    if not isinstance(value, str):
+        return None
+
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        for date_format in (
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S.%f",
+        ):
+            try:
+                return datetime.strptime(value, date_format)
+            except ValueError:
+                continue
+    return None
+
+
+class TrainingTaskResultError(BaseModel):
+    """Historical structured error from a workflow or one of its nodes."""
+
+    code: str
+    message: Optional[str] = None
+    source: Optional[str] = None
+    node_code: Optional[str] = None
+    reason: Optional[str] = None
+    exit_code: Optional[int] = None
+    occurred_at: Optional[datetime] = None
+
+    @field_validator("occurred_at", mode="before")
+    @classmethod
+    def parse_occurred_at(cls, value: Any) -> Optional[datetime]:
+        return _parse_studio_datetime(value)
+
+
+class TrainingTaskResultErrorEntry(BaseModel):
+    """Error entry shared by workflow and node results."""
+
+    message: str
+    truncated: bool
+
+
+_TrainingTaskResultErrorValue = Union[
+    List[TrainingTaskResultErrorEntry], TrainingTaskResultError
+]
+
+
+class TrainingTaskNodeParameter(BaseModel):
+    """Persisted input or output with an optional size from historical responses."""
+
+    name: str
+    value: Any
+    truncated: bool
+    size_bytes: Optional[int] = None
+
+
+class TrainingTaskNodeResult(BaseModel):
+    """Persisted node result shared by task detail and single-node queries."""
+
+    name: Optional[str] = None
+    status: Optional[str] = None
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    input: Optional[List[TrainingTaskNodeParameter]] = None
+    outputs: Optional[List[TrainingTaskNodeParameter]] = None
+    error: Optional[_TrainingTaskResultErrorValue] = None
+    feature: Optional[Dict[str, Any]] = None
+
+    @field_validator("started_at", "finished_at", mode="before")
+    @classmethod
+    def parse_result_datetime(cls, value: Any) -> Optional[datetime]:
+        return _parse_studio_datetime(value)
+
+
+class TrainingTaskNodeResponse(BaseModel):
+    """Detail of a node addressed by its public code within a task."""
+
+    node_code: str
+    node: TrainingTaskNodeResult
+
+
+class TrainingTaskNodeInfo(TrainingTaskNodeResult):
+    """Task detail node result with legacy display and resource fields."""
+
+    node_code: Optional[str] = None
     node_id: int
     task_id: int
     node_name: str
@@ -985,30 +1174,8 @@ class TrainingTaskNodeInfo(BaseModel):
     
     @field_validator('start_at', 'end_at', mode='before')
     @classmethod
-    def parse_datetime(cls, v):
-        """Parse datetime from string if needed"""
-        if v is None:
-            return None
-        if isinstance(v, datetime):
-            return v
-        if isinstance(v, str):
-            try:
-                # Try ISO format first (most common)
-                return datetime.fromisoformat(v.replace('Z', '+00:00'))
-            except (ValueError, AttributeError):
-                try:
-                    # Try common datetime formats
-                    from datetime import datetime as dt
-                    # Try various formats
-                    for fmt in ['%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S', '%Y-%m-%dT%H:%M:%S.%f']:
-                        try:
-                            return dt.strptime(v, fmt)
-                        except ValueError:
-                            continue
-                    return None
-                except (ValueError, TypeError):
-                    return None
-        return None
+    def parse_datetime(cls, value: Any) -> Optional[datetime]:
+        return _parse_studio_datetime(value)
     
 
 
@@ -1033,35 +1200,39 @@ class TrainingTaskResponse(BaseModel):
     created_at: Optional[Union[str, datetime]] = None
     started_at: Optional[Union[str, datetime]] = None
     completed_at: Optional[Union[str, datetime]] = None
+    finished_at: Optional[datetime] = None
     expires_at: Optional[Union[str, datetime]] = None
     error_message: Optional[str] = None
+    user_id: Optional[str] = None
+    workflow_name: Optional[str] = None
+    execution_mode: Optional[str] = None
+    out_id: Optional[str] = None
+    metadata: Optional[Dict[str, Any]] = None
+    error: Optional[_TrainingTaskResultErrorValue] = None
     
-    @field_validator('created_at', 'started_at', 'completed_at', 'expires_at', mode='before')
+    @field_validator(
+        "created_at", "started_at", "completed_at", "finished_at", "expires_at",
+        mode="before",
+    )
     @classmethod
-    def parse_datetime(cls, v):
-        """Parse datetime from string if needed"""
-        if v is None:
-            return None
-        if isinstance(v, datetime):
-            return v
-        if isinstance(v, str):
-            try:
-                # Try ISO format first (most common)
-                return datetime.fromisoformat(v.replace('Z', '+00:00'))
-            except (ValueError, AttributeError):
-                try:
-                    # Try common datetime formats
-                    from datetime import datetime as dt
-                    # Try various formats
-                    for fmt in ['%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S', '%Y-%m-%dT%H:%M:%S.%f']:
-                        try:
-                            return dt.strptime(v, fmt)
-                        except ValueError:
-                            continue
-                    return None
-                except (ValueError, TypeError):
-                    return None
-        return None
+    def parse_datetime(cls, value: Any) -> Optional[datetime]:
+        return _parse_studio_datetime(value)
+
+
+class TrainingTaskSummary(BaseModel):
+    """Task returned by an external-ID lookup."""
+
+    task_id: str
+    out_id: str
+    name: Optional[str]
+    status: Optional[str]
+
+
+class TrainingTaskPage(BaseModel):
+    """One page of tasks ordered by descending task ID."""
+
+    items: List[TrainingTaskSummary]
+    next_cursor: Optional[str] = None
 
 
 class TrainingTaskListAPIResponse(BaseModel):

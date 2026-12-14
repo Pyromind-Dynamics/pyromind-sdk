@@ -27,34 +27,69 @@ def _session(stop_reason: str = ""):
 
 
 @pytest.mark.parametrize(
-    "foreground_cmd, stdin, tty, auto_remove, stop_reason, expected",
+    "foreground_cmd, stdin, tty, started_before_running, cmd, expected",
     [
-        # 非交互前台 run（docker run 不带 -i/-t）：foreground_cmd 有值 ⇒ 一直收尾（老行为）
-        (["sh"], False, False, False, "", True),
-        (["sh"], False, False, True, "", True),
-        # 交互 + --rm + PTY 先结束（用户 exit）⇒ 要删
-        (None, True, True, True, "peer-close-frame (code=1000)", True),
-        # 交互 + --rm，但客户端先走了（Ctrl-C / 断线）⇒ **不删**（docker attach 语义）
-        (None, True, True, True, "docker-client-write-failed: broken pipe", False),
-        # 交互但没有 --rm ⇒ 不做收尾
-        (None, True, True, False, "peer-close-frame (code=1000)", False),
-        # 既没命令、也不是交互 ⇒ 不是前台 run
-        (None, False, False, True, "", False),
+        # 非交互前台 run（docker run 不带 -i/-t）：有命令 ⇒ 一定是
+        (["sh"], False, False, True, ["sh"], True),
+        (["sh"], False, False, False, ["sh"], True),
+        # 交互前台 run：docker run 先开 attach 再 start ⇒ 早于 Running
+        (None, True, True, True, ["sh"], True),
+        # docker attach / start -a：attach 时容器已在 Running ⇒ 不动它
+        (None, True, True, False, ["sh"], False),
+        # 没有命令 ⇒ 不是可收尾的前台 run
+        (None, True, True, True, [], False),
+        (None, False, False, True, ["sh"], False),
     ],
 )
-def test_should_cleanup_foreground_run(
-    foreground_cmd, stdin, tty, auto_remove, stop_reason, expected
+def test_is_foreground_run(
+    foreground_cmd, stdin, tty, started_before_running, cmd, expected
 ):
-    """``--rm`` 的收尾判定（交互式 run 以前永远走不到这条路 ⇒ 容器残留）。"""
-    from ..aio_server import _should_cleanup_foreground_run
+    """前台 run 判定：attach 是否早于 Running 打开（2026-11-30 docker run -it 卡死）。"""
+    from ..aio_server import _is_foreground_run
 
     assert (
-        _should_cleanup_foreground_run(
+        _is_foreground_run(
             foreground_cmd=foreground_cmd,
             stdin=stdin,
             tty=tty,
-            record=_record(auto_remove=auto_remove),
-            session=_session(stop_reason),
+            record=_record(cmd=cmd),
+            started_before_running=started_before_running,
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    "started_before_running, stdin, tty, cmd, expected",
+    [
+        # docker run（无 -d/-i/-t）：attach 先于 Running 打开 ⇒ 前台 run
+        (True, False, False, ["echo", "drt042"], True),
+        # attach 到已运行容器 / start -a 后到达 ⇒ 不是前台 run
+        (False, False, False, ["echo", "drt042"], False),
+        # -it：PID1 仍跑 Cmd，attach 是额外 shell
+        (True, True, True, ["sh"], False),
+        (True, False, True, ["sh"], False),
+        # 没有命令 ⇒ 不需要占位
+        (True, False, False, [], False),
+    ],
+)
+def test_is_foreground_attach(
+    started_before_running, stdin, tty, cmd, expected
+):
+    """前台 run 判定：start 时要不要把 PID1 换成占位进程。
+
+    2026-12-01 现场：``docker run ubuntu:22.04 echo drt042`` 的 Cmd 同时被
+    PID1 和 attach 的 exec 跑两份，PID1 先退出 ⇒ Pod 反复重启 ⇒ 平台判
+    failed（exit 125）或 exec 流 4500 断开。
+    """
+    from ..aio_server import _is_foreground_attach
+
+    assert (
+        _is_foreground_attach(
+            started_before_running=started_before_running,
+            stdin=stdin,
+            tty=tty,
+            record=_record(cmd=cmd),
         )
         is expected
     )

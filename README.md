@@ -55,8 +55,7 @@ pyromind_sdk/
 ├── cli.py                            # Unified `pyromind` CLI
 ├── python_function_to_yaml_cli.py    # Python-to-YAML CLI
 ├── test_run_workflow_cli.py          # Workflow submission CLI
-├── exec_stream.py                    # Streaming sandbox exec helpers
-└── terminal.py                       # Interactive sandbox terminal
+└── exec_stream.py                    # Streaming sandbox exec helpers
 ```
 
 ## Requirements
@@ -97,8 +96,10 @@ with PyroMindAPIClient() as client:
     task = client.studio.create(
         TrainingTaskCreateRequest(
             name="my-workflow",
-            workflow={"nodes": [...]},
-            out_id="external-task-001",
+            workflow={
+                "nodes": [...],
+                "execution_argos": [{"out_id": "external-task-001"}],
+            },
         )
     )
     print(task.task_id)
@@ -168,7 +169,7 @@ The following tables are a complete index of the public service methods. Request
 | `get_internal_ip()` / `get_internal_ips()` | Get one or more cluster-internal IP addresses. |
 | `wait_for_sandbox_status()` | Wait until a sandbox reaches a target status. |
 | `update()` / `pause()` / `resume()` / `delete()` | Change configuration or manage lifecycle. |
-| `exec_command()` / `exec_command_stream()` | Run a command once or consume streamed stdout, stderr, and exit chunks. |
+| `exec_command()` / `exec_command_stream()` | Run a command once or consume streamed stdout, stderr, and exit chunks. Defaults to the rift data plane; on an unreachable rift it falls back to the middleware exec-stream silently and logs one WARNING. The response/exit chunk carries `channel` and `fallback_reason`. |
 | `read_file()` / `write_file()` / `delete_file()` | Read, upload, or remove files in a sandbox. |
 | `execute_action()` / `execute_batch_actions()` / `get_vnc()` | Async client only: desktop actions and VNC connection information. |
 
@@ -177,12 +178,58 @@ The following tables are a complete index of the public service methods. Request
 | Method | Purpose |
 | --- | --- |
 | `list()` / `create()` / `get_job()` / `get_task()` | List, create, and inspect training tasks. |
+| `list_tasks_by_out_id(out_id, limit=20, cursor=None)` | List the current user's matching tasks in descending task ID order. |
 | `stop()` / `delete()` | Stop or remove a task. |
+| `get_node(task_id, node_code)` | Read one node's saved inputs, outputs, status, and error by its public code. |
 | `get_node_output()` / `get_node_logs()` / `scroll_node_logs()` / `get_node_info()` / `reload_nodes()` | Inspect task logs, outputs, and available node definitions. |
 | `create_node()` / `delete_node_by_name()` / `move_node()` | Manage custom node definitions. |
 | `run_with_params()` | Run a stored workflow with supplied primitive-node values. |
 | `export_node_outputs()` | Export outputs for selected workflow nodes. |
 | `wait_for_task_completion()` / `create_and_wait()` | Wait for completion, optionally from task creation onward. |
+
+`get_task()` includes saved node results, `out_id`, and workflow metadata when the cluster returns them. To fetch one node, use its public `node_code`. The async client supports the same methods with `await`.
+
+Task and node result details use the same fields as decoded Kafka events. Each `input` or `outputs` entry has `name`, `value`, and `truncated`. Each `error` entry has `message` and `truncated`. The HTTP API returns these as JSON. The SDK also reads error objects and `size_bytes` from earlier responses. Use `model_dump(exclude_unset=True)` to serialize only the fields returned by the API.
+
+```python
+task = client.studio.get_task(task_id)
+result = client.studio.get_node(task_id, node_code="Raw/Code")
+for output in result.node.outputs or []:
+    print(output.name, output.value)
+if isinstance(result.node.error, list):
+    for error in result.node.error:
+        print(error.message)
+```
+
+For an external ID, `list_tasks_by_out_id()` returns `items` and `next_cursor`. Pass the cursor to fetch the next page. A null cursor marks the last page. The page size is 1–100. The same external ID may match several tasks.
+
+Pass `out_id` and `metadata` inside `workflow.execution_argos` with `create()`, or in the request's `execution_argos` with `run_with_params()`. Both sync and async clients use the same request models.
+
+```python
+from pyromind_sdk.client.models import TrainingTaskCreateRequest, WorkflowRunRequest
+
+submission = {"out_id": "agent#run", "metadata": {"run": "r42"}}
+create_request = TrainingTaskCreateRequest(
+    name="train",
+    workflow={
+        **workflow,
+        "execution_argos": [submission, *(workflow.get("execution_argos") or [])],
+    },
+)
+run_request = WorkflowRunRequest(workflow_name="train", execution_argos=[submission])
+```
+
+Decode a workflow or node Kafka event locally by passing the record value as JSON bytes, a JSON string, or a dictionary.
+
+```python
+from pyromind_sdk import decode_workflow_event
+
+event = decode_workflow_event(record.value)
+```
+
+The decoder restores `gzip+base64` result fields. Workflow and node `error` fields decode into arrays of entries with `message` and `truncated`. Historical messages can still decode into error objects or carry a separate zlib+Base64 `data.error_msg`. Kafka `input` and `outputs` entries provide `name`, `value`, and `truncated`. The decoder preserves `size_bytes` when present in older Kafka records.
+
+The decoder preserves `null` and `"[Omit]"`. If Kafka omits a whole `input` or `outputs` field, use `get_node()` to read the saved parameters. Values truncated in storage still appear as `"[Omit]"`. Malformed compressed payloads raise `ValueError` with the field path. Use `max_decoded_bytes` to set the total decompression limit, which defaults to 16 MiB.
 
 ### JupyterLab (`client.jupyter`)
 
@@ -219,10 +266,29 @@ The async client exposes this service as `client.instances`.
 | Method | Purpose |
 | --- | --- |
 | `get_user_info()` | Get account information, optionally including credit information. |
+| `get_user_clusters()` | List the cluster codes enabled for the account. |
 | `get_access_key()` / `get_storage_info()` | Get an access key or storage credentials. |
 | `add_key()` / `list_keys()` | Add and list SSH public keys. |
 
+### Storage API (`client.storage_api`)
+
+| Method | Purpose |
+| --- | --- |
+| `file_shares` / `shares` | Access same-cluster file share tasks. |
+| `transfers` / `transfer` | Access cross-cluster file transfer tasks. |
+| `submit()` / `list_page()` / `list()` | Submit and list cross-cluster transfers. |
+| `cancel()` / `delete()` / `clear_finished()` | Cancel, delete, or clear finished transfers. |
+
 `ProfileClient` is available only on the synchronous top-level client.
+
+### Storage API (`client.storage_api`)
+
+| Method | Purpose |
+| --- | --- |
+| `file_shares` / `shares` | Access same-cluster file share tasks. |
+| `transfers` / `transfer` | Access cross-cluster file transfer tasks. |
+| `submit()` / `list_page()` / `list()` | Submit and list cross-cluster transfers. |
+| `cancel()` / `delete()` / `clear_finished()` | Cancel, delete, or clear finished transfers. |
 
 ### Storage (`StorageClient`)
 
@@ -260,6 +326,58 @@ docker rm -f demo
 
 `docker-rt-context` switches the Docker CLI to the `docker-rt` endpoint. The daemon requires the Docker CLI and access to the configured cluster. Common lifecycle and exec commands are supported; image builds and port forwarding have additional behavior and constraints. `docker logs`, `docker events`, `docker compose`, `docker buildx`, and `docker network` are all intercepted by the CLI wrapper with a clear message, and BuildKit is unavailable. For the full matrix and the reason behind each gap, see the dedicated [`docker-rt` documentation](pyromind_sdk/docker_rt/README.md).
 
+### Command channel (rift)
+
+`docker exec`, interactive `docker exec -it` and `docker attach` **default to**
+the rift data plane; `docker cp` only has the rift channel. Pod Running is only a
+prerequisite: the **platform injects `rift-client` when it creates the sandbox
+Pod** (initContainer binary + per-sandbox token Secret), where it runs as PID 1
+(`--supervise`) and execs the user process. `docker-rt` uploads nothing; it waits
+until rift-client answers Ping and only then reports the container as
+Running/Up. exec calls go through the **rift gateway** (WebSocket tunnel on 8082)
+to the sandbox Service on port `7500` — this is not a runtime switch:
+
+```text
+docker exec              -> docker-rt -> rift gateway (auth) -> Service:7500 -> rift-client
+docker exec  (unreachable) -> docker-rt -> middleware exec-stream / terminal (silent, WARNING log)
+docker cp                -> docker-rt -> rift gateway (auth) -> Service:7500 -> rift-client
+```
+
+Requirements and behaviour:
+
+- Set `DOCKER_RT_RIFT_GATEWAY` to a reachable gateway (or `PYROMIND_CLUSTER`,
+  which resolves it from the SDK cluster map). Use
+  `DOCKER_RT_RIFT_GATEWAY_TLS=true` for a public-CA TLS endpoint, or
+  `DOCKER_RT_RIFT_GATEWAY_CA=/path/ca.pem` for a private CA. The gateway itself
+  is configured with `RIFT_AUTH_URL` pointing at the platform authorizer.
+  Without a gateway, exec falls back to the middleware channel; cp fails with
+  `[RIFT_UNAVAILABLE]`.
+- The rift-client Go sources and the injection image live in the standalone
+  `rift-client` repo; the SDK ships only the Python gRPC stubs and the proto.
+- `docker start` does not return until rift-client answers Ping
+  (`DOCKER_RT_RIFT_PING_ATTEMPTS` × `DOCKER_RT_RIFT_PING_INTERVAL`); if the
+  channel never comes up, start fails and the container is not reported as
+  Running. A live channel is re-checked every
+  `DOCKER_RT_RIFT_HEALTH_INTERVAL` seconds.
+- Fallback is silent for the caller and never re-runs a command: if the exec
+  request was already sent and the stream then breaks, the error is surfaced
+  instead of switching transports. Every fallback logs one redacted WARNING
+  (`reason=rift_not_ready` / `legacy_sandbox` / `rift_unavailable: ...`).
+- Sandboxes created **before** platform-side injection have no rift-client and
+  use the middleware channel (legacy fallback); `docker stop` + `docker start`
+  resumes the Pod and the platform refreshes the token Secret on resume.
+- The gateway compares the sandbox's per-sandbox rift password (from the
+  platform `get_sandbox` detail, never the account access key) against the
+  sandbox `Pipe` and forwards the same password as `x-rift-token`; the pod
+  reads it from the mounted Secret file (`0444`, so non-root image users can
+  read it too) and compares it in constant time. No public key, KV or signing
+  is involved.
+- Feishu alerts for an unreachable `rift-client` are emitted by the gateway
+  (it counts consecutive failures per sandbox), not by the local daemon.
+
+See [`pyromind_sdk/rift/README.md`](pyromind_sdk/rift/README.md)
+for the full environment-variable table.
+
 ## Custom workflow nodes
 
 The SDK can load node definitions from YAML and convert Python functions to node configuration. For example:
@@ -279,12 +397,11 @@ See [node SDK documentation](pyromind_sdk/README_CN.md) and the [examples](pyrom
 
 The client workflow package validates and converts workflow payloads between standard and lightweight representations. Its public helpers include `validate_workflow`, `validate_standard_format`, `to_workflow_lite`, `to_workflow_standard`, `WorkflowLiteConverter`, and `LayoutGenerator`.
 
-The `pyromind` command provides three user-facing tools:
+The `pyromind` command provides two user-facing tools:
 
 | Command | Purpose |
 | --- | --- |
 | `pyromind python-to-yaml <file> <function> --node-name <name>` | Statically analyze a Python function and print or write a YAML node definition. |
-| `pyromind terminal <sandbox-id>` | Open an interactive terminal in a running custom sandbox. Requires API key and cluster settings. |
 | `pyromind docker-rt` | Start the Docker-compatible runtime described below. |
 
 For example, write a node definition to a file:
