@@ -24,6 +24,7 @@ from .models import (
     SandboxRequest,
     SandboxResponse,
     SandboxPage,
+    SandboxSnapshot,
     ListQuery,
     parse_pagination,
     InternalIPResponse,
@@ -157,6 +158,7 @@ class SandboxClient(PyroMindClient):
             "port_mappings": sandbox_data.get("port_mappings"),
             "uid": sandbox_data.get("uid"),
             "mount_public_dir": sandbox_data.get("mount_public_dir"),
+            "start_type": sandbox_data.get("start_type"),
             "rift_password": sandbox_data.get("rift_password"),
             "rift_enabled": sandbox_data.get("rift_enabled"),
             "fail_reason": sandbox_data.get("fail_reason")
@@ -492,6 +494,42 @@ class SandboxClient(PyroMindClient):
             data = self._convert_sandbox_data(data, sandbox_id)
         
         return SandboxResponse(**data)
+
+    def create_snapshot(self, sandbox_id: str) -> SandboxResponse:
+        """Trigger a snapshot for an agent sandbox.
+
+        The server answers immediately with status ``Suspended``; the actual
+        suspend → create tag → revert runs in the background and flips the
+        sandbox back to ``Running`` when done (``Failed`` on error).
+
+        Args:
+            sandbox_id: ID of the agent sandbox.
+
+        Returns:
+            SandboxResponse with the current (suspended) status.
+        """
+        response = self.post(f"/sandboxes/{sandbox_id}/snapshots")
+        data = self._extract_data(response)
+        if isinstance(data, dict):
+            data = self._convert_sandbox_data(data, sandbox_id)
+        return SandboxResponse(**data)
+
+    def list_snapshots(self, sandbox_id: str) -> List[SandboxSnapshot]:
+        """List the snapshot tags of an agent sandbox's atespace."""
+        response = self.get(f"/sandboxes/{sandbox_id}/snapshots")
+        data = self._extract_data(response) or {}
+        items = data.get("snapshots", []) if isinstance(data, dict) else data
+        return [
+            SandboxSnapshot.from_api(item)
+            for item in (items or [])
+            if isinstance(item, dict)
+        ]
+
+    def get_snapshot(self, sandbox_id: str, tag_name: str) -> SandboxSnapshot:
+        """Get one snapshot tag of an agent sandbox."""
+        response = self.get(f"/sandboxes/{sandbox_id}/snapshots/{tag_name}")
+        data = self._extract_data(response) or {}
+        return SandboxSnapshot.from_api(data if isinstance(data, dict) else {})
 
 
     def exec_command(

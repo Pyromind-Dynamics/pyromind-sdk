@@ -167,6 +167,7 @@ with PyroMindAPIClient(
 | `get_internal_ip()` / `get_internal_ips()` | 获取一个或多个集群内网 IP。 |
 | `wait_for_sandbox_status()` | 等待沙箱到达指定状态。 |
 | `update()` / `pause()` / `resume()` / `delete()` | 更新配置或管理沙箱生命周期。 |
+| `create_snapshot()` / `list_snapshots()` / `get_snapshot()` | 仅 agent：打快照（返回 `Suspended`）、列出快照 tag、查询单个 tag。 |
 | `exec_command()` / `exec_command_stream()` | 一次性执行命令，或消费 stdout、stderr 和退出事件流。默认走 rift 数据面；不可达时静默回退 middleware exec-stream 并打一行 WARNING，响应/exit 块带 `channel` 与 `fallback_reason`。 |
 | `read_file()` / `write_file()` / `delete_file()` | 读取、上传或删除沙箱内文件。 |
 | `execute_action()` / `execute_batch_actions()` / `get_vnc()` | 仅异步客户端：执行桌面动作、批量动作和获取 VNC 连接信息。 |

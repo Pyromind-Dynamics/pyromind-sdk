@@ -91,9 +91,12 @@ class SandboxType(str, Enum):
             via ``read_file`` / ``write_file`` /
             ``delete_file`` endpoints; requires a user-provided container
             image via the ``image`` field.
+        AGENT: Agent sandbox running on Substrate (ActorTemplate + Actor).
+            Supports ``start_type`` = image / snapshot and ``snapshot_tag``.
     """
     OSWORLD = "osworld"
     CUSTOM = "custom"
+    AGENT = "agent"
 
     @classmethod
     def from_api(cls, value: str) -> 'SandboxType':
@@ -101,9 +104,22 @@ class SandboxType(str, Enum):
         mapping = {
             'osworld': 'osworld',
             'custom': 'custom',
+            'agent': 'agent',
         }
         normalized = mapping.get(value, value)
         return cls(normalized)
+
+
+class SandboxStartType(str, Enum):
+    """How an agent sandbox starts.
+
+    Attributes:
+        IMAGE: Start from the container image / ActorTemplate golden snapshot.
+        SNAPSHOT: Start from the given ``snapshot_tag`` (the tag's template is
+            reused; ``image`` is not required).
+    """
+    IMAGE = "image"
+    SNAPSHOT = "snapshot"
 
 
 class SandboxStatus(str, Enum):
@@ -113,7 +129,62 @@ class SandboxStatus(str, Enum):
     PENDING = "pending"
     RUNNING = "running"
     STOPPED = "stopped"
+    SUSPENDED = "suspended"
     ERROR = "error"
+
+
+class SandboxSnapshot(BaseModel):
+    """A snapshot tag of an agent sandbox.
+
+    The middleware returns the agent tag as returned by Substrate; this model
+    exposes the fields the SDK needs and keeps the rest out of the way.
+    """
+    name: str
+    status: Optional[str] = Field(
+        default=None,
+        description="Durable snapshot status, e.g. SNAPSHOT_STORAGE_STATUS_COMPLETED.",
+    )
+    scope: Optional[str] = Field(
+        default=None,
+        description="Tag scope: atespace (default) or published.",
+    )
+    source_actor: Optional[str] = Field(
+        default=None,
+        description="Actor whose snapshot this tag copies.",
+    )
+    actor_template_uid: Optional[str] = Field(
+        default=None,
+        description="ActorTemplate UID the snapshot was taken under.",
+    )
+    created_at: Optional[datetime] = None
+
+    @classmethod
+    def from_api(cls, payload: Dict[str, Any]) -> "SandboxSnapshot":
+        """Normalize a Substrate tag payload into the SDK model."""
+        payload = payload or {}
+        metadata = payload.get("metadata") or {}
+        status = payload.get("status") or {}
+        snapshot = status.get("snapshot") or {}
+        durable = (
+            snapshot.get("durableSnapshot")
+            or snapshot.get("durable_snapshot")
+            or {}
+        )
+        source = payload.get("sourceActor") or payload.get("source_actor") or {}
+        return cls(
+            name=str(metadata.get("name") or payload.get("name") or ""),
+            status=durable.get("status") or None,
+            scope=payload.get("scope") or None,
+            source_actor=source.get("name") or None,
+            actor_template_uid=(
+                status.get("actorTemplateUid")
+                or status.get("actor_template_uid")
+                or None
+            ),
+            created_at=(
+                metadata.get("createdAt") or metadata.get("created_at") or None
+            ),
+        )
 
 
 class ScreenResolution(BaseModel):
@@ -231,6 +302,22 @@ class SandboxRequest(BaseModel):
             --entrypoint``); an explicit value voids the image Cmd.
     """
     sandbox_type: SandboxType
+    start_type: Optional[SandboxStartType] = Field(
+        default=None,
+        description=(
+            "AGENT only: IMAGE starts from the image / template golden "
+            "snapshot; SNAPSHOT starts from ``snapshot_tag``. Omitted means "
+            "IMAGE unless ``snapshot_tag`` is provided."
+        ),
+    )
+    snapshot_tag: Optional[str] = Field(
+        default=None,
+        description=(
+            "AGENT only: snapshot tag to clone the Actor from. Requires "
+            "start_type=SNAPSHOT; command / entrypoint / env / volume_mounts "
+            "cannot be combined with it."
+        ),
+    )
     resources: Optional[ResourceConfig] = None
     configuration: Optional[SandboxConfiguration] = None
     name: Optional[str] = Field(
@@ -397,6 +484,10 @@ class SandboxResponse(BaseModel):
     id: str
     name: str
     type: SandboxType
+    start_type: Optional[SandboxStartType] = Field(
+        default=None,
+        description="AGENT only: image start or snapshot start.",
+    )
     status: str
     configuration: Optional[SandboxConfiguration] = None
     usage: Optional[SandboxUsage] = None

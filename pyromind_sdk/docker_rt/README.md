@@ -193,7 +193,7 @@ The daemon protects its API **only** with the transport. There is no token and n
 
 ### Build and push
 
-> Builds require a **Jupyter Pod** — `HOSTNAME` must match the Jupyter pod naming rule (`jupyter` / `jupyterlab`, optionally followed by `-<pod suffix>`) — and a writable `/workspace`; the context is copied directly there. There are **no storage credentials**: the workspace index and metadata sidecars are plain files under `/workspace/docker_images`, and neither `PYROMIND_STORAGE_ACCESS_KEY` nor `PYROMIND_STORAGE_SECRET_KEY` is read.
+> Builds require a **Jupyter Pod** — the daemon's hostname (kernel `socket.gethostname()`, falling back to the `HOSTNAME` environment variable) must match the Jupyter pod naming rule (`jupyter` / `jupyterlab`, optionally followed by `-<pod suffix>`) — and a writable `/workspace`; the context is copied directly there. There are **no storage credentials**: the workspace index and metadata sidecars are plain files under `/workspace/docker_images`, and neither `PYROMIND_STORAGE_ACCESS_KEY` nor `PYROMIND_STORAGE_SECRET_KEY` is read.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
