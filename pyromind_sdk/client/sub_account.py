@@ -109,7 +109,13 @@ class SubAccountClient(PyroMindClient):
         return self._extract_data(response)
 
     def delete_ssh_key(self, sub_id: int, key_id: int) -> Dict[str, Any]:
-        """删除公钥。删最后一枚且仍有有效分配时返回 `409 LAST_SSH_KEY_REQUIRED`。"""
+        """删除公钥。**最后一枚也可以删**（2026-12-14 口径变更）。
+
+        原先「仍有有效分配时删最后一枚返回 `409 LAST_SSH_KEY_REQUIRED`」的守卫
+        已删除：公钥数量与可分配性解耦。删光公钥后集群重建 Pipe 时该子账号
+        不再有登录项，SSH 进不去——**这正是正确结果**，没有公钥本来就不该
+        能访问实例。
+        """
         response = self.delete(f"/account/sub_accounts/{sub_id}/ssh_keys/{key_id}")
         return self._extract_data(response)
 
