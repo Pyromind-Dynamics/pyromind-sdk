@@ -296,9 +296,9 @@ class SandboxRequest(BaseModel):
             should not change it.
         env: **CUSTOM only.** Container environment variables (docker ``-e``
             style). Applied when the sandbox is created; ignored on update.
-        command: **CUSTOM only.** Container command (``docker run IMG cmd``),
+        command: **CUSTOM / AGENT.** Container command (``docker run IMG cmd``),
             overrides the image Cmd. Applied when the sandbox is created.
-        entrypoint: **CUSTOM only.** Entrypoint override (``docker
+        entrypoint: **CUSTOM / AGENT.** Entrypoint override (``docker
             --entrypoint``); an explicit value voids the image Cmd.
     """
     sandbox_type: SandboxType
@@ -381,14 +381,14 @@ class SandboxRequest(BaseModel):
     command: Optional[List[str]] = Field(
         default=None,
         description=(
-            "CUSTOM only: container command (docker run IMG cmd), overrides "
+            "CUSTOM / AGENT: container command (docker run IMG cmd), overrides "
             "the image Cmd. Serialized size is limited to 60KB."
         ),
     )
     entrypoint: Optional[List[str]] = Field(
         default=None,
         description=(
-            "CUSTOM only: entrypoint override (docker --entrypoint). An "
+            "CUSTOM / AGENT: entrypoint override (docker --entrypoint). An "
             "explicit value (even an empty list) replaces the image "
             "Entrypoint and voids the image Cmd. Serialized size is limited "
             "to 60KB."
