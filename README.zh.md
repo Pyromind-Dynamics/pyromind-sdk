@@ -96,8 +96,10 @@ with PyroMindAPIClient() as client:
     task = client.studio.create(
         TrainingTaskCreateRequest(
             name="my-workflow",
-            workflow={"nodes": [...]},
-            out_id="external-task-001",
+            workflow={
+                "nodes": [...],
+                "execution_argos": [{"out_id": "external-task-001"}],
+            },
         )
     )
     print(task.task_id)
@@ -116,7 +118,9 @@ with PyroMindAPIClient() as client:
 | `client.jupyter` | JupyterLab 实例 |
 | `client.inference` | 推理任务 |
 | `client.echomind` | EchoMind 实例 |
+| `client.evaluations` | 评测任务、运行、ATIF 结果和资源文件 |
 | `client.profile` | 用户信息和 SSH 密钥 |
+| `client.storage` | 跨集群文件共享任务 |
 
 异步应用可使用 `PyroMindAsyncAPIClient`：
 
@@ -149,6 +153,26 @@ with PyroMindAPIClient(
     sandboxes = client.sandboxes.list()
 ```
 
+### 集群显卡
+
+`get_gpu_info()` 返回当前集群的显卡产品及可用状态，包括 `name`、`display_name`、`memory`、`disable`、`status` 和 `available`。`status="exhausted"` 表示售罄；`disable=true` 表示该产品在当前区域未启用。
+只有 `sufficient` / `moderate` / `critical` 且未禁用时 `available` 才为 `true`；指标服务没有返回状态或返回 `unknown` 时，`available` 为 `false`，避免把状态未知误判为可分配。
+
+将显卡传给评测工作流时，`extra_params.gpu_product` 应使用 `display_name`（例如 `NVIDIA-H100-NVL`）；`name` 是资源接口使用的短值（例如 `H100`）。
+
+```python
+gpus = client.get_gpu_info()
+available = client.get_gpu_info(available_only=True)
+for gpu in available:
+    print(gpu.name, gpu.display_name, gpu.memory, gpu.status)
+```
+
+异步客户端用法相同：
+
+```python
+gpus = await client.get_gpu_info(available_only=True)
+```
+
 ### 存储客户端
 
 `StorageClient` 需独立于 `PyroMindAPIClient` 创建，提供文件和对象存储操作，例如列出、上传、下载文件及检查文件是否存在。配置方式和示例见 [API 客户端指南](pyromind_sdk/client/README_CN.md)。
@@ -177,12 +201,58 @@ with PyroMindAPIClient(
 | 方法 | 用途 |
 | --- | --- |
 | `list()` / `create()` / `get_job()` / `get_task()` | 列出、创建和查询训练任务。 |
+| `list_tasks_by_out_id(out_id, limit=20, cursor=None)` | 按外部标识查询当前用户的任务，按任务 ID 降序返回。 |
 | `stop()` / `delete()` | 停止或删除任务。 |
+| `get_node(task_id, node_code)` | 按公开节点编码查询已保存的输入、输出、状态和异常。 |
 | `get_node_output()` / `get_node_logs()` / `scroll_node_logs()` / `get_node_info()` / `reload_nodes()` | 查询节点日志、任务输出和可用节点定义。 |
 | `create_node()` / `delete_node_by_name()` / `move_node()` | 管理自定义节点定义。 |
 | `run_with_params()` | 为已保存工作流注入原始节点参数并运行。 |
 | `export_node_outputs()` | 导出指定工作流节点的输出。 |
 | `wait_for_task_completion()` / `create_and_wait()` | 等待任务完成，或从创建后开始等待。 |
+
+`get_task()` 可读取集群返回的节点结果、`out_id` 和工作流元数据。查询单个节点时传入公开的 `node_code`。异步客户端使用相同方法，通过 `await` 调用。
+
+任务和节点详情使用与 Kafka 解码结果相同的字段。`input` 和 `outputs` 每项包含 `name`、`value` 和 `truncated`，`error` 数组每项包含 `message` 和 `truncated`。HTTP 接口直接返回 JSON。SDK 仍可读取旧响应中的错误对象和 `size_bytes`。使用 `model_dump(exclude_unset=True)` 可只导出接口实际返回的字段。
+
+```python
+task = client.studio.get_task(task_id)
+result = client.studio.get_node(task_id, node_code="Raw/Code")
+for output in result.node.outputs or []:
+    print(output.name, output.value)
+if isinstance(result.node.error, list):
+    for error in result.node.error:
+        print(error.message)
+```
+
+`list_tasks_by_out_id()` 返回 `items` 和 `next_cursor`。查询下一页时传入返回的游标，游标为空表示已到最后一页。每页支持 1–100 条，同一外部标识可匹配多条任务。
+
+`create()` 从 `workflow.execution_argos` 接收 `out_id` 和 `metadata`，`run_with_params()` 从请求顶层的 `execution_argos` 接收这两个字段。同步和异步客户端使用相同的请求模型。
+
+```python
+from pyromind_sdk.client.models import TrainingTaskCreateRequest, WorkflowRunRequest
+
+submission = {"out_id": "agent#run", "metadata": {"run": "r42"}}
+create_request = TrainingTaskCreateRequest(
+    name="train",
+    workflow={
+        **workflow,
+        "execution_argos": [submission, *(workflow.get("execution_argos") or [])],
+    },
+)
+run_request = WorkflowRunRequest(workflow_name="train", execution_argos=[submission])
+```
+
+将 Kafka 消息值传给本地解码函数，可接收 JSON 字节串、JSON 字符串或字典。
+
+```python
+from pyromind_sdk import decode_workflow_event
+
+event = decode_workflow_event(record.value)
+```
+
+函数解码 `gzip+base64` 结果字段。工作流和节点的 `error` 解压后是数组，每项包含 `message` 和 `truncated`。历史消息中的错误对象和使用 zlib 与 Base64 编码的 `data.error_msg` 仍可解码。Kafka 的 `input` 和 `outputs` 每项包含 `name`、`value` 和 `truncated`。历史 Kafka 消息带有 `size_bytes` 时，解码会保留该字段。
+
+解码保留 `null` 和 `"[Omit]"`。Kafka 省略整个 `input` 或 `outputs` 字段时，可用 `get_node()` 查询已保存的参数。入库时已裁剪的值仍显示为 `"[Omit]"`。压缩数据格式错误时抛出带字段路径的 `ValueError`。解压总量默认上限为 16 MiB，可通过 `max_decoded_bytes` 调整。
 
 ### JupyterLab (`client.jupyter`)
 
@@ -214,6 +284,30 @@ with PyroMindAPIClient(
 | `get_internal_ip()` | 获取任务的集群内网 IP。 |
 | `pause()` / `resume()` | 暂停或恢复任务。 |
 
+### 评测 (`client.evaluations`)
+
+| 方法 | 用途 |
+| --- | --- |
+| `list_scripts()` / `list_workflows()` / `list_workflow_nodes()` | 查询内置脚本、已保存的工作流，以及某个工作流里的可执行节点。 |
+| `list_jobs()` / `create_job()` / `get_job()` / `update_job()` / `delete_job()` | 创建和管理评测任务。 |
+| `create_run()` / `list_runs()` / `get_run()` / `wait_run()` / `stop_run()` / `delete_run()` | 提交运行、轮询、等待完成、停止和删除运行。 |
+| `read_atif()` / `read_atifs()` | 读取一份 ATIF（一份运行产出多份时取第一份），或读取本次运行的全部 ATIF。 |
+| `read_asset()` | 读取与运行 ATIF 同目录的文件，或 `/workspace/...` 绝对路径下的文件，例如轨迹里引用的图片。 |
+
+同步和异步客户端都通过 `client.evaluations` 暴露该服务。`wait_run()` 在到达超时时间后运行仍未结束时抛出 `EvaluationRunTimeout`（可从 `pyromind_sdk` 导入）。业务错误统一以 HTTP 400 返回，请根据 `PyroMindAPIError.error_code`（`"404"`、`"409"`、`"413"` 等）分支，而不是 `status_code`。
+
+### 文件共享 API (`client.storage`)
+
+| 方法 | 用途 |
+| --- | --- |
+| `list()` / `list_page()` | 列出文件共享任务，支持分页。 |
+| `submit()` | 提交跨集群文件共享任务。 |
+| `cancel()` | 取消待执行的共享任务。 |
+| `clear_finished()` | 清理已完成的任务记录。 |
+| `delete()` | 从当前用户的列表里隐藏终态任务。 |
+
+同步和异步客户端都通过 `client.storage` 暴露该服务。
+
 ### 用户信息 (`client.profile`)
 
 | 方法 | 用途 |
@@ -222,6 +316,7 @@ with PyroMindAPIClient(
 | `get_user_clusters()` | 列出账户已开通的集群编码。 |
 | `get_access_key()` / `get_storage_info()` | 获取访问密钥或存储凭据。 |
 | `add_key()` / `list_keys()` | 添加和列出 SSH 公钥。 |
+| `get_user_clusters()` | 列出当前账户已开通的集群编码。 |
 
 ### 存储 API (`client.storage_api`)
 

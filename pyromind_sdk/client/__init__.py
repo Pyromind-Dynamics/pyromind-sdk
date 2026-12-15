@@ -11,10 +11,18 @@ from .inference import InferenceClient
 from .studio import StudioClient
 from .storage import StorageClient
 from .echomind import EchoMindClient
+from .evaluation import (
+    AsyncEvaluationClient,
+    EvaluationAsset,
+    EvaluationClient,
+    EvaluationJobCreateRequest,
+    EvaluationRunTimeout,
+)
 from .profile import ProfileClient
 from .storage_api import FileShareResource, StorageAPIClient
 from .client import PyroMindAPIClient
 from .workflow import (
+    decode_workflow_event,
     validate_workflow,
     ValidationError
 )
@@ -40,12 +48,16 @@ from .models import (
     FileShareStatus,
     FileShareTask,
     FileShareTaskDisplay,
+    GpuInfo,
     InferencePage,
     InternalIPResponse,
     JupyterPage,
     ListQuery,
     SandboxPage,
     SandboxExecStreamChunk,
+    TrainingTaskNodeResponse,
+    TrainingTaskPage,
+    TrainingTaskSummary,
 )
 
 __all__ = [
@@ -58,10 +70,15 @@ __all__ = [
     "StudioClient",
     "StorageClient",
     "EchoMindClient",
+    "EvaluationClient",
+    "EvaluationJobCreateRequest",
+    "EvaluationRunTimeout",
+    "EvaluationAsset",
     "ProfileClient",
     "StorageAPIClient",
     "FileShareResource",
     "PyroMindAPIClient",
+    "decode_workflow_event",
     "validate_workflow",
     "ValidationError",
     # Async clients
@@ -74,8 +91,10 @@ __all__ = [
     "AsyncStorageAPIClient",
     "AsyncFileShareResource",
     "AsyncEchoMindClient",
+    "AsyncEvaluationClient",
     "PyroMindAsyncAPIClient",
     "InternalIPResponse",
+    "GpuInfo",
     "SandboxPage",
     "JupyterPage",
     "InferencePage",
@@ -92,4 +111,7 @@ __all__ = [
     "FileShareDeleteResponse",
     "ListQuery",
     "SandboxExecStreamChunk",
+    "TrainingTaskNodeResponse",
+    "TrainingTaskPage",
+    "TrainingTaskSummary",
 ]

@@ -96,8 +96,10 @@ with PyroMindAPIClient() as client:
     task = client.studio.create(
         TrainingTaskCreateRequest(
             name="my-workflow",
-            workflow={"nodes": [...]},
-            out_id="external-task-001",
+            workflow={
+                "nodes": [...],
+                "execution_argos": [{"out_id": "external-task-001"}],
+            },
         )
     )
     print(task.task_id)
@@ -116,7 +118,9 @@ The synchronous client exposes these service clients:
 | `client.jupyter` | JupyterLab instances |
 | `client.inference` | Inference jobs |
 | `client.echomind` | EchoMind instances |
+| `client.evaluations` | Evaluation jobs, runs, ATIF results, and assets |
 | `client.profile` | User profile and SSH keys |
+| `client.storage` | Cross-cluster file-share tasks |
 
 For asynchronous applications, use `PyroMindAsyncAPIClient`:
 
@@ -149,6 +153,26 @@ with PyroMindAPIClient(
     sandboxes = client.sandboxes.list()
 ```
 
+### Cluster GPUs
+
+`get_gpu_info()` lists the GPU products for the current cluster and whether each is available. The response includes `name`, `display_name`, `memory`, `disable`, `status`, and `available`. `status="exhausted"` means the GPU is sold out; `disable=true` means the product is not enabled in this region.
+`available` is true only for `sufficient` / `moderate` / `critical` statuses on enabled products. A missing or `unknown` status is treated as unavailable so callers do not select a GPU whose capacity could not be verified.
+
+When passing a GPU to an evaluation workflow, use `display_name` for `extra_params.gpu_product` (for example `NVIDIA-H100-NVL`); `name` is the short resource value (for example `H100`).
+
+```python
+gpus = client.get_gpu_info()
+available = client.get_gpu_info(available_only=True)
+for gpu in available:
+    print(gpu.name, gpu.display_name, gpu.memory, gpu.status)
+```
+
+The async client exposes the same method:
+
+```python
+gpus = await client.get_gpu_info(available_only=True)
+```
+
 ### Storage client
 
 `StorageClient` is constructed separately from `PyroMindAPIClient` and provides file and object-storage operations such as listing, uploading, downloading, and checking files. See the [API client guide](pyromind_sdk/client/README.md#storage-operations) for configuration and examples.
@@ -177,12 +201,58 @@ The following tables are a complete index of the public service methods. Request
 | Method | Purpose |
 | --- | --- |
 | `list()` / `create()` / `get_job()` / `get_task()` | List, create, and inspect training tasks. |
+| `list_tasks_by_out_id(out_id, limit=20, cursor=None)` | List the current user's matching tasks in descending task ID order. |
 | `stop()` / `delete()` | Stop or remove a task. |
+| `get_node(task_id, node_code)` | Read one node's saved inputs, outputs, status, and error by its public code. |
 | `get_node_output()` / `get_node_logs()` / `scroll_node_logs()` / `get_node_info()` / `reload_nodes()` | Inspect task logs, outputs, and available node definitions. |
 | `create_node()` / `delete_node_by_name()` / `move_node()` | Manage custom node definitions. |
 | `run_with_params()` | Run a stored workflow with supplied primitive-node values. |
 | `export_node_outputs()` | Export outputs for selected workflow nodes. |
 | `wait_for_task_completion()` / `create_and_wait()` | Wait for completion, optionally from task creation onward. |
+
+`get_task()` includes saved node results, `out_id`, and workflow metadata when the cluster returns them. To fetch one node, use its public `node_code`. The async client supports the same methods with `await`.
+
+Task and node result details use the same fields as decoded Kafka events. Each `input` or `outputs` entry has `name`, `value`, and `truncated`. Each `error` entry has `message` and `truncated`. The HTTP API returns these as JSON. The SDK also reads error objects and `size_bytes` from earlier responses. Use `model_dump(exclude_unset=True)` to serialize only the fields returned by the API.
+
+```python
+task = client.studio.get_task(task_id)
+result = client.studio.get_node(task_id, node_code="Raw/Code")
+for output in result.node.outputs or []:
+    print(output.name, output.value)
+if isinstance(result.node.error, list):
+    for error in result.node.error:
+        print(error.message)
+```
+
+For an external ID, `list_tasks_by_out_id()` returns `items` and `next_cursor`. Pass the cursor to fetch the next page. A null cursor marks the last page. The page size is 1–100. The same external ID may match several tasks.
+
+Pass `out_id` and `metadata` inside `workflow.execution_argos` with `create()`, or in the request's `execution_argos` with `run_with_params()`. Both sync and async clients use the same request models.
+
+```python
+from pyromind_sdk.client.models import TrainingTaskCreateRequest, WorkflowRunRequest
+
+submission = {"out_id": "agent#run", "metadata": {"run": "r42"}}
+create_request = TrainingTaskCreateRequest(
+    name="train",
+    workflow={
+        **workflow,
+        "execution_argos": [submission, *(workflow.get("execution_argos") or [])],
+    },
+)
+run_request = WorkflowRunRequest(workflow_name="train", execution_argos=[submission])
+```
+
+Decode a workflow or node Kafka event locally by passing the record value as JSON bytes, a JSON string, or a dictionary.
+
+```python
+from pyromind_sdk import decode_workflow_event
+
+event = decode_workflow_event(record.value)
+```
+
+The decoder restores `gzip+base64` result fields. Workflow and node `error` fields decode into arrays of entries with `message` and `truncated`. Historical messages can still decode into error objects or carry a separate zlib+Base64 `data.error_msg`. Kafka `input` and `outputs` entries provide `name`, `value`, and `truncated`. The decoder preserves `size_bytes` when present in older Kafka records.
+
+The decoder preserves `null` and `"[Omit]"`. If Kafka omits a whole `input` or `outputs` field, use `get_node()` to read the saved parameters. Values truncated in storage still appear as `"[Omit]"`. Malformed compressed payloads raise `ValueError` with the field path. Use `max_decoded_bytes` to set the total decompression limit, which defaults to 16 MiB.
 
 ### JupyterLab (`client.jupyter`)
 
@@ -214,6 +284,30 @@ The async client exposes this service as `client.instances`.
 | `get_internal_ip()` | Get a job's cluster-internal IP address. |
 | `pause()` / `resume()` | Suspend or resume a job. |
 
+### Evaluation (`client.evaluations`)
+
+| Method | Purpose |
+| --- | --- |
+| `list_scripts()` / `list_workflows()` / `list_workflow_nodes()` | Discover built-in scripts, saved workflows, and the executable nodes of one workflow. |
+| `list_jobs()` / `create_job()` / `get_job()` / `update_job()` / `delete_job()` | Create and manage evaluation jobs. |
+| `create_run()` / `list_runs()` / `get_run()` / `wait_run()` / `stop_run()` / `delete_run()` | Submit, poll, wait for, stop, and delete runs. |
+| `read_atif()` / `read_atifs()` | Read one ATIF document (the first when a run produced several) or every ATIF of a run. |
+| `read_asset()` | Read a file stored next to the run's ATIF or at an absolute `/workspace/...` path, such as images referenced by the trajectory. |
+
+Both clients expose this service as `client.evaluations`. `wait_run()` raises `EvaluationRunTimeout` (importable from `pyromind_sdk`) when the run is still active at the deadline. Business errors come back as HTTP 400; branch on `PyroMindAPIError.error_code` (`"404"`, `"409"`, `"413"`, ...) rather than `status_code`.
+
+### File share API (`client.storage`)
+
+| Method | Purpose |
+| --- | --- |
+| `list()` / `list_page()` | List file-share tasks, optionally paged. |
+| `submit()` | Submit a cross-cluster file-share task. |
+| `cancel()` | Cancel a pending share task. |
+| `clear_finished()` | Clear finished tasks from the task list. |
+| `delete()` | Hide terminal tasks from the current user's list. |
+
+Both clients expose this service as `client.storage`.
+
 ### Profile (`client.profile`)
 
 | Method | Purpose |
@@ -222,6 +316,7 @@ The async client exposes this service as `client.instances`.
 | `get_user_clusters()` | List the cluster codes enabled for the account. |
 | `get_access_key()` / `get_storage_info()` | Get an access key or storage credentials. |
 | `add_key()` / `list_keys()` | Add and list SSH public keys. |
+| `get_user_clusters()` | List the cluster codes enabled for the signed-in account. |
 
 ### Storage API (`client.storage_api`)
 

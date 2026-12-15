@@ -64,6 +64,10 @@ from .client import (
     StorageClient,
     PyroMindAPIClient,
     EchoMindClient,
+    EvaluationClient,
+    EvaluationAsset,
+    EvaluationJobCreateRequest,
+    EvaluationRunTimeout,
     ProfileClient,
     StorageAPIClient,
     # Async clients
@@ -74,6 +78,7 @@ from .client import (
     AsyncInferenceClient,
     AsyncStudioClient,
     AsyncEchoMindClient,
+    AsyncEvaluationClient,
     AsyncStorageAPIClient,
     PyroMindAsyncAPIClient,
 )
@@ -84,6 +89,7 @@ from .client.models import (
     ExecutionMode,
     EchoMindJobRequest,
     EchoMindJobResponse,
+    GpuInfo,
     InternalIPResponse,
     ResourceConfig,
     VolumeMount,
@@ -97,12 +103,16 @@ from .client.models import (
     TransferActionResponse,
     TransferClearResponse,
     SandboxExecStreamChunk,
+    TrainingTaskNodeResponse,
+    TrainingTaskPage,
+    TrainingTaskSummary,
 )
 
 # Export workflow functionality
 from .client.workflow import (
     WorkflowLiteConverter,
     LayoutGenerator,
+    decode_workflow_event,
     to_workflow_lite,
     to_workflow_standard,
     validate_standard_format,
@@ -160,6 +170,10 @@ __all__ = [
     "StorageClient",
     "PyroMindAPIClient",
     "EchoMindClient",
+    "EvaluationClient",
+    "EvaluationAsset",
+    "EvaluationJobCreateRequest",
+    "EvaluationRunTimeout",
     "ProfileClient",
     "StorageAPIClient",
     # Async clients
@@ -170,6 +184,7 @@ __all__ = [
     "AsyncInferenceClient",
     "AsyncStudioClient",
     "AsyncEchoMindClient",
+    "AsyncEvaluationClient",
     "AsyncStorageAPIClient",
     "PyroMindAsyncAPIClient",
     # Models
@@ -177,11 +192,15 @@ __all__ = [
     "ExecutionMode",
     "EchoMindJobRequest",
     "EchoMindJobResponse",
+    "GpuInfo",
     "InternalIPResponse",
     "ResourceConfig",
     "VolumeMount",
     "PortMapping",
     "SandboxExecStreamChunk",
+    "TrainingTaskNodeResponse",
+    "TrainingTaskPage",
+    "TrainingTaskSummary",
     "TransferRequest",
     "TransferLocation",
     "TransferTask",
@@ -193,6 +212,7 @@ __all__ = [
     # Workflow functionality
     "WorkflowLiteConverter",
     "LayoutGenerator",
+    "decode_workflow_event",
     "to_workflow_lite",
     "to_workflow_standard",
     "validate_standard_format",
