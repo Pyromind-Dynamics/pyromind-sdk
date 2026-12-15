@@ -74,6 +74,18 @@ def test_get_models_accepts_normalized_widget_options() -> None:
     assert extract_model_options(payload) == MODELS
 
 
+def test_get_models_accepts_tuple_enum() -> None:
+    payload = _nodes_payload(["STRING", {"enum": tuple(MODELS)}])
+
+    assert extract_model_options(payload) == MODELS
+
+
+def test_get_models_unwraps_a_single_nested_option_list() -> None:
+    payload = _nodes_payload([MODELS])
+
+    assert extract_model_options(payload) == MODELS
+
+
 def test_get_models_prefers_the_system_node() -> None:
     payload = {
         "data": {
@@ -91,6 +103,32 @@ def test_get_models_prefers_the_system_node() -> None:
             ]
         }
     }
+
+    assert extract_model_options(payload) == MODELS
+
+
+def test_get_models_prefers_system_even_when_a_typeless_node_comes_first() -> None:
+    payload = {
+        "data": {
+            "nodes": [
+                {
+                    "name": "CloneAndCacheModel",
+                    "input": {"required": {"model": ["STRING", {"enum": ["fallback/model"]}]}},
+                },
+                {
+                    "name": "CloneAndCacheModel",
+                    "node_type": "system",
+                    "input": {"required": {"model": ["STRING", {"enum": MODELS}]}},
+                },
+            ]
+        }
+    }
+
+    assert extract_model_options(payload) == MODELS
+
+
+def test_get_models_falls_back_to_a_node_without_node_type() -> None:
+    payload = _nodes_payload(["STRING", {"enum": MODELS}])
 
     assert extract_model_options(payload) == MODELS
 

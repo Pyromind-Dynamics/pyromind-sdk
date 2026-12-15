@@ -167,8 +167,8 @@ class PyroMindAsyncAPIClient:
 
         Returns:
             Model identifiers in the order the backend reports them. An empty
-            list means the cluster has no template models or the caller cannot
-            read the Studio node catalog.
+            list means the cluster has no template models or the node catalog
+            has no model enum.
         """
         response = await self._base_client.get(
             NODES_ENDPOINT,

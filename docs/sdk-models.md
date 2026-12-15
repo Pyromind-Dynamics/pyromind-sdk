@@ -165,7 +165,7 @@ SDK get_models()
 
 ### 6.2 目录结构
 
-模型必须位于 `models_*` 目录下的**两层**路径：
+模型应按 `models_*/厂商/模型/` 组织；扫描返回的是 `models_*` 下第二层的路径：
 
 ```text
 /mnt/juicefs/template/
@@ -182,6 +182,8 @@ SDK get_models()
 - 遍历 `/mnt/juicefs/template` 下所有以 `models_` 开头的目录；
 - `min_depth=1, max_depth=2`，实际返回的是 `models_*/厂商/模型` 这一层；
 - 去重后排序。
+
+> 注意：匹配条件是 `startswith("models_")`，所以 `models_backup`、`models_tmp` 之类的目录也会被扫描。运维应避免在 `template/` 下放临时或备份目录。
 
 因此：
 
@@ -233,10 +235,16 @@ volumes:
 
 ### 8.2 抛出异常
 
-以下情况 SDK 会抛 `PyroMindAPIError`：
+换票阶段失败会抛 `TokenError`（可从 `pyromind_sdk.token` 导入）：
 
-- `401`：API key / token 无效；
-- `403`：账号没有当前集群权限；
+- API key 无效或过期；
+- 账号没有当前集群权限（门户返回 403）；
+- 门户不可用或返回 5xx。
+
+换票成功后的接口请求失败会抛 `PyroMindAPIError`：
+
+- `401`：集群 middleware 拒绝 token；
+- `403`：集群侧拒绝访问；
 - `404`：目标集群 middleware 版本过旧，没有 `/api/v1/nodes`；
 - 网络错误、超时、5xx。
 
@@ -244,8 +252,8 @@ volumes:
 
 后端对扫描结果有进程内缓存（按用户 + 占位符 key）。新增模型目录后，可能需要：
 
-- 重启 middleware 进程；或
-- 由平台侧清理缓存。
+- 重启 middleware 进程；
+- 或由平台侧显式调用 `CachedFunctionRegistry.clear_cache()`（当前没有对外接口）。
 
 仅仅在 JuiceFS 里放入新目录，不保证下一次 `get_models()` 立刻可见。
 

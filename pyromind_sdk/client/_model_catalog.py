@@ -19,7 +19,9 @@ NODES_ENDPOINT = "/nodes"
 
 def _string_list(value: Any) -> List[str]:
     """Return non-empty, de-duplicated strings while preserving order."""
-    if not isinstance(value, list):
+    if isinstance(value, (list, tuple)) and len(value) == 1 and isinstance(value[0], (list, tuple)):
+        value = value[0]
+    if not isinstance(value, (list, tuple, set)):
         return []
     result: List[str] = []
     for item in value:
@@ -84,6 +86,7 @@ def extract_model_options(payload: Any) -> List[str]:
     if not isinstance(nodes, list):
         return []
 
+    fallback: List[str] = []
     for node in nodes:
         if not isinstance(node, dict):
             continue
@@ -91,11 +94,10 @@ def extract_model_options(payload: Any) -> List[str]:
             continue
 
         # A user/share node can share the built-in name; only the system node
-        # carries the cluster template catalog. Skip known non-system values
-        # instead of requiring an exact "system" string, so a response that
-        # omits node_type (older middleware) still works.
-        node_type = node.get("node_type")
-        if str(node_type or "").strip().lower() in {"user", "share"}:
+        # carries the cluster template catalog. Prefer an explicit system node
+        # and keep a missing node_type as fallback for older middleware.
+        node_type = str(node.get("node_type") or "").strip().lower()
+        if node_type in {"user", "share"}:
             continue
 
         input_def = node.get("input")
@@ -107,7 +109,12 @@ def extract_model_options(payload: Any) -> List[str]:
             if not isinstance(fields, dict):
                 continue
             options = _enum_from_field_spec(fields.get(MODEL_FIELD_NAME))
-            if options:
+            if not options:
+                continue
+            if node_type == "system":
                 return options
+            if not fallback:
+                fallback = options
+            break
 
-    return []
+    return fallback
