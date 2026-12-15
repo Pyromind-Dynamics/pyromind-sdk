@@ -8,6 +8,11 @@ from __future__ import annotations
 
 from typing import List
 
+from ._model_catalog import (
+    MODEL_NODE_NAME,
+    NODES_ENDPOINT,
+    extract_model_options,
+)
 from .async_base import PyroMindAsyncClient as _PyroMindAsyncClientBase
 from .async_echomind import AsyncEchoMindClient
 from .evaluation import AsyncEvaluationClient
@@ -150,6 +155,26 @@ class PyroMindAsyncAPIClient:
         if available_only:
             gpus = [gpu for gpu in gpus if gpu.available]
         return gpus
+
+    async def get_models(self) -> List[str]:
+        """Return model identifiers available in the current cluster (async).
+
+        The list is the same one the Studio **Clone Model** node offers. The
+        cluster middleware derives it from that cluster's JuiceFS template
+        directory, so it is scoped by the client's ``cluster`` / ``X-Cluster``
+        like every other API call. Values are the identifiers accepted by the
+        node, for example ``"Qwen/Qwen3-0.6B"``.
+
+        Returns:
+            Model identifiers in the order the backend reports them. An empty
+            list means the cluster has no template models or the caller cannot
+            read the Studio node catalog.
+        """
+        response = await self._base_client.get(
+            NODES_ENDPOINT,
+            params={"names": MODEL_NODE_NAME},
+        )
+        return extract_model_options(self._base_client._extract_data(response))
 
     async def close(self):
         """Close all client sessions"""
