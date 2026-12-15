@@ -556,7 +556,7 @@ class AsyncSandboxClient(PyroMindAsyncClient):
         """Trigger a snapshot for an agent sandbox (async).
 
         The server answers immediately with status ``Suspended``; the actual
-        suspend → create tag → revert runs in the background and flips the
+        suspend → create tag → resume runs in the background and flips the
         sandbox back to ``Running`` when done (``Failed`` on error).
         """
         response = await self.post(f"/sandboxes/{sandbox_id}/snapshots")
