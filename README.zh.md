@@ -173,6 +173,24 @@ for gpu in available:
 gpus = await client.get_gpu_info(available_only=True)
 ```
 
+### 集群模型
+
+`get_models()` 返回当前集群可用的模型标识。返回值与 Studio **Clone Model** 节点的下拉选项一致（例如 `Qwen/Qwen3-0.6B`），由集群中间件从该集群的模板存储目录解析得到；和其他接口一样，结果由客户端的 `cluster` / `X-Cluster` 决定。
+
+完整契约、数据来源和排查步骤见 [查询集群模型](docs/sdk-models.md)。
+
+```python
+models = client.get_models()
+for model in models:
+    print(model)
+```
+
+异步客户端用法相同：
+
+```python
+models = await client.get_models()
+```
+
 ### 存储客户端
 
 `StorageClient` 需独立于 `PyroMindAPIClient` 创建，提供文件和对象存储操作，例如列出、上传、下载文件及检查文件是否存在。配置方式和示例见 [API 客户端指南](pyromind_sdk/client/README_CN.md)。

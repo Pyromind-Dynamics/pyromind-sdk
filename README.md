@@ -173,6 +173,24 @@ The async client exposes the same method:
 gpus = await client.get_gpu_info(available_only=True)
 ```
 
+### Cluster models
+
+`get_models()` lists the model identifiers available in the current cluster. The values match the options offered by the Studio **Clone Model** node (for example `Qwen/Qwen3-0.6B`), and the cluster middleware derives them from that cluster's template storage. The result is scoped by the client's `cluster` / `X-Cluster` like every other API call.
+
+See [Query cluster models](docs/sdk-models.md) for the full contract, data source, and troubleshooting.
+
+```python
+models = client.get_models()
+for model in models:
+    print(model)
+```
+
+The async client exposes the same method:
+
+```python
+models = await client.get_models()
+```
+
 ### Storage client
 
 `StorageClient` is constructed separately from `PyroMindAPIClient` and provides file and object-storage operations such as listing, uploading, downloading, and checking files. See the [API client guide](pyromind_sdk/client/README.md#storage-operations) for configuration and examples.
