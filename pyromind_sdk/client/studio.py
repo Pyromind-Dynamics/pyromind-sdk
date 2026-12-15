@@ -8,6 +8,11 @@ import logging
 import time
 from typing import List, Dict, Any, Optional
 from .base import PyroMindClient, PyroMindAPIError
+from ._dsl_submission import (
+    handle_dsl_submission_error,
+    parse_dsl_submission_response,
+    prepare_dsl_submission,
+)
 from ._node_logs import build_node_logs_request, extract_node_logs
 from ._studio_results import (
     StudioTaskId,
@@ -25,6 +30,7 @@ from .models import (
     TrainingTaskResponse,
     WorkflowRunRequest,
 )
+from .trace import ensure_trace_id, trace_scope
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +93,30 @@ class StudioClient(PyroMindClient):
         
         # Backend returns the task data directly in the data field
         return TrainingTaskCreateResponse(**data)
+
+    def submit_dsl(
+        self, dsl: str, *, name: str, out_id: Optional[str] = None
+    ) -> TrainingTaskCreateResponse:
+        """Validate and submit DSL source using the existing Studio create endpoint.
+
+        Pass an out_id of up to 255 characters. The SDK generates one if
+        out_id is omitted, None, or empty. Validation failures raise
+        DslSubmissionValidationError. If the outcome is unknown,
+        DslSubmissionUnknownError exposes the out_id for lookup.
+        """
+        submission = prepare_dsl_submission(dsl, name, out_id)
+        with trace_scope(ensure_trace_id()):
+            try:
+                response = self.post(
+                    "/studio/tasks", json_data=submission.request.model_dump(),
+                    retry=False, allow_redirects=False,
+                )
+            except PyroMindAPIError as exc:
+                handle_dsl_submission_error(exc, submission)
+                raise
+            return parse_dsl_submission_response(
+                response, submission, PyroMindAPIError
+            )
     
     def _format_400_error(self, response: Any, error_data: Dict[str, Any]) -> str:
         message = studio_result_error(error_data.get("detail"))
