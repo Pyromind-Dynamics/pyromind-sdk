@@ -330,6 +330,7 @@ def _platform_validation_report(
     secrets = tuple(sorted(set(_secret_values(submission.request.workflow)), key=len, reverse=True))
     details = _object(error.get("details"))
     data = _object(envelope.get("data"))
+    task_id = details.get("task_id", data.get("task_id"))
     result = _object(details.get("validation_result")) or _object(data.get("validation_result"))
     issues = _platform_validation_issues(result, submission, secrets)
     if not issues:
@@ -341,6 +342,7 @@ def _platform_validation_report(
     return DslSubmissionValidationReport(
         stage="platform_validation",
         code=_VALIDATION_FAILED,
+        task_id=str(task_id) if type(task_id) is int else _text(task_id),
         out_id=submission.out_id,
         trace_id=extract_trace_id(failure.headers),
         errors=issues,

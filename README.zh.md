@@ -257,7 +257,9 @@ except DslSubmissionUnknownError as exc:
     candidates = client.studio.list_tasks_by_out_id(exc.out_id)
 ```
 
-校验报告通过 `stage` 区分本地 DSL 错误与平台校验错误。平台结构化校验项命中本次提交的节点时，SDK 返回 `node_code`、`dsl_variable` 和 `dsl_line`，并保留平台提供的校验项错误码、消息和参数名。旧平台只返回摘要时，SDK 以工作流级错误报告。受理结果未知时，用原客户端和集群按游标查找并核对原任务，再判断能否重提。
+校验报告通过 `stage` 区分本地 DSL 错误与平台校验错误。平台在校验失败时返回已创建的任务 ID，SDK 将其保存在 `exc.report.task_id`，可用 `client.studio.get_task(exc.report.task_id)` 查看失败记录。本地校验失败或平台未提供 ID 时，该字段为 `None`。
+
+平台结构化校验项命中本次提交的节点时，SDK 返回 `node_code`、`dsl_variable` 和 `dsl_line`，并保留平台提供的校验项错误码、消息和参数名。旧平台只返回摘要时，SDK 以工作流级错误报告。受理结果未知时，用原客户端和集群按游标查找并核对原任务，再判断能否重提。
 
 将 Kafka 消息值传给本地解码函数，可接收 JSON 字节串、JSON 字符串或字典。
 

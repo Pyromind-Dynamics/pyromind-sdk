@@ -257,7 +257,9 @@ except DslSubmissionUnknownError as exc:
     candidates = client.studio.list_tasks_by_out_id(exc.out_id)
 ```
 
-The validation report's `stage` distinguishes local DSL errors from platform validation errors. When a structured platform error identifies a node in the submitted DSL, the report includes its `node_code`, `dsl_variable`, and `dsl_line`. It also preserves the platform issue code, message, and parameter name when supplied. A legacy summary is reported at workflow scope. If submission acceptance is unknown, follow pagination and confirm the original task with the same client and cluster before considering another submission.
+The validation report's `stage` distinguishes local DSL errors from platform validation errors. If Studio returns the ID of a task it created before validation failed, use `client.studio.get_task(exc.report.task_id)` to inspect the failed task. The ID is `None` for local validation errors or when the platform omits it.
+
+When a structured platform error identifies a node in the submitted DSL, the report includes its `node_code`, `dsl_variable`, and `dsl_line`. It also preserves the platform issue code, message, and parameter name when supplied. A legacy summary is reported at workflow scope. If submission acceptance is unknown, follow pagination and confirm the original task with the same client and cluster before considering another submission.
 
 Decode a workflow or node Kafka event locally by passing the record value as JSON bytes, a JSON string, or a dictionary.
 

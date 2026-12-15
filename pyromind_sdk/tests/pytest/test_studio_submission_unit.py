@@ -317,13 +317,22 @@ def test_submit_dsl_maps_structured_platform_validation_errors(studio, business_
         ],
         "warnings": [{"code": "UNUSED_PARAMETER", "message": "Unused parameter"}],
     }
+    details = {
+        "task_id": 1679 if business_failure else "1679",
+        "validation_result": result,
+    }
     if business_failure:
-        post = _stub_post(studio, body={
-            "success": False, "error_code": code, "message": "Validation failed",
-            "data": {"validation_result": result},
-        })
+        post = _stub_post(
+            studio,
+            body={
+                "success": False,
+                "error_code": code,
+                "message": "Validation failed",
+                "data": details,
+            },
+        )
     else:
-        error = {"code": code, "message": "Validation failed", "details": {"validation_result": result}}
+        error = {"code": code, "message": "Validation failed", "details": details}
         post = _stub_post(studio, error=_api_error(studio, 400, {"detail": {"error": error}}))
 
     with pytest.raises(DslSubmissionValidationError) as caught:
@@ -331,7 +340,8 @@ def test_submit_dsl_maps_structured_platform_validation_errors(studio, business_
 
     post.assert_called_once()
     report = caught.value.report
-    assert (report.stage, report.code, report.task_id, report.out_id) == ("platform_validation", code, None, _OUT_ID)
+    assert (report.stage, report.code) == ("platform_validation", code)
+    assert (report.task_id, report.out_id) == ("1679", _OUT_ID)
     assert report.trace_id == (None if business_failure else "trace-123")
     assert [
         (issue.scope, issue.node_code, issue.dsl_variable, issue.dsl_line, issue.issue_code, issue.field,
@@ -342,6 +352,22 @@ def test_submit_dsl_maps_structured_platform_validation_errors(studio, business_
         ("node", "train", "train", 3, "WORKFLOW_SCHEMA_INVALID", None, "Invalid node input"),
         ("workflow", None, None, None, "NODE_INFO_UNAVAILABLE", None, "Node definitions are unavailable"),
     ]
+
+
+@pytest.mark.parametrize("task_id", [None, "", "  ", False, 1.5, {"id": 1679}])
+def test_submit_dsl_ignores_invalid_validation_task_id(studio, task_id):
+    details = {
+        "task_id": task_id,
+        "validation_result": {"errors": [{"message": "Invalid input"}]},
+    }
+    error = {"code": "WORKFLOW_VALIDATION_FAILED", "details": details}
+    _stub_post(studio, error=_api_error(studio, 400, {"detail": {"error": error}}))
+
+    with pytest.raises(DslSubmissionValidationError) as caught:
+        _call(studio.submit_dsl, _DSL, name="train")
+
+    assert caught.value.report.task_id is None
+    assert caught.value.report.errors[0].error[0].message == "Invalid input"
 
 
 def test_submit_dsl_maps_unknown_node_to_source(studio):
@@ -363,6 +389,7 @@ def test_submit_dsl_maps_unknown_node_to_source(studio):
 
     report = caught.value.report
     assert report.stage == "platform_validation"
+    assert report.task_id is None
     (issue,) = report.errors
     assert (issue.scope, issue.issue_code) == ("node", "NODE_INFO_UNAVAILABLE")
     assert (issue.node_code, issue.dsl_variable, issue.dsl_line) == ("missing", "run", 2)
