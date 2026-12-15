@@ -218,6 +218,7 @@ models = await client.get_models()
 | 方法 | 用途 |
 | --- | --- |
 | `list()` / `create()` / `get_job()` / `get_task()` | 列出、创建和查询训练任务。 |
+| `submit_dsl(dsl, *, name, out_id=None)` | 在内存中转换 Python DSL 源码并提交 Studio 任务。 |
 | `list_tasks_by_out_id(out_id, limit=20, cursor=None)` | 按外部标识查询当前用户的任务，按任务 ID 降序返回。 |
 | `stop()` / `delete()` | 停止或删除任务。 |
 | `get_node(task_id, node_code)` | 按公开节点编码查询已保存的输入、输出、状态和异常。 |
@@ -258,6 +259,25 @@ create_request = TrainingTaskCreateRequest(
 )
 run_request = WorkflowRunRequest(workflow_name="train", execution_argos=[submission])
 ```
+
+将 Python DSL 源码直接传给 `submit_dsl()`，返回与 `create()` 相同的 `TrainingTaskCreateResponse`。异步客户端使用相同参数，通过 `await` 调用。源码位置仅保留在本次调用的内存中，供提交校验报告使用。
+
+SDK 原样提交 1–255 个字符的自定义业务号 `out_id`。省略、传 `None` 或空字符串时，SDK 为每次提交生成新的 `sdk-dsl:<UUIDv4>`。
+
+```python
+from pyromind_sdk import DslSubmissionUnknownError, DslSubmissionValidationError
+
+try:
+    task = client.studio.submit_dsl(dsl_source, name="train", out_id="agent#run")
+except DslSubmissionValidationError as exc:
+    validation = exc.report.model_dump()
+except DslSubmissionUnknownError as exc:
+    candidates = client.studio.list_tasks_by_out_id(exc.out_id)
+```
+
+校验报告通过 `stage` 区分本地 DSL 错误与平台校验错误。平台在校验失败时返回已创建的任务 ID，SDK 将其保存在 `exc.report.task_id`，可用 `client.studio.get_task(exc.report.task_id)` 查看失败记录。本地校验失败或平台未提供 ID 时，该字段为 `None`。
+
+平台结构化校验项命中本次提交的节点时，SDK 返回 `node_code`、`dsl_variable` 和 `dsl_line`，并保留平台提供的校验项错误码、消息和参数名。旧平台只返回摘要时，SDK 以工作流级错误报告。受理结果未知时，用原客户端和集群按游标查找并核对原任务，再判断能否重提。
 
 将 Kafka 消息值传给本地解码函数，可接收 JSON 字节串、JSON 字符串或字典。
 
@@ -475,12 +495,9 @@ pyromind python-to-yaml examples.py uppercase \
 
 ## 开发
 
-安装项目和开发依赖后运行测试：
+本地运行单测时，按 [CI 单测配置](.github/workflows/unit-tests.yml) 选择 Python 版本并安装依赖。分别使用其中的 SDK 和 `docker-rt` 单测命令，保留 SDK 单测的排除项。
 
-```bash
-pip install -e ".[dev]"
-pytest
-```
+运行集成测试前，选择具体用例并核对 Portal 地址、目标集群和凭据。部分用例默认访问生产环境，可能创建或删除集群资源。
 
 ## 许可证
 

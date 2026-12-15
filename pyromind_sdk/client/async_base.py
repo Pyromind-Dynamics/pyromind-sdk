@@ -308,9 +308,10 @@ class PyroMindAsyncClient:
     ) -> Dict[str, Any]:
         """Extract error data from response, handling JSON parse failures"""
         try:
-            return await response.json()
+            data = await response.json()
         except Exception:
             return {"message": await response.text()}
+        return data if isinstance(data, dict) else {}
 
     def _truncate_error_message(self, error_data: Dict[str, Any], max_length: int = 500) -> Dict[str, Any]:
         """Truncate error message to avoid flooding logs"""

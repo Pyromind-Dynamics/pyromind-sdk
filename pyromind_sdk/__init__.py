@@ -83,6 +83,11 @@ from .client import (
     PyroMindAsyncAPIClient,
 )
 
+from .client._dsl_submission import (
+    DslSubmissionUnknownError,
+    DslSubmissionValidationError,
+)
+
 # Export models
 from .client.models import (
     ApiMode,
@@ -201,6 +206,8 @@ __all__ = [
     "TrainingTaskNodeResponse",
     "TrainingTaskPage",
     "TrainingTaskSummary",
+    "DslSubmissionUnknownError",
+    "DslSubmissionValidationError",
     "TransferRequest",
     "TransferLocation",
     "TransferTask",

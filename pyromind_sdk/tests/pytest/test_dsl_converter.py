@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from pyromind_sdk.client._dsl_submission import prepare_dsl_submission
 from pyromind_sdk.client.workflow.dsl_converter import DslConverter
 
 HERE = Path(__file__).parent
@@ -175,3 +176,143 @@ def test_to_python_keeps_title_in_one_utf8_comment(title):
     assert isinstance(assignment, ast.Assign)
     assert isinstance(assignment.value, ast.Call)
     assert ast.literal_eval(assignment.value.keywords[1].value) == value
+
+
+def test_standalone_metadata_retains_permissive_conversion():
+    source = (
+        '\n   first = SomeNode(1, id="007", values=[True, name], **ignored)\n'
+        '   train = TrainNode(data=first.output, options={"epochs": 3})\n'
+    )
+    result = DslConverter().from_python_with_metadata(source)
+    assert result["workflow"]["nodes"][0] == {
+        "id": "007",
+        "data": {"nodeType": "SomeNode", "config": {"values": [True]}},
+    }
+    assert result["workflow"]["edges"][0]["source"] == "007"
+    assert result["workflow"]["nodes"][1]["data"]["config"] == {"options": {"epochs": 3}}
+    assert result["workflow"] == DslConverter().from_python(source)
+    assert result["metadata"] == {
+        "node_line_map": {"007": 2, "3": 3},
+        "line_node_map": {"2": "007", "3": "3"},
+    }
+
+
+def test_standalone_and_submission_preserve_nested_literals_and_original_lines():
+    source = (
+        "# workflow\n\n"
+        'dataset = nodes.Dataset(id="007", config={"labels": [True, None, -2], "offset": -1})\n'
+        'train = Train(input=dataset.output, instructions="""start\n    indented\nend""")\n'
+    )
+    converted = DslConverter().from_python_with_metadata(source)
+    submission = prepare_dsl_submission(source, "workflow", None)
+    workflow = submission.request.workflow
+    assert converted["metadata"]["node_line_map"] == {"007": 3, "4": 4}
+    assert [n["data"] for n in converted["workflow"]["nodes"]] == [
+        n["data"] for n in workflow["nodes"]
+    ]
+    assert submission.node_sources == {"7": ("dataset", 3), "4": ("train", 4)}
+    assert workflow["nodes"] == [
+        {
+            "id": "7",
+            "data": {
+                "nodeType": "Dataset",
+                "config": {"config": {"labels": [True, None, -2], "offset": -1}},
+            },
+        },
+        {
+            "id": "4",
+            "data": {
+                "nodeType": "Train",
+                "config": {"instructions": "start\n    indented\nend"},
+            },
+        },
+    ]
+    assert workflow["edges"] == [
+        {
+            "source": "7",
+            "target": "4",
+            "sourceHandle": "output",
+            "targetHandle": "input",
+        },
+    ]
+
+
+def test_regular_nodes_keep_slot_named_parameters_in_config():
+    source = 'job = Train(primitiveSlots=[{"id": "s"}], endSlots=[])'
+    workflow = DslConverter().from_python(source)
+    assert workflow["nodes"][0]["data"] == {
+        "nodeType": "Train",
+        "config": {"primitiveSlots": [{"id": "s"}], "endSlots": []},
+    }
+
+
+def test_deeppcb_workflow_preserves_explicit_config_ports_and_source_map():
+    source = '''kind = DatasetConfigBuilderVisionNode(
+    id="kind", image_field="images",
+    user_prompt_field="prompt", assistant_response_field="gt",
+)
+extra = DatasetExtraConfigBuilderNode(id="extra", max_seq_length=4096)
+
+data = DatasetConfigBuilderNode(
+    id="data",
+    train_data_path="/workspace/dataset/train_messages.jsonl",
+    dataset_kind_config=kind.dataset_kind_config,
+    dataset_extra_config=extra.dataset_extra_config,
+)
+
+model = ModelConfigBuilderNode(
+    id="model",
+    model_path="/workspace/models/Qwen/Qwen3-VL-2B-Instruct",
+    model_type="qwen3vl",
+)
+
+lora = LoraConfigBuilderNode(
+    id="lora", lora_rank=16, lora_dropout=0.05,
+    target_modules="q_proj,k_proj,v_proj,o_proj",
+)
+
+config = TrainingConfigBuilderNode(
+    id="config", num_epochs=3, batch_size=2, grad_accum=4,
+    learning_rate=0.0001, lr_scheduler_type="linear",
+    logging_steps=1, save_steps=25, eval_steps=25,
+    save_total_limit=4, seed=42, max_grad_norm=1.0,
+)
+accelerate = AccelerateConfigBuilderNode(id="accelerate", zero_stage=0)
+wandb = PyroMindWandbConfigBuilderNode(
+    id="wandb", wandb_api_key="Auto-fill",
+    wandb_project="deeppcb-flywheel", wandb_name="round1-attempt2",
+)
+
+train = ModelTrainSFTNode(
+    id="train",
+    output_path="/workspace/train/round1-attempt2",
+    dataset_config=data.dataset_config,
+    training_config=config.training_config,
+    model_config=model.model_config,
+    accelerate_config=accelerate.accelerate_config,
+    wandb_config=wandb.wandb_config,
+    lora_config=lora.lora_config,
+    gpu_count=1,
+    gpu_product="NVIDIA-H20",
+)
+'''
+    converter = DslConverter()
+    legacy = converter.from_python_with_metadata(source, name="deeppcb")
+    submission = prepare_dsl_submission(source, "deeppcb", None)
+    workflow = submission.request.workflow
+
+    assert {key: workflow[key] for key in legacy["workflow"]} == legacy["workflow"]
+    assert len(workflow["nodes"]) == 9
+    assert len(workflow["edges"]) == 8
+    assert {
+        "source": "config",
+        "target": "train",
+        "sourceHandle": "training_config",
+        "targetHandle": "training_config",
+    } in workflow["edges"]
+    config = {node["id"]: node["data"]["config"] for node in workflow["nodes"]}
+    assert config["config"]["save_total_limit"] == 4
+    assert config["wandb"]["wandb_api_key"] == "Auto-fill"
+    assert submission.node_sources["train"] == ("train", 37)
+    assert legacy["metadata"]["node_line_map"]["train"] == 37
+    assert legacy["metadata"]["line_node_map"]["37"] == "train"

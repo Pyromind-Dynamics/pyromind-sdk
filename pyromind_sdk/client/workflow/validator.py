@@ -1,13 +1,17 @@
 """Validate Xyflow workflows and workflow-lite documents."""
 
+from __future__ import annotations
+
 import logging
 import uuid
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple, TypedDict, Union
 
 from ._input_validation import _has_usable_input_value
 
 logger = logging.getLogger(__name__)
-SPECIAL_NODE_TYPES = frozenset({"PrimitiveNode", "StartNode", "PrimitiveGroupNode", "EndNode"})
+
+_PRIMITIVE_GROUP_NODE_TYPES = frozenset({"StartNode", "PrimitiveGroupNode"})
+SPECIAL_NODE_TYPES = _PRIMITIVE_GROUP_NODE_TYPES | {"PrimitiveNode", "EndNode"}
 
 
 def _is_special_node_type(node_type: Optional[str]) -> bool:
@@ -15,7 +19,7 @@ def _is_special_node_type(node_type: Optional[str]) -> bool:
 
 
 def _is_primitive_group_node_type(node_type: Optional[str]) -> bool:
-    return node_type in {"StartNode", "PrimitiveGroupNode"}
+    return node_type in _PRIMITIVE_GROUP_NODE_TYPES
 
 
 def _is_end_node_type(node_type: Optional[str]) -> bool:
@@ -87,6 +91,8 @@ def _resolve_standard_node_info(
     nodes: List[Dict[str, Any]], node_info: Optional[Dict], client: Any
 ) -> Tuple[Optional[Dict], Optional[str]]:
     """Require definitions for executable nodes, optionally fetching for this user."""
+    if isinstance(node_info, dict) and client is None:
+        return node_info, None
     executable = any(
         isinstance(node, dict) and not _is_special_node_type(_standard_node_type(node))
         for node in nodes
@@ -99,7 +105,7 @@ def _resolve_standard_node_info(
             node_info = studio.get_node_info()
         except Exception:
             logger.warning("Failed to fetch node_info for workflow validation", exc_info=True)
-    if not isinstance(node_info, dict) or not node_info:
+    if not isinstance(node_info, dict):
         return None, "Node definitions are unavailable; executable node types cannot be validated"
     return node_info, None
 
@@ -281,6 +287,27 @@ def validate_lite_format(
     return is_valid, errors
 
 
+class _NodeDefinitionIssue(TypedDict):
+    code: str
+    node_id: str | None
+    node_type: str | None
+    message: str
+
+
+_StandardIssue = Union[str, _NodeDefinitionIssue]
+
+
+def _node_definition_issue(
+    message: str, node_id: Any = None, node_type: str | None = None
+) -> _NodeDefinitionIssue:
+    return {
+        "code": "NODE_INFO_UNAVAILABLE",
+        "node_id": str(node_id) if type(node_id) in (str, int) else None,
+        "node_type": node_type,
+        "message": message,
+    }
+
+
 def validate_standard_format(
     data: Dict[str, Any],
     node_info: Optional[Dict] = None,
@@ -306,13 +333,45 @@ def validate_standard_format(
     Returns:
         Tuple of (is_valid, error_messages)
     """
-    errors = []
+    # The text API has always treated an empty registry as unavailable.
+    valid, issues = _validate_standard_format(
+        data, node_info or None, strict, exclude_string_types, structured=False
+    )
+    return valid, [
+        item if isinstance(item, str) else item["message"] for item in issues
+    ]
 
+
+def validate_standard_format_with_metadata(
+    data: dict[str, Any],
+    node_info: dict | None = None,
+    strict: bool = False,
+    exclude_string_types: bool = False,
+) -> tuple[bool, list[_StandardIssue]]:
+    """Report node definition errors with their code and available node identity.
+
+    An empty registry means the lookup succeeded with no matching types.
+    A failed lookup (None) produces one workflow error for executable nodes.
+    """
+    return _validate_standard_format(
+        data, node_info, strict, exclude_string_types, structured=True
+    )
+
+
+def _validate_standard_format(
+    data: dict[str, Any],
+    node_info: dict | None,
+    strict: bool,
+    exclude_string_types: bool,
+    *,
+    structured: bool,
+) -> tuple[bool, list[_StandardIssue]]:
     # Step 1: Schema validation
     schema_errors = _validate_standard_schema(data)
-    errors.extend(schema_errors)
-
-    schema_failures = [error for error in errors if not error.startswith("Warning:")]
+    errors: list[_StandardIssue] = list(schema_errors)
+    schema_failures = [
+        error for error in schema_errors if not error.startswith("Warning:")
+    ]
     if schema_failures:
         if strict:
             raise SchemaValidationError(f"Schema validation failed: {schema_failures[0]}")
@@ -321,6 +380,8 @@ def validate_standard_format(
     nodes = data.get("nodes", [])
     node_info, node_info_error = _resolve_standard_node_info(nodes, node_info, None)
     if node_info_error:
+        if structured:
+            return False, [_node_definition_issue(node_info_error)]
         errors.append(node_info_error)
         if strict:
             raise SchemaValidationError(node_info_error)
@@ -365,7 +426,7 @@ def validate_standard_format(
     business_errors = _validate_business_logic(data, node_map, edge_map)
     errors.extend(business_errors)
 
-    is_valid = not any(e for e in errors if not e.startswith("Warning:"))
+    is_valid = all(isinstance(e, str) and e.startswith("Warning:") for e in errors)
     return is_valid, errors
 
 
@@ -521,11 +582,13 @@ def _validate_parameter_bindings(node_id: Any, parameters: Dict[str, Any]) -> Li
 
 
 def _validate_nodes(
-    nodes: List[Dict], node_map: Dict[str, Dict], node_info: Optional[Dict] = None,
-    input_bindings: Optional[Dict[str, Dict[str, Dict]]] = None,
-) -> List[str]:
+    nodes: list[dict],
+    node_map: dict[str, dict],
+    node_info: dict | None = None,
+    input_bindings: dict[str, dict[str, dict]] | None = None,
+) -> list[_StandardIssue]:
     """Validate Xyflow nodes using data.nodeType and server-owned schemas."""
-    errors = []
+    errors: list[_StandardIssue] = []
     input_bindings = input_bindings or {}
     for node in nodes:
         if not isinstance(node, dict):
@@ -564,9 +627,9 @@ def _validate_nodes(
             value = _node_parameters(data).get("value")
             if value is None or value == "":
                 errors.append(f"PrimitiveNode {node_id}: value is required and cannot be empty")
-        elif isinstance(node_type, str) and node_type in {"StartNode", "PrimitiveGroupNode"}:
+        elif isinstance(node_type, str) and _is_primitive_group_node_type(node_type):
             errors.extend(_validate_primitive_group_slots(node_id, data, input_bindings))
-        elif node_info and isinstance(node_type, str):
+        elif node_info is not None and isinstance(node_type, str):
             errors.extend(_validate_standard_node_definition(
                 node_id, node, node_info, set(input_bindings.get(str(node_id), {}))
             ))
@@ -618,7 +681,7 @@ def _validate_xyflow_config(
             source_data = source.get("data", {})
             if isinstance(source_data, dict):
                 config[param_name] = _node_parameters(source_data).get("value")
-        elif source_type in {"StartNode", "PrimitiveGroupNode"}:
+        elif _is_primitive_group_node_type(source_type):
             config[param_name] = _primitive_group_slot_value(source, edge.get("sourceHandle"))
         else:
             config.pop(param_name, None)
@@ -746,16 +809,22 @@ def _validate_lite_node_definition(
 
 def _validate_standard_node_definition(
     node_id: Any,
-    node: Dict[str, Any],
-    node_info: Dict[str, Any],
-    connected_inputs: Optional[Set[str]] = None,
-) -> List[str]:
+    node: dict[str, Any],
+    node_info: dict[str, Any],
+    connected_inputs: set[str] | None = None,
+) -> list[_StandardIssue]:
     """Check only schemas and bindings owned by the server."""
     node_type = _standard_node_type(node)
     if not node_type or _is_special_node_type(node_type):
         return []
     if node_type not in node_info:
-        return [f"Node {node_id} has unknown type '{node_type}' (not found in node_info)"]
+        return [
+            _node_definition_issue(
+                f"Node {node_id} has unknown type '{node_type}' (not found in node_info)",
+                node_id,
+                node_type,
+            )
+        ]
 
     definition = node_info[node_type]
     if not isinstance(definition, dict):
@@ -770,7 +839,7 @@ def _validate_standard_node_definition(
     allowed = {**required, **optional}
     data = node["data"]
     parameters = _node_parameters(data)
-    errors = [
+    errors: list[_StandardIssue] = [
         f"Node {node_id} (type '{node_type}') has unknown config parameter '{name}'"
         for name in parameters
         if name not in allowed
@@ -1441,7 +1510,7 @@ def _get_node_output_type_by_name(node_type: Optional[str], output_name: Any, no
     """
     if node_type == "PrimitiveNode":
         return "AUTO" if output_name in ("value", "0", 0) and not isinstance(output_name, bool) else None
-    if node_type in {"StartNode", "PrimitiveGroupNode"}:
+    if _is_primitive_group_node_type(node_type):
         # 与解析器一致：只有非空、非 origin、非数字的属性 id 才是合法输出名。
         return "AUTO" if _primitive_group_slot_handle(output_name) is not None else None
     if node_type not in node_info or isinstance(output_name, bool):
