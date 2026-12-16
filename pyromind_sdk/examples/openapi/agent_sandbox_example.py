@@ -111,7 +111,8 @@ class TestAgentSandbox:
             assert (ready.status or "").lower() == SandboxStatus.RUNNING.value
             logger.info(f"agent running id={ready.id} name={ready.name}")
         finally:
-            _cleanup(client, sandbox.id)
+            # _cleanup(client, sandbox.id)
+            pass
 
     def test_create_agent_tag(self) -> None:
         """1. 创建 agent 类型沙箱并等到 Running。"""
@@ -138,6 +139,54 @@ class TestAgentSandbox:
             ),
         )
         assert updated.name == new_name
+
+    def test_exec_command(self, running_agent: tuple[SandboxClient, str]) -> None:
+        """5. exec_command：字符串命令走 /bin/sh -c，返回 stdout 与退出码。"""
+        client, sandbox_id = running_agent
+        result = client.exec_command(sandbox_id, "printf 'hello-agent'")
+        assert result.returncode == 0, (
+            f"exec failed returncode={result.returncode} "
+            f"stderr={result.stderr!r} exception_info={result.exception_info!r}"
+        )
+        assert "hello-agent" in result.output
+        logger.info(
+            f"agent exec_command id={sandbox_id} returncode={result.returncode} "
+            f"channel={result.channel}"
+        )
+
+    def test_exec_command_stream(self, running_agent: tuple[SandboxClient, str]) -> None:
+        """6. exec_command_stream：分别收到 stdout/stderr 与最终 exit 帧。"""
+        client, sandbox_id = running_agent
+        chunks = list(
+            client.exec_command_stream(
+                sandbox_id,
+                "printf 'out-1'; printf 'err-1' >&2; exit 7",
+                timeout=30,
+            )
+        )
+        stdout = "".join(
+            chunk.data.decode("utf-8", "replace")
+            if isinstance(chunk.data, bytes)
+            else str(chunk.data)
+            for chunk in chunks
+            if chunk.type == "stdout"
+        )
+        stderr = "".join(
+            chunk.data.decode("utf-8", "replace")
+            if isinstance(chunk.data, bytes)
+            else str(chunk.data)
+            for chunk in chunks
+            if chunk.type == "stderr"
+        )
+        exits = [chunk for chunk in chunks if chunk.type == "exit"]
+        assert "out-1" in stdout
+        assert "err-1" in stderr
+        assert len(exits) == 1
+        assert exits[0].returncode == 7
+        logger.info(
+            f"agent exec_command_stream id={sandbox_id} "
+            f"returncode={exits[0].returncode} channel={exits[0].channel}"
+        )
 
     def test_pause(self, running_agent: tuple[SandboxClient, str]) -> None:
         """3. 暂停：agent 暂停 = 删除 Actor，返回 Stopped。"""
@@ -166,6 +215,46 @@ def run_smoke() -> bool:
         sandbox = client.create(_agent_request(name=f"agent-smoke-{int(time.time())}"))
         _wait_running(client, sandbox.id)
         logger.info(f"agent created id={sandbox.id}")
+
+        exec_result = client.exec_command(sandbox.id, "printf 'hello-agent'")
+        assert exec_result.returncode == 0, (
+            f"exec_command failed returncode={exec_result.returncode} "
+            f"stderr={exec_result.stderr!r} exception_info={exec_result.exception_info!r}"
+        )
+        assert "hello-agent" in exec_result.output
+        logger.info(
+            f"agent exec_command id={sandbox.id} returncode={exec_result.returncode} "
+            f"channel={exec_result.channel}"
+        )
+
+        chunks = list(
+            client.exec_command_stream(
+                sandbox.id,
+                "printf 'out-1'; printf 'err-1' >&2; exit 7",
+                timeout=30,
+            )
+        )
+        stdout = "".join(
+            chunk.data.decode("utf-8", "replace")
+            if isinstance(chunk.data, bytes)
+            else str(chunk.data)
+            for chunk in chunks
+            if chunk.type == "stdout"
+        )
+        stderr = "".join(
+            chunk.data.decode("utf-8", "replace")
+            if isinstance(chunk.data, bytes)
+            else str(chunk.data)
+            for chunk in chunks
+            if chunk.type == "stderr"
+        )
+        exits = [chunk for chunk in chunks if chunk.type == "exit"]
+        assert "out-1" in stdout and "err-1" in stderr
+        assert len(exits) == 1 and exits[0].returncode == 7
+        logger.info(
+            f"agent exec_command_stream id={sandbox.id} "
+            f"returncode={exits[0].returncode} channel={exits[0].channel}"
+        )
 
         new_name = f"{sandbox.name}-edit"
         updated = client.update(
