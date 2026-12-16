@@ -14,6 +14,7 @@ from pyromind_sdk.client.models import (
     ResourceConfig,
     SandboxRequest,
     SandboxResponse,
+    SandboxStartType,
     SandboxStatus,
     SandboxType,
 )
@@ -46,7 +47,7 @@ def _agent_request_tag(*, name: str, cpu: str = "1", memory: str = "2Gi") -> San
     return SandboxRequest(
         sandbox_type=SandboxType.AGENT,
         name=name,
-        start_type="snapshot",
+        start_type=SandboxStartType.SNAPSHOT,
         snapshot_tag="tag-6b4ed6526fc8",
         resources=ResourceConfig(cpu=cpu, memory=memory),
     )
@@ -137,9 +138,6 @@ class TestAgentSandbox:
             ),
         )
         assert updated.name == new_name
-        # ready = _wait_running(client, sandbox_id)
-        # assert (ready.status or "").lower() == SandboxStatus.RUNNING.value
-        # logger.info(f"agent updated id={sandbox_id} name={ready.name}")
 
     def test_pause(self, running_agent: tuple[SandboxClient, str]) -> None:
         """3. 暂停：agent 暂停 = 删除 Actor，返回 Stopped。"""

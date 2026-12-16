@@ -168,7 +168,6 @@ class SandboxSnapshot(BaseModel):
         default=None,
         description="ActorTemplate UID the snapshot was taken under.",
     )
-    created_at: Optional[datetime] = None
 
     @classmethod
     def from_api(cls, payload: Dict[str, Any]) -> "SandboxSnapshot":
@@ -192,9 +191,6 @@ class SandboxSnapshot(BaseModel):
                 status.get("actorTemplateUid")
                 or status.get("actor_template_uid")
                 or None
-            ),
-            created_at=(
-                metadata.get("createdAt") or metadata.get("created_at") or None
             ),
         )
 

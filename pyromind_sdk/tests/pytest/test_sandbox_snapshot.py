@@ -7,13 +7,12 @@ from typing import Any, Dict
 import pytest
 
 from pyromind_sdk.client.async_sandbox import AsyncSandboxClient
-from pyromind_sdk.client.models import SandboxSnapshot, SandboxStatus, SandboxType
+from pyromind_sdk.client.models import SandboxStatus, SandboxType
 from pyromind_sdk.client.sandbox import SandboxClient
 
 _TAG = {
     "metadata": {
         "name": "snap-1",
-        "createdAt": "2026-01-01T00:00:00Z",
     },
     "status": {
         "snapshot": {
@@ -111,20 +110,3 @@ async def test_async_snapshot_methods():
 
     one = await client.get_snapshot("sb-1", "snap-1")
     assert one.actor_template_uid == "uid-1"
-
-
-def test_snapshot_created_at_reads_substrate_create_time():
-    snapshot = SandboxSnapshot.from_api({
-        "metadata": {
-            "name": "snap-1",
-            "createTime": "2026-01-01T00:00:00Z",
-        },
-        "status": {
-            "snapshot": {
-                "durableSnapshot": {"status": "SNAPSHOT_STORAGE_STATUS_COMPLETED"}
-            }
-        },
-    })
-    assert snapshot.name == "snap-1"
-    assert snapshot.created_at is not None
-    assert snapshot.created_at.year == 2026
