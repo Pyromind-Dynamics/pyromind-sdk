@@ -38,8 +38,15 @@ class TestBaseUrlGrouping:
     def test_account_client_keeps_portal_base(self):
         assert SubAccountClient.KEEP_PORTAL_BASE is True
 
-    def test_assignment_client_switches_to_cluster(self):
-        assert SubAccountAssignmentClient.KEEP_PORTAL_BASE is False
+    def test_assignment_client_also_keeps_portal_base(self):
+        """**两个类都留在 Portal**（2026-12-16）。
+
+        曾经 `SubAccountAssignmentClient` 是 `False`（直连集群），
+        但集群侧的批量端点只认服务间签名、且 `/resource` 不在 `/api/v1`
+        下，SDK 的 Bearer 请求两头都过不去。改由 Portal 转发后两个问题
+        同时消失。
+        """
+        assert SubAccountAssignmentClient.KEEP_PORTAL_BASE is True
 
 
 class TestAccountClientPaths:
@@ -93,76 +100,107 @@ class TestAccountClientPaths:
 
 
 class TestAssignmentClientPaths:
-    """路径必须用**集群**的形状，不是 Portal 的。
+    """分配走 **Portal**（2026-12-16），路径用 Portal 的形状。
 
-    2026-12-11 修：旧实现写 `/account/sub_accounts/{id}/assignments`，但
-    `KEEP_PORTAL_BASE = False` 让请求打到集群，而集群只挂 `/resource` 前缀
-    （`k8s_middleware/app/main.py:323`）——三条调用全部 404。
+    ## 为什么从「集群直连」改回来
+
+    2026-12-11 曾改成集群的 `/resource/*`，理由是「分配属于集群数据面」。
+    实测两处走不通：
+
+    1. **鉴权不匹配**：SDK 带 `Authorization: Bearer`，而集群侧
+       `/resource/{id}/assignments/bulk` 只认 `X-Sync-Token`
+       （Portal ↔ 集群的服务间签名，SDK 拿不到）→ 401。
+    2. **前缀不匹配**：换票返回的 `api_base_url` 含 `/api/v1`，
+       而集群侧 `/resource` 挂在根级 → 404。
+
+    改走 Portal 后，鉴权与转发都由 Portal 处理，两个问题同时消失。
     """
 
-    def test_list_assignment_path_targets_resource_router(self):
+    def test_keeps_portal_base(self):
+        """分配接口由 Portal 处理，换票后**不能**切到集群直连地址。"""
+        client = _assignment_client()
+        try:
+            assert SubAccountAssignmentClient.KEEP_PORTAL_BASE is True
+        finally:
+            client.close()
+
+    def test_list_assignment_path_targets_account_router(self):
         client = _assignment_client()
         client.get = MagicMock(return_value={"success": True, "data": {}})
         try:
             client.list_assignments(sub_id=42)
         finally:
             client.close()
-        assert client.get.call_args.args[0] == "/resource/42/assignments"
+        assert client.get.call_args.args[0] == "/account/sub_accounts/42/assignments"
 
-    def test_assign_uses_bulk_endpoint_with_body(self):
-        """`assign` 收的是 `resource_ids` 列表 → 对应集群的 bulk 端点。
+    def test_assign_posts_to_account_router(self):
+        client = _assignment_client()
+        client.post = MagicMock(return_value={"success": True, "data": {}})
+        try:
+            client.assign(sub_id=42, cluster_code="us-west-2", resource_ids=[1, 2])
+        finally:
+            client.close()
+        assert client.post.call_args.args[0] == "/account/sub_accounts/42/assignments"
+        # **归一成字符串**：Portal 的 `AssignReq.resource_ids` 是 `list[str]`
+        assert client.post.call_args.kwargs["json_data"] == {
+            "cluster_code": "us-west-2",
+            "resource_ids": ["1", "2"],
+        }
 
-        单条端点（`POST /resource/{id}/assignments`）只收一个实例，
-        用它接列表会让集群侧 Pydantic 校验失败。
+    def test_assign_accepts_instance_code(self):
+        """**`resource_ids` 可以传 `instance_code`**。
+
+        页面上呈现的是 code（`jp-546a87d74559`），`t_instance.id` 用户
+        拿不到。集群侧两种形态都接受，入库统一归一成 id。
         """
         client = _assignment_client()
         client.post = MagicMock(return_value={"success": True, "data": {}})
         try:
-            client.assign(sub_id=42, cluster_code="us-west-1", resource_ids=[1, 2])
+            client.assign(
+                sub_id=42,
+                cluster_code="us-west-2",
+                resource_ids=["jp-546a87d74559"],
+            )
         finally:
             client.close()
-        assert client.post.call_args.args[0] == "/resource/42/assignments/bulk"
-        assert client.post.call_args.kwargs["json_data"] == {"resource_ids": [1, 2]}
+        assert client.post.call_args.kwargs["json_data"] == {
+            "cluster_code": "us-west-2",
+            "resource_ids": ["jp-546a87d74559"],
+        }
 
-    def test_revoke_uses_delete_bulk_with_body(self):
-        """`revoke` 用 DELETE + body：批量入参不能放进 URL。"""
-        client = _assignment_client()
-        client.delete = MagicMock(return_value={"success": True, "data": {}})
-        try:
-            client.revoke(sub_id=42, cluster_code="us-west-1", resource_ids=[3])
-        finally:
-            client.close()
-        assert client.delete.call_args.args[0] == "/resource/42/assignments/bulk"
-        assert client.delete.call_args.kwargs["json_data"] == {"resource_ids": [3]}
+    def test_revoke_posts_with_body(self):
+        """`revoke` 用 **POST**（与 Portal 的批量语义一致），不是 DELETE。
 
-    def test_body_does_not_include_cluster_code(self):
-        """**body 只有 `resource_ids`**——集群自己知道自己是哪个。
-
-        带上 `cluster_code` 会让集群侧 Pydantic 忽略该字段（多键不报错）
-        但契约上是噪声，且暗示「客户端能选集群」——实际由构造时的
-        `cluster=` 决定。
+        Portal 的撤销端点是 `POST .../assignments/revoke`——批量入参放
+        body，且与「分配」共用同一个请求模型。
         """
         client = _assignment_client()
         client.post = MagicMock(return_value={"success": True, "data": {}})
         try:
-            client.assign(sub_id=42, cluster_code="us-west-1", resource_ids=[1])
+            client.revoke(sub_id=42, cluster_code="us-west-2", resource_ids=[3])
+        finally:
+            client.close()
+        assert client.post.call_args.args[0] == "/account/sub_accounts/42/assignments/revoke"
+        assert client.post.call_args.kwargs["json_data"] == {
+            "cluster_code": "us-west-2",
+            "resource_ids": ["3"],
+        }
+
+    def test_body_includes_cluster_code(self):
+        """**body 必须带 `cluster_code`**：Portal 用它决定转发到哪个集群。
+
+        > 2026-12-11 至 2026-12-16 期间它「不参与路由」（目标集群由构造时的
+        > `cluster=` 决定）。改走 Portal 后恢复实际作用——同一个子账号在
+        > 不同集群各有一份分配，不传就无法定位。
+        """
+        client = _assignment_client()
+        client.post = MagicMock(return_value={"success": True, "data": {}})
+        try:
+            client.assign(sub_id=42, cluster_code="us-west-2", resource_ids=[1])
         finally:
             client.close()
         body = client.post.call_args.kwargs["json_data"]
-        assert "cluster_code" not in body, (
-            "body 不该带 cluster_code——目标集群由构造时的 cluster= 决定"
-        )
-
-    def test_assignment_client_base_url_differs_from_portal(self, monkeypatch):
-        client = _assignment_client()
-        monkeypatch.setattr(
-            client, "_sync_api_base_url",
-            lambda: setattr(client, "base_url", "https://cluster.example/api/v1"))
-        try:
-            client._sync_api_base_url()
-            assert "cluster.example" in client.base_url
-        finally:
-            client.close()
+        assert body.get("cluster_code") == "us-west-2"
 
 
 class TestClientRegistration:
