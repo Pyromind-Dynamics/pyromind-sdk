@@ -414,3 +414,27 @@ def test_direct_client_uses_the_short_lived_token_and_direct_base(
 
     assert seen and seen[0][0] == "Bearer short-lived"
     assert seen[0][1].startswith(_DIRECT)
+
+
+def test_rejection_detail_survives_log_redaction(monkeypatch) -> None:
+    """门户给的原因必须能原样看到（2026-12-17）。
+
+    换票地址以 `/auth/token` 结尾：原来 ``.../auth/token: SUB_ACCOUNT_DISABLED``
+    会被脱敏规则当成“敏感键 = 值”整段抹掉，调用方只看到 ``HTTP 403: ***``。
+    """
+    monkeypatch.setattr(
+        sdk_token.requests,
+        "post",
+        lambda *a, **k: _FakeResponse(403, {"detail": "SUB_ACCOUNT_DISABLED"}),
+    )
+    with pytest.raises(sdk_token.TokenError) as excinfo:
+        sdk_token.fetch_token(
+            "https://api-portal.example/api/v1",
+            "long-term-key",
+            cluster="us-west-2",
+        )
+
+    message = str(excinfo.value)
+    assert "SUB_ACCOUNT_DISABLED" in message
+    assert "***" not in message
+    assert "/api/v1/auth/token" in message
