@@ -367,7 +367,7 @@ class SandboxClient(PyroMindClient):
             True if `target_status` is reached within timeout; otherwise False.
         """
         if intermediate_statuses is None:
-            intermediate_statuses = ["creating", "pending", "starting"]
+            intermediate_statuses = ["creating", "pending", "starting", "suspended"]
 
         target_lower = target_status.lower()
         waited = 0
@@ -508,7 +508,7 @@ class SandboxClient(PyroMindClient):
         Returns:
             SandboxResponse with the current (suspended) status.
         """
-        response = self.post(f"/sandboxes/{sandbox_id}/snapshots")
+        response = self.post(f"/sandboxes/{sandbox_id}/snapshots", retry=False)
         data = self._extract_data(response)
         if isinstance(data, dict):
             data = self._convert_sandbox_data(data, sandbox_id)

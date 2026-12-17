@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, Dict
 
 import pytest
@@ -34,6 +35,7 @@ def test_sync_create_snapshot_returns_suspended():
 
     def fake_post(endpoint, **kwargs):
         assert endpoint == "/sandboxes/sb-1/snapshots"
+        assert kwargs.get("retry") is False
         return {
             "success": True,
             "data": {
@@ -82,6 +84,7 @@ async def test_async_snapshot_methods():
 
     async def fake_post(endpoint, **kwargs):
         assert endpoint == "/sandboxes/sb-1/snapshots"
+        assert kwargs.get("retry") is False
         return {
             "success": True,
             "data": {
@@ -110,3 +113,36 @@ async def test_async_snapshot_methods():
 
     one = await client.get_snapshot("sb-1", "snap-1")
     assert one.actor_template_uid == "uid-1"
+
+
+def test_sync_wait_for_sandbox_status_accepts_suspended_intermediate(monkeypatch):
+    client = SandboxClient.__new__(SandboxClient)
+    statuses = iter(["Suspended", "Running"])
+    client.get_sandbox = lambda sandbox_id: SimpleNamespace(
+        status=next(statuses)
+    )  # type: ignore[method-assign]
+    monkeypatch.setattr("pyromind_sdk.client.sandbox.time.sleep", lambda _s: None)
+
+    assert client.wait_for_sandbox_status("sb-1", "running", timeout=10, check_interval=1)
+
+
+@pytest.mark.asyncio
+async def test_async_wait_for_sandbox_status_accepts_suspended_intermediate(monkeypatch):
+    client = AsyncSandboxClient.__new__(AsyncSandboxClient)
+    statuses = iter(["Suspended", "Running"])
+
+    async def fake_get(sandbox_id):
+        return SimpleNamespace(status=next(statuses))
+
+    client.get_sandbox = fake_get  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        "pyromind_sdk.client.async_sandbox.asyncio.sleep", _noop_async
+    )
+
+    assert await client.wait_for_sandbox_status(
+        "sb-1", "running", timeout=10, check_interval=1
+    )
+
+
+async def _noop_async(_seconds):
+    return None

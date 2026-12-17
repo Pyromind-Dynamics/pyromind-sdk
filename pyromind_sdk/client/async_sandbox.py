@@ -407,7 +407,7 @@ class AsyncSandboxClient(PyroMindAsyncClient):
             True if `target_status` is reached within timeout; otherwise False.
         """
         if intermediate_statuses is None:
-            intermediate_statuses = ["creating", "pending", "starting"]
+            intermediate_statuses = ["creating", "pending", "starting", "suspended"]
 
         target_lower = target_status.lower()
         intermediate = {status.lower() for status in intermediate_statuses}
@@ -559,7 +559,9 @@ class AsyncSandboxClient(PyroMindAsyncClient):
         suspend → create tag → resume runs in the background and flips the
         sandbox back to ``Running`` when done (``Failed`` on error).
         """
-        response = await self.post(f"/sandboxes/{sandbox_id}/snapshots")
+        response = await self.post(
+            f"/sandboxes/{sandbox_id}/snapshots", retry=False
+        )
         data = self._extract_data(response)
         if isinstance(data, dict):
             data = self._convert_sandbox_data(data, sandbox_id)
