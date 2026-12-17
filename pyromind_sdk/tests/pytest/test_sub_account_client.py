@@ -99,6 +99,43 @@ class TestAccountClientPaths:
         assert path == "/account/sub_accounts/42"
 
 
+class TestResetAccessKey:
+    """`reset_access_key` 是**写操作**，用 POST 且只走 Portal。
+
+    与 `read_initial_password` 的关键区别：后者在 `disabled` 下允许
+    （POST 但语义只读），前者一律 409——所以两者不能共用一个「写/读」
+    假设，路径与动词都必须与 Portal 端点逐字一致。
+    """
+
+    def test_posts_to_credential_path(self):
+        client = _portal_client()
+        client.post = MagicMock(
+            return_value={"success": True, "data": {"accessKey": "NEWKEY"}}
+        )
+        try:
+            out = client.reset_access_key(sub_id=42)
+        finally:
+            client.close()
+        assert (
+            client.post.call_args.args[0]
+            == "/account/sub_accounts/42/reset_access_key"
+        )
+        # 新 key 只在本次响应里出现，必须原样交给调用方，不能被包装吞掉
+        assert out == {"accessKey": "NEWKEY"}
+
+    def test_uses_post_not_delete(self):
+        """换凭据不是删除资源：动词写错会打到 `DELETE /sub_accounts/{id}`。"""
+        client = _portal_client()
+        client.post = MagicMock(return_value={"success": True, "data": {}})
+        client.delete = MagicMock(return_value={"success": True, "data": {}})
+        try:
+            client.reset_access_key(sub_id=7)
+        finally:
+            client.close()
+        assert client.post.called
+        assert not client.delete.called
+
+
 class TestAssignmentClientPaths:
     """分配走 **Portal**（2026-12-16），路径用 Portal 的形状。
 

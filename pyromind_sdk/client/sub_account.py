@@ -13,7 +13,7 @@ from .base import PyroMindClient
 
 
 class SubAccountClient(PyroMindClient):
-    """主账号管理子账号（创建 / 列表 / 详情 / 密码 / 公钥 / 停用启用 / 删除）。"""
+    """主账号管理子账号（创建 / 列表 / 详情 / 密码 / Access Key / 公钥 / 停用启用 / 删除）。"""
 
     USE_TICKET_AUTH = True
     #: Portal 本地接口，换票后仍用 Portal 地址。
@@ -85,6 +85,27 @@ class SubAccountClient(PyroMindClient):
     def read_initial_password(self, sub_id: int) -> Dict[str, Any]:
         """回看初始密码。**POST 但语义只读**，`disabled` 下也允许。"""
         response = self.post(f"/account/sub_accounts/{sub_id}/initial_password")
+        return self._extract_data(response)
+
+    def reset_access_key(self, sub_id: int) -> Dict[str, Any]:
+        """重置子账号的 Access Key，**新值只在本次响应返回一次**。
+
+        与 Web 面（`POST /account/sub_accounts/{id}/reset_access_key`）调
+        同一个 `sub_account_service.reset_access_key`，判定逻辑不分叉。
+
+        **这是写操作**：停用 / 回收中的子账号返回 `409`
+        （`SUB_ACCOUNT_DISABLED` / `SUB_ACCOUNT_DELETING`）。与
+        `read_initial_password` 不同——后者在停用态仍允许。
+
+        Returns:
+            `{"accessKey": "..."}`。平台不提供第二次查看，之后只能看到掩码，
+            调用方需自行安全保存或交给子账号。
+
+        Note:
+            旧 key 在同步到达各集群后失效，**不是「下一次请求立即失效」**
+            （设计 §6.3.5）。
+        """
+        response = self.post(f"/account/sub_accounts/{sub_id}/reset_access_key")
         return self._extract_data(response)
 
     # ------------------------------------------------------------------
