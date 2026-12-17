@@ -69,13 +69,12 @@ def _valid_slot_id(key: object) -> Optional[str]:
     return None
 
 
-def _validate_canvas_slots(node_id: str, field: str, slots: Any) -> list[tuple[str, str]]:
-    """Check IDs on both node types and return the OutputNode parameter bindings."""
+def _validate_canvas_slots(node_id: str, field: str, slots: Any) -> None:
+    """Validate slot declarations in order, including OutputNode parameter names."""
     if not isinstance(slots, list):
         raise CanvasSlotError(node_id, field, f"{field} must be an array")
     ids: set[str] = set()
     names: set[str] = set()
-    pairs: list[tuple[str, str]] = []
     for index, slot in enumerate(slots):
         path = f"{field}[{index}]"
         if not isinstance(slot, dict):
@@ -104,16 +103,23 @@ def _validate_canvas_slots(node_id: str, field: str, slots: Any) -> list[tuple[s
                 node_id, field, f"{path}.name may only contain A-Z, a-z, 0-9, '_' and '-'"
             )
         names.add(name)
-        pairs.append((key, name))
-    return pairs
 
 
-def validate_canvas_nodes(
-    nodes: object, edges: list[dict] | None = None
-) -> tuple[str, list[tuple[str, str]]] | None:
-    """Check node limits and slot declarations, then bindings when given edges."""
-    if not isinstance(nodes, list):
-        return None
+def _canvas_declaration_type(node: dict, data: dict) -> str | None:
+    node_type = _standard_node_type(node)
+    if node_type is not None:
+        return node_type
+
+    # The converter also accepts top-level types. Middleware falls back to the label.
+    node_type = node.get("type")
+    if node_type in (INPUT_NODE_TYPE, OUTPUT_NODE_TYPE):
+        return node_type
+    label = data.get("label")
+    return label if isinstance(label, str) else None
+
+
+def _validate_canvas_declarations(nodes: list) -> tuple[str, list[dict]] | None:
+    """Check node limits and slot declarations, and locate the OutputNode for its edge checks."""
     seen: dict[str, str] = {}
     output = None
     for node in nodes:
@@ -121,27 +127,23 @@ def validate_canvas_nodes(
             continue
         data = node.get("data")
         data = data if isinstance(data, dict) else {}
-        node_type = _standard_node_type(node)
-        if not node_type:
-            # The converter also accepts top-level types. Middleware falls back to the label.
-            node_type = node.get("type")
-            if node_type not in (INPUT_NODE_TYPE, OUTPUT_NODE_TYPE):
-                node_type = data.get("label")
+        node_type = _canvas_declaration_type(node, data)
         node_id = str(node.get("id"))
         _check_node_limit(seen, node_type, node_id)
-        if not isinstance(node_type, str) or node_type not in _SLOT_FIELDS:
+        if node_type is None or node_type not in _SLOT_FIELDS:
             continue
         field = _SLOT_FIELDS[node_type]
         slots = data.get(field, [])
-        pairs = _validate_canvas_slots(node_id, field, slots)
+        _validate_canvas_slots(node_id, field, slots)
         if node_type == OUTPUT_NODE_TYPE:
-            output = node_id, slots, pairs
-    if output is None:
-        return None
-    node_id, slots, pairs = output
-    if edges is None:
-        return node_id, pairs
+            output = node_id, slots
+    return output
 
+
+def _validate_output_connections(
+    nodes: list, edges: list[dict], node_id: str, slots: list[dict]
+) -> None:
+    """Check that each OutputNode slot has exactly one valid source."""
     sources = {
         slot["id"]: (slot.get("sourceNodeId"), slot.get("sourceHandle"))
         for slot in slots
@@ -181,7 +183,25 @@ def validate_canvas_nodes(
         raise ValueError(
             f"Node '{node_id}': unconnected endSlots.{next(iter(sources))}"
         )
-    return node_id, pairs
+
+
+def validate_canvas_nodes(nodes: object, edges: list[dict] | None = None) -> None:
+    """Validate node declarations and, when given edges, their OutputNode connections."""
+    if not isinstance(nodes, list):
+        return
+    output = _validate_canvas_declarations(nodes)
+    if edges is not None and output is not None:
+        node_id, slots = output
+        _validate_output_connections(nodes, edges, node_id, slots)
+
+
+def read_output_slot_parameters(node: dict) -> list[tuple[str, str]] | None:
+    """Read ordered (slot ID, parameter name) pairs from a validated OutputNode."""
+    data = node.get("data")
+    data = data if isinstance(data, dict) else {}
+    if _canvas_declaration_type(node, data) != OUTPUT_NODE_TYPE:
+        return None
+    return [(slot["id"], slot["name"].strip()) for slot in data.get("endSlots", [])]
 
 
 def _primitive_group_slot(source_node: Dict[str, Any], source_handle: Any) -> Optional[Dict[str, Any]]:

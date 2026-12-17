@@ -13,6 +13,7 @@ from pyromind_sdk.client.workflow.dsl_converter import DslConverter
 from pyromind_sdk.client.workflow.node_types import SINGLETON_NODE_ISSUES
 from pyromind_sdk.client.workflow.validator import (
     SchemaValidationError,
+    read_output_slot_parameters,
     validate_canvas_nodes,
     validate_standard_format,
     validate_standard_format_with_metadata,
@@ -908,15 +909,30 @@ def test_output_node_collects_multiple_outputs(validator: Callable) -> None:
     assert valid, errors
 
 
+def test_canvas_declarations_can_be_validated_before_output_connections() -> None:
+    node = {
+        "id": "end",
+        "data": {
+            "nodeType": "OutputNode",
+            "endSlots": [{"id": "e2", "name": "  model-path  "}, {"id": "e1", "name": "score"}],
+        },
+    }
+    assert validate_canvas_nodes([node]) is None
+    assert read_output_slot_parameters(node) == [("e2", "model-path"), ("e1", "score")]
+    with pytest.raises(ValueError, match="'end': unconnected endSlots.e2"):
+        validate_canvas_nodes([node], [])
+
+
 def test_singleton_policy_does_not_change_library_or_output_binding(monkeypatch):
     workflow = _output_node_workflow("e2")
     monkeypatch.setitem(SINGLETON_NODE_ISSUES, "Producer", "DUPLICATE_PRODUCER")
     monkeypatch.delitem(SINGLETON_NODE_ISSUES, "OutputNode")
 
     # The declaration belongs to the output node, independent of the quota map.
-    assert validate_canvas_nodes(workflow["nodes"], workflow["edges"]) == (
-        "end", [("e1", "string"), ("e2", "number")]
-    )
+    validate_canvas_nodes(workflow["nodes"], workflow["edges"])
+    assert read_output_slot_parameters(workflow["nodes"][1]) == [
+        ("e1", "string"), ("e2", "number")
+    ]
     valid, errors = validate_standard_format(workflow, node_info=NODE_INFO)
     assert valid, errors
     valid, issues = validate_standard_format_with_metadata(workflow, node_info={})
