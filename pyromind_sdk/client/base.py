@@ -276,11 +276,6 @@ class PyroMindClient:
             allowed_methods=RETRY_ALLOWED_METHODS
         )
         self.session = self._build_http_session(retry_strategy)
-        # 非幂等请求（如 create_snapshot）使用独立会话，关闭会话级自动重试，
-        # 避免 502/503/504 或连接失败时把触发型请求重复投递。
-        self._no_retry_session = self._build_http_session(
-            Retry(total=0, read=False)
-        )
         
         self._tokens = (
             HttpTokenCache(self.base_url, api_key, cluster=self.cluster)
@@ -298,7 +293,6 @@ class PyroMindClient:
             "X-Cluster": self.cluster,
         }
         self.session.headers.update(default_headers)
-        self._no_retry_session.headers.update(default_headers)
 
     @staticmethod
     def _build_http_session(retry_strategy: Retry) -> requests.Session:
@@ -648,7 +642,6 @@ class PyroMindClient:
             endpoint: API endpoint (relative to base_url)
             params: Query parameters
             json_data: JSON request body
-            retry: Whether to allow transport-level replay.
             retry: Whether transient transport failures may be retried. This
                 must be False for non-idempotent create-style operations.
             response_log_filter: Optional projection of the response for DEBUG logs.
@@ -663,7 +656,6 @@ class PyroMindClient:
         self._sync_api_base_url()
         url = self._build_url(endpoint)
         request_context = self._build_request_context(method, url)
-        session = self.session if retry else self._no_retry_session
 
         # Log request (single line) —— params 里也可能带 access_key / api_key
         safe_json = redact(json_data) if json_data else None
@@ -693,7 +685,7 @@ class PyroMindClient:
                 )
                 retry_token = _TRANSPORT_RETRY.set(retry)
                 try:
-                    response = session.request(
+                    response = self.session.request(
                         method=method,
                         url=url,
                         params=params,
@@ -777,7 +769,6 @@ class PyroMindClient:
     def close(self):
         """Close the session"""
         self.session.close()
-        self._no_retry_session.close()
 
     def __enter__(self):
         """Context manager entry"""

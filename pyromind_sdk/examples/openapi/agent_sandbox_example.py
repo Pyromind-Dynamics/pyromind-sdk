@@ -42,13 +42,15 @@ def _agent_request(*, name: str, cpu: str = "1", memory: str = "2Gi") -> Sandbox
         resources=ResourceConfig(cpu=cpu, memory=memory),
     )
 
-def _agent_request_tag(*, name: str, cpu: str = "1", memory: str = "2Gi") -> SandboxRequest:
+def _agent_request_tag(
+    *, name: str, snapshot_tag: str, cpu: str = "1", memory: str = "2Gi"
+) -> SandboxRequest:
     # 快照启动沿用 tag 所属模板的命令/镜像/挂载，不能再传 command/env/mounts
     return SandboxRequest(
         sandbox_type=SandboxType.AGENT,
         name=name,
         start_type=SandboxStartType.SNAPSHOT,
-        snapshot_tag="tag-6b4ed6526fc8",
+        snapshot_tag=snapshot_tag,
         resources=ResourceConfig(cpu=cpu, memory=memory),
     )
 
@@ -115,16 +117,45 @@ class TestAgentSandbox:
             # pass
 
     def test_create_agent_tag(self) -> None:
-        """1. 创建 agent 类型沙箱并等到 Running。"""
+        """1. 创建源 agent → 打快照 → 用新快照创建 agent 并等到 Running。"""
         client = _new_client()
-        sandbox = client.create(_agent_request_tag(name=f"agent-smoke-tag-{int(time.time())}"))
+        source_id: Optional[str] = None
+        clone_id: Optional[str] = None
         try:
+            source = client.create(_agent_request(name=f"agent-smoke-src-{int(time.time())}"))
+            source_id = source.id
+            _wait_running(client, source.id)
+
+            before_tags = {item.name for item in client.list_snapshots(source.id)}
+            client.create_snapshot(source.id)
+            _wait_running(client, source.id)
+            new_tags = [
+                item.name
+                for item in client.list_snapshots(source.id)
+                if item.name and item.name not in before_tags
+            ]
+            assert new_tags, f"no new snapshot tag created for {source.id}"
+            tag = sorted(new_tags)[-1]
+            logger.info(f"agent snapshot ready id={source.id} tag={tag}")
+
+            sandbox = client.create(
+                _agent_request_tag(
+                    name=f"agent-smoke-tag-{int(time.time())}",
+                    snapshot_tag=tag,
+                )
+            )
+            clone_id = sandbox.id
             ready = _wait_running(client, sandbox.id)
             assert ready.type == SandboxType.AGENT
             assert (ready.status or "").lower() == SandboxStatus.RUNNING.value
-            logger.info(f"agent running id={ready.id} name={ready.name}")
+            assert ready.start_type == SandboxStartType.SNAPSHOT
+            logger.info(
+                f"agent running from snapshot id={ready.id} tag={tag} name={ready.name}"
+            )
         finally:
-            _cleanup(client, sandbox.id)
+            for sandbox_id in (clone_id, source_id):
+                if sandbox_id:
+                    _cleanup(client, sandbox_id)
 
     def test_update_agent(self, running_agent: tuple[SandboxClient, str]) -> None:
         """2. 修改 agent 类型（改名 + 2C4G），agent 会重建模板/Actor。"""
