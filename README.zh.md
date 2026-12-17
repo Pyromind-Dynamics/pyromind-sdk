@@ -271,7 +271,9 @@ run_request = WorkflowRunRequest(workflow_name="train", execution_argos=[submiss
 
 DSL 直接使用槽位 ID（`primitiveSlots[].id`、`endSlots[].id`）。ID 在节点内须唯一，且符合 ASCII 标识符规则 `^[A-Za-z_][A-Za-z0-9_]*$`。不能使用 Python 关键字以及 `id`、`disabled`、`primitiveSlots`、`endSlots`、`origin`、`__debug__`。将输出槽位 ID 从 `e-1` 改为 `e_1` 时，需同步修改对应的 `targetHandle` 或 DSL 参数。输入槽位则同步修改 `sourceHandle` 或 DSL 属性引用。输出参数名仍可使用 `model-path`。
 
-同步和异步客户端都会在提交前检查节点数量、槽位 ID 和参数名。校验失败时，`create()` 抛出 `ValueError`，`submit_dsl()` 抛出 `DslSubmissionValidationError`。重复声明的错误码为 `DUPLICATE_INPUT_NODE` 或 `DUPLICATE_OUTPUT_NODE`，报告会标出前两个冲突节点的代码行。输入和输出槽位不合法的错误码分别为 `INVALID_INPUT_SLOT` 和 `INVALID_OUTPUT_SLOT`。
+每个输出槽位必须恰好连接一个可执行上游节点，`OutputNode` 不能有出边。若槽位带有 `sourceNodeId` 或 `sourceHandle`，它们须与连线一致。没有槽位时允许空执行。DSL 导出和提交会同时规范化带前导零的节点 ID 和槽位来源 ID。
+
+同步和异步客户端都会在提交前检查节点数量、槽位 ID、输出参数名和输出连线。校验失败时，`create()` 抛出 `ValueError`，`submit_dsl()` 抛出 `DslSubmissionValidationError`。重复声明的错误码为 `DUPLICATE_INPUT_NODE` 或 `DUPLICATE_OUTPUT_NODE`，报告会标出前两个冲突节点的代码行。输入和输出槽位不合法的错误码分别为 `INVALID_INPUT_SLOT` 和 `INVALID_OUTPUT_SLOT`。
 
 将 Python DSL 源码直接传给 `submit_dsl()`，返回与 `create()` 相同的 `TrainingTaskCreateResponse`。异步客户端使用相同参数，通过 `await` 调用。源码位置仅保留在本次调用的内存中，供提交校验报告使用。
 

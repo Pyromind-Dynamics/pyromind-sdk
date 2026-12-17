@@ -85,7 +85,7 @@ class AsyncStudioClient(PyroMindAsyncClient):
         Returns:
             TrainingTaskCreateResponse object
         """
-        validate_canvas_nodes(request.workflow.get("nodes"))
+        validate_canvas_nodes(request.workflow.get("nodes"), request.workflow.get("edges") or [])
         response = await self.post("/studio/tasks", json_data=request.model_dump())
         data = self._extract_data(response)
 

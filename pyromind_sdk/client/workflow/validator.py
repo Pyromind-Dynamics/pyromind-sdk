@@ -104,7 +104,7 @@ def _validate_canvas_slots(node_id: str, field: str, slots: Any) -> None:
         names.add(name)
 
 
-def _canvas_declaration_type(node: dict, data: dict) -> str | None:
+def _canvas_declaration_type(node: dict) -> str | None:
     node_type = _standard_node_type(node)
     if node_type is not None:
         return node_type
@@ -113,7 +113,8 @@ def _canvas_declaration_type(node: dict, data: dict) -> str | None:
     node_type = node.get("type")
     if node_type in (INPUT_NODE_TYPE, OUTPUT_NODE_TYPE):
         return node_type
-    label = data.get("label")
+    data = node.get("data")
+    label = data.get("label") if isinstance(data, dict) else None
     return label if isinstance(label, str) else None
 
 
@@ -126,7 +127,7 @@ def _validate_canvas_declarations(nodes: list) -> tuple[str, list[dict]] | None:
             continue
         data = node.get("data")
         data = data if isinstance(data, dict) else {}
-        node_type = _canvas_declaration_type(node, data)
+        node_type = _canvas_declaration_type(node)
         node_id = str(node.get("id"))
         _check_node_limit(seen, node_type, node_id)
         if node_type is None or node_type not in _SLOT_FIELDS:
@@ -140,7 +141,7 @@ def _validate_canvas_declarations(nodes: list) -> tuple[str, list[dict]] | None:
 
 
 def _validate_output_connections(
-    nodes: list, edges: list[dict], node_id: str, slots: list[dict]
+    node_types: dict[str, str | None], edges: list[dict], node_id: str, slots: list[dict]
 ) -> None:
     """Check that each OutputNode slot has exactly one valid source."""
     sources = {
@@ -148,21 +149,18 @@ def _validate_output_connections(
         for slot in slots
     }
 
-    node_types = {
-        str(n.get("id")): _standard_node_type(n) for n in nodes if isinstance(n, dict)
-    }
     for edge in edges:
         if not isinstance(edge, dict):
             continue
         source = str(edge.get("source"))
         if source == node_id:
-            raise ValueError(f"Node '{node_id}': OutputNode cannot have outgoing edges")
+            raise CanvasSlotError(node_id, "endSlots", "OutputNode cannot have outgoing edges")
         if str(edge.get("target")) != node_id:
             continue
         key = edge.get("targetHandle")
         if not isinstance(key, str) or key not in sources:
-            raise ValueError(
-                f"Node '{node_id}': unknown OutputNode property '{key}' or duplicate connection"
+            raise CanvasSlotError(
+                node_id, "endSlots", f"unknown OutputNode property '{key}' or duplicate connection"
             )
         source_id, source_handle = sources.pop(key)
         handle = edge.get("sourceHandle", "0")
@@ -175,12 +173,12 @@ def _validate_output_connections(
             or (source_id is not None and str(source_id) != source)
             or (source_handle is not None and str(source_handle) != str(handle))
         ):
-            raise ValueError(
-                f"Node '{node_id}': invalid output source for endSlots.{key}"
+            raise CanvasSlotError(
+                node_id, "endSlots", f"invalid output source for endSlots.{key}"
             )
     if sources:
-        raise ValueError(
-            f"Node '{node_id}': unconnected endSlots.{next(iter(sources))}"
+        raise CanvasSlotError(
+            node_id, "endSlots", f"unconnected endSlots.{next(iter(sources))}"
         )
 
 
@@ -191,14 +189,19 @@ def validate_canvas_nodes(nodes: object, edges: list[dict] | None = None) -> Non
     output = _validate_canvas_declarations(nodes)
     if edges is not None and output is not None:
         node_id, slots = output
-        _validate_output_connections(nodes, edges, node_id, slots)
+        if not isinstance(edges, list):
+            raise CanvasSlotError(node_id, "endSlots", "edges must be an array")
+        node_types = {
+            str(n.get("id")): _canvas_declaration_type(n) for n in nodes if isinstance(n, dict)
+        }
+        _validate_output_connections(node_types, edges, node_id, slots)
 
 
 def read_output_slot_parameters(node: dict) -> list[tuple[str, str]] | None:
     """Read ordered (slot ID, parameter name) pairs from a validated OutputNode."""
     data = node.get("data")
     data = data if isinstance(data, dict) else {}
-    if _canvas_declaration_type(node, data) != OUTPUT_NODE_TYPE:
+    if _canvas_declaration_type(node) != OUTPUT_NODE_TYPE:
         return None
     return [(slot["id"], slot["name"].strip()) for slot in data.get("endSlots", [])]
 
@@ -324,19 +327,17 @@ def validate_lite_format(
     nodes = data.get("nodes", {})
 
     # Step 2: Build node ID mapping
-    node_ids = {}
     node_ids_reverse = {}  # node_id -> node_name
     for node_name, node_data in nodes.items():
         if "index" in node_data:
-            # The converter preserves numeric indices but serializes edge references as strings.
             node_id = str(node_data["index"])
-            if node_id in node_ids:
-                errors.append(f"Duplicate node_id {node_id} found in nodes '{node_ids[node_id]}' and '{node_name}'")
-            node_ids[node_id] = node_name
+            if node_id in node_ids_reverse:
+                errors.append(f"Duplicate node_id {node_id} found in nodes '{node_ids_reverse[node_id]}' and '{node_name}'")
             node_ids_reverse[node_id] = node_name
 
     # Step 3: Node validation
     seen: dict[str, str] = {}
+    output_node = None
     for node_name, node_data in nodes.items():
         # Validate type field
         node_type = node_data.get("type")
@@ -355,6 +356,9 @@ def validate_lite_format(
                 _validate_canvas_slots(node_name, field, node_data.get(field, []))
             except CanvasSlotError as exc:
                 errors.append(str(exc))
+            else:
+                if node_type == OUTPUT_NODE_TYPE:
+                    output_node = node_name
 
         # Validate inputs
         if "inputs" not in node_data:
@@ -381,8 +385,19 @@ def validate_lite_format(
             errors.extend(definition_errors)
 
     # Step 4: Connection validation
+    connected_nodes = set()
+    output_edges = []
+    if output_node is not None:
+        # Lite may omit the index. Use the converter's fallback for Output bindings only.
+        node_ids = {
+            name: str(node["index"]) if node.get("index") is not None else name
+            for name, node in nodes.items()
+        }
+        output_id = node_ids[output_node]
     for node_name, node_data in nodes.items():
         inputs = node_data.get("inputs", {})
+        if not isinstance(inputs, dict):
+            continue
 
         for input_name, input_value in inputs.items():
             if isinstance(input_value, dict):
@@ -391,20 +406,30 @@ def validate_lite_format(
                     errors.append(f"Node '{node_name}' input '{input_name}' connection missing 'node_id'")
                     continue
 
+                source_id = str(input_value["node_id"])
+                source_node_name = node_ids_reverse.get(source_id)
+                if output_node is not None and output_id in (source_id, node_ids[node_name]):
+                    output_edges.append({
+                        "source": source_id, "sourceHandle": input_value.get("output_name"),
+                        "target": node_ids[node_name], "targetHandle": input_name,
+                    })
+                    if source_node_name is None and node_ids.get(source_id) == source_id:
+                        source_node_name = source_id
+
+                connected_nodes.add(node_name)
+                if source_node_name is not None:
+                    connected_nodes.add(source_node_name)
                 if "output_name" not in input_value:
                     errors.append(f"Node '{node_name}' input '{input_name}' connection missing 'output_name'")
                     continue
 
-                source_id = str(input_value["node_id"])
-                output_name = input_value["output_name"]
-
                 # Check source node exists
-                if source_id not in node_ids_reverse:
+                if source_node_name is None:
                     errors.append(f"Node '{node_name}' input '{input_name}' references unknown node_id '{source_id}'")
                     continue
 
                 # Check output exists in source node
-                source_node_name = node_ids_reverse[source_id]
+                output_name = input_value["output_name"]
                 source_node = nodes[source_node_name]
                 source_outputs = source_node.get("outputs", [])
 
@@ -421,17 +446,16 @@ def validate_lite_format(
                     )
                     errors.extend(type_errors)
 
-    # Step 5: Check for orphan nodes (no connections in or out)
-    connected_nodes = set()
-    for node_name, node_data in nodes.items():
-        inputs = node_data.get("inputs", {})
-        for input_value in inputs.values():
-            if isinstance(input_value, dict) and "node_id" in input_value:
-                source_id = str(input_value["node_id"])
-                connected_nodes.add(node_name)
-                if source_id in node_ids_reverse:
-                    connected_nodes.add(node_ids_reverse[source_id])
+    if output_node is not None:
+        node_types = {node_ids[name]: node.get("type") for name, node in nodes.items()}
+        try:
+            _validate_output_connections(
+                node_types, output_edges, output_id, nodes[output_node].get("endSlots", [])
+            )
+        except CanvasSlotError as exc:
+            errors.append(str(exc))
 
+    # Step 5: Check for orphan nodes (no connections in or out)
     orphan_nodes = [name for name in nodes.keys() if name not in connected_nodes and len(nodes) > 1]
     if orphan_nodes:
         errors.append(f"Warning: Orphan nodes found (no connections): {', '.join(orphan_nodes)}")

@@ -271,7 +271,9 @@ Each workflow may contain up to one `InputNode` and one `OutputNode`. Disabled n
 
 The DSL uses each slot ID (`primitiveSlots[].id` or `endSlots[].id`) directly. IDs must be unique within a node and match the ASCII pattern `^[A-Za-z_][A-Za-z0-9_]*$`. Python keywords and `id`, `disabled`, `primitiveSlots`, `endSlots`, `origin` and `__debug__` are reserved. If you rename `e-1` to `e_1`, update the corresponding `targetHandle` or DSL argument. For an input slot, update `sourceHandle` or the DSL attribute. The output name may still be `model-path`.
 
-Both sync and async clients check node counts, slot IDs and output names before submission. On validation failure, `create()` raises `ValueError` and `submit_dsl()` raises `DslSubmissionValidationError`. The DSL report uses `DUPLICATE_INPUT_NODE` or `DUPLICATE_OUTPUT_NODE` with the source lines of the first two conflicting declarations, or `INVALID_INPUT_SLOT` or `INVALID_OUTPUT_SLOT` for an invalid slot.
+Each output slot requires exactly one connection from an executable upstream node. `OutputNode` cannot have outgoing edges. If a slot specifies `sourceNodeId` or `sourceHandle`, it must match the connection. A node with no slots can run without connections. DSL export and submission normalize leading zeros in both node IDs and slot references.
+
+Both sync and async clients check node counts, slot IDs, output names and output connections before submission. On validation failure, `create()` raises `ValueError` and `submit_dsl()` raises `DslSubmissionValidationError`. The DSL report uses `DUPLICATE_INPUT_NODE` or `DUPLICATE_OUTPUT_NODE` with the source lines of the first two conflicting declarations, or `INVALID_INPUT_SLOT` or `INVALID_OUTPUT_SLOT` for an invalid slot.
 
 Pass Python DSL source directly to `submit_dsl()`. It returns the same `TrainingTaskCreateResponse` as `create()`. The async client uses the same parameters with `await`. Source locations stay in memory for this submission's validation report.
 

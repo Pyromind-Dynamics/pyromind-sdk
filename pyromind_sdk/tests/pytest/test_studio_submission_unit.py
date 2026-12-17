@@ -514,6 +514,53 @@ def _output_request(name: str) -> TrainingTaskCreateRequest:
     )
 
 
+@pytest.mark.parametrize("method", ["create", "create_and_wait"])
+@pytest.mark.parametrize("case", ["missing", "no_edges", "duplicate", "conflict", "outgoing", "local", "top_level"])
+def test_create_rejects_invalid_output_connections_before_post(studio, method, case):
+    post = _stub_post(studio, error=AssertionError("unexpected submission"))
+    request = _output_request("result")
+    nodes, edges = request.workflow["nodes"], request.workflow["edges"]
+    if case == "missing":
+        edges.clear()
+    elif case == "no_edges":
+        del request.workflow["edges"]
+    elif case == "duplicate":
+        edges.append(edges[0].copy())
+    elif case == "conflict":
+        nodes[1]["data"]["endSlots"][0]["sourceHandle"] = "other"
+    elif case == "outgoing":
+        edges.append({"source": "2", "sourceHandle": "result", "target": "1", "targetHandle": "origin"})
+    elif case == "top_level":
+        nodes[0] = {"id": "1", "type": "InputNode", "data": {}}
+    else:
+        nodes[0]["data"]["nodeType"] = "InputNode"
+    with pytest.raises(ValueError, match="endSlots|OutputNode"):
+        _call(getattr(studio, method), request)
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize("binding", ["", ", e2=job.source", ", e1=job.wrong"])
+def test_submit_dsl_reports_output_binding_location_before_post(studio, binding):
+    post = _stub_post(studio, error=AssertionError("unexpected submission"))
+    slots = [{"id": "e1", "name": "result", "sourceHandle": "source"}]
+    code = f'job = SleepNode(id=1)\n\nout = OutputNode(id="end", endSlots={slots!r}{binding})'
+    with pytest.raises(DslSubmissionValidationError) as raised:
+        _call(studio.submit_dsl, code, name="train", out_id=_OUT_ID)
+    (issue,) = raised.value.report.errors
+    assert (issue.node_code, issue.dsl_line, issue.dsl_variable) == ("end", 3, "out")
+    assert (issue.issue_code, issue.field) == ("INVALID_OUTPUT_SLOT", "endSlots")
+    post.assert_not_called()
+
+
+def test_empty_output_is_still_submitted_without_edges(studio):
+    post = _stub_post(studio, body=_SUCCESS)
+    request = TrainingTaskCreateRequest(name="train", workflow={"nodes": [
+        {"id": "1", "data": {"nodeType": "OutputNode", "endSlots": []}},
+    ]})
+    assert _call(studio.create, request).task_id == "12345"
+    post.assert_called_once_with("/studio/tasks", json_data=request.model_dump())
+
+
 def test_create_accepts_64_character_output_name_after_trimming(studio):
     post = _stub_post(studio, body=_SUCCESS)
     request = _output_request(" " + "a" * 64 + " ")

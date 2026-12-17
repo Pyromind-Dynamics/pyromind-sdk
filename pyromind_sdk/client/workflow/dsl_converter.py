@@ -32,6 +32,22 @@ def _resolve_source_handle(handle: Any, output_names: Any) -> str:
     return _require_dsl_identifier(handle, field="edge source handle")
 
 
+def normalize_dsl_node_id(node_id: Any) -> Any:
+    """Use an integer literal for a zero-padded ID, preserving other ID types."""
+    if isinstance(node_id, str) and re.fullmatch(r"0\d+", node_id):
+        return int(node_id)
+    return node_id
+
+
+def _normalize_output_source_ids(slots: Any) -> None:
+    """Keep slot references aligned with normalized node IDs on the DSL copy."""
+    if not isinstance(slots, list):
+        return  # validate_canvas_nodes reports malformed declarations with their node ID.
+    for slot in slots:
+        if isinstance(slot, dict) and isinstance(slot.get("sourceNodeId"), str):
+            slot["sourceNodeId"] = str(normalize_dsl_node_id(slot["sourceNodeId"]))
+
+
 def _format_workflow_header(name: Any) -> str:
     title = " ".join(str(name).replace("\x00", "\\0").splitlines())
     # A coding declaration in the first comment can change Python's source encoding.
@@ -140,7 +156,7 @@ class DslConverter:
             if not node_def and node_type in self.node_info:
                 defaults = _get_defaults(self.node_info[node_type])
 
-            args = [f"id={self._format_node_id(nid)}"]
+            args = [f"id={self._to_literal(normalize_dsl_node_id(nid))}"]
             inp = node_def.get("input", {}) if node_def else {}
             if not inp and node_type in self.node_info:
                 inp = self.node_info[node_type].get("input", {})
@@ -151,6 +167,7 @@ class DslConverter:
             if node_type == OUTPUT_NODE_TYPE:
                 # Result-page config contains previous values, never input bindings.
                 slots = json.loads(json.dumps(data.get("endSlots", []), allow_nan=False))
+                _normalize_output_source_ids(slots)
                 for slot in slots:
                     if "sourceHandle" in slot:
                         slot["sourceHandle"] = resolved_handles[nid][slot["id"]]
@@ -209,6 +226,7 @@ class DslConverter:
         self, tree: ast.Module, name: str, literals: Optional[Dict[ast.keyword, Any]] = None
     ) -> dict:
         """Build the graph and line maps together, using any prechecked literal values."""
+        submission = literals is not None
         literals = literals or {}
         node_line_map = {}
         nodes = []
@@ -300,6 +318,9 @@ class DslConverter:
                 data["primitiveSlots"] = config.pop("primitiveSlots", [])
             elif node_type == OUTPUT_NODE_TYPE:
                 data["endSlots"] = config.pop("endSlots", [])
+                # Only submission pre-normalizes IDs. Standalone parsing keeps the source spelling.
+                if submission:
+                    _normalize_output_source_ids(data["endSlots"])
             if node_type in (INPUT_NODE_TYPE, OUTPUT_NODE_TYPE) and "disabled" in config:
                 data["disabled"] = config.pop("disabled")
             if display_name:
@@ -309,7 +330,7 @@ class DslConverter:
                 "data": data,
             })
 
-        validate_canvas_nodes(nodes)
+        validate_canvas_nodes(nodes, edges)
         return {
             "workflow": {"name": name, "nodes": nodes, "edges": edges},
             "metadata": {
@@ -372,14 +393,3 @@ class DslConverter:
     @staticmethod
     def _to_literal(v: Any) -> str:
         return json.dumps(v, ensure_ascii=False)
-
-    @classmethod
-    def _format_node_id(cls, node_id: Any) -> str:
-        """Format a node ID as a valid Python literal.
-
-        Leading-zero numeric strings (e.g. "01", "0001") are normalized to
-        integers so that ``id=1`` is emitted instead of ``id="01"``.
-        """
-        if isinstance(node_id, str) and re.fullmatch(r"0\d+", node_id):
-            node_id = int(node_id)
-        return cls._to_literal(node_id)

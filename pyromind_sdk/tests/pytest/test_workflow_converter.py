@@ -1855,6 +1855,59 @@ def test_lite_counts_disabled_canvas_nodes_toward_the_limit(kind):
         WorkflowLiteConverter(auto_layout=False).to_standard(lite)
 
 
+@pytest.mark.parametrize("case,reason", [
+    ("missing", "unconnected endSlots.e1"),
+    ("literal", "unconnected endSlots.e1"),
+    ("unknown", "unknown OutputNode property"),
+    ("wrong_node", "invalid output source"),
+    ("wrong_handle", "invalid output source"),
+    ("local", "invalid output source"),
+    ("outgoing", "cannot have outgoing edges"),
+])
+def test_lite_output_connections_match_standard_conversion(case, reason):
+    slot = {"id": "e1", "name": "result", "sourceNodeId": "0", "sourceHandle": "source"}
+    job = {"type": "Producer", "index": 0, "inputs": {}, "outputs": ["source"]}
+    output = {
+        "type": "OutputNode", "outputs": [], "endSlots": [slot],
+        "inputs": {"e1": {"node_id": 0, "output_name": "source"}},
+    }
+    lite = {"version": "1.0", "nodes": {"job": job, "out": output}}
+    assert validate_lite_format(lite) == (True, [])
+    if case == "missing":
+        output["inputs"].clear()
+    elif case == "literal":
+        output["inputs"]["e1"] = "stale"
+    elif case == "unknown":
+        output["inputs"]["other"] = output["inputs"].pop("e1")
+    elif case == "wrong_node":
+        slot["sourceNodeId"] = "other"
+    elif case == "wrong_handle":
+        slot["sourceHandle"] = "other"
+    elif case == "local":
+        job["type"] = "InputNode"
+    else:
+        job["inputs"]["origin"] = {"node_id": "out", "output_name": "result"}
+
+    valid, errors = validate_lite_format(lite)
+    assert not valid and any(reason in error for error in errors)
+    with pytest.raises(ValueError, match=reason):
+        WorkflowLiteConverter(auto_layout=False).to_standard(lite)
+
+
+def test_lite_output_resolves_source_by_node_name_if_index_is_absent():
+    lite = {"version": "1.0", "nodes": {
+        "job": {"type": "Producer", "inputs": {}, "outputs": ["source"]},
+        "out": {
+            "type": "OutputNode", "outputs": [],
+            "inputs": {"e1": {"node_id": "job", "output_name": "source"}},
+            "endSlots": [{"id": "e1", "name": "result", "sourceNodeId": "job"}],
+        },
+    }}
+    assert validate_lite_format(lite) == (True, [])
+    graph = WorkflowLiteConverter(auto_layout=False).to_standard(lite)
+    assert graph["edges"][0]["source"] == "job"
+
+
 def test_lite_output_requires_activation_when_a_library_is_supplied():
     lite = {"version": "1.0", "nodes": {
         "out": {"type": "OutputNode", "inputs": {}, "outputs": [], "endSlots": []},

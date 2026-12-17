@@ -75,6 +75,43 @@ def test_to_python_normalizes_leading_zero_node_ids():
     assert 'id="01"' not in result
 
 
+@pytest.mark.parametrize("source_id,expected", [("01", "1"), ("000", "0"), ("job-01", "job-01")])
+def test_dsl_roundtrip_keeps_output_slot_source_in_sync(source_id, expected):
+    slot = {"id": "e1", "name": "result", "sourceNodeId": source_id, "sourceHandle": "0"}
+    edge = {"source": source_id, "sourceHandle": 0, "target": "end", "targetHandle": "e1"}
+    workflow = {
+        "nodes": [
+            {"id": source_id, "data": {"nodeType": "Producer", "nodeDefinition": {"output_name": ["source"]}}},
+            {"id": "end", "data": {"nodeType": "OutputNode", "endSlots": [slot]}},
+        ],
+        "edges": [edge],
+    }
+    converter = DslConverter()
+    code = converter.to_python(workflow)
+    restored = converter.from_python(code)
+    assert restored["nodes"][0]["id"] == expected
+    assert restored["edges"] == [{**edge, "source": expected, "sourceHandle": "source"}]
+    assert restored["nodes"][1]["data"]["endSlots"] == [
+        {**slot, "sourceNodeId": expected, "sourceHandle": "source"}
+    ]
+    assert converter.from_python(converter.to_python(restored)) == restored
+    assert prepare_dsl_submission(code, "workflow", None).request.workflow["nodes"] == restored["nodes"]
+    assert slot["sourceNodeId"] == source_id and slot["sourceHandle"] == "0"
+    assert edge["source"] == source_id and edge["sourceHandle"] == 0
+
+
+def test_handwritten_dsl_preserves_raw_ids_until_submission():
+    code = (
+        'job = SleepNode(id="007")\n'
+        'out = OutputNode(id="end", endSlots=[{"id":"e1","name":"result","sourceNodeId":"007"}], e1=job.source)'
+    )
+    parsed = DslConverter().from_python(code)
+    submitted = prepare_dsl_submission(code, "workflow", None).request.workflow
+    for graph, expected in [(parsed, "007"), (submitted, "7")]:
+        assert graph["nodes"][0]["id"] == graph["edges"][0]["source"] == expected
+        assert graph["nodes"][1]["data"]["endSlots"][0]["sourceNodeId"] == expected
+
+
 def test_roundtrip_preserves_node_count():
     with open(TEST_DATA / "sample_workflow.json") as f:
         workflow = json.load(f)

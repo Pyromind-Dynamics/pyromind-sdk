@@ -88,7 +88,7 @@ class StudioClient(PyroMindClient):
         Returns:
             TrainingTaskCreateResponse object
         """
-        validate_canvas_nodes(request.workflow.get("nodes"))
+        validate_canvas_nodes(request.workflow.get("nodes"), request.workflow.get("edges") or [])
         response = self.post("/studio/tasks", json_data=request.model_dump())
         # API returns {success: True, data: {...}} format
         data = self._extract_data(response)

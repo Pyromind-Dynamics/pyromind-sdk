@@ -2,7 +2,6 @@
 
 import ast
 import math
-import re
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -25,7 +24,7 @@ from .async_base import PyroMindAsyncAPIError
 from .base import ERROR_MESSAGE_MAX_LENGTH, PyroMindAPIError, extract_trace_id
 from .models import TrainingTaskCreateRequest, TrainingTaskCreateResponse
 from .trace import current_trace_id
-from .workflow.dsl_converter import DslConverter
+from .workflow.dsl_converter import DslConverter, normalize_dsl_node_id
 from .workflow.validator import CanvasSlotError, DuplicateCanvasNodeError
 
 _StudioAPIError = Union[PyroMindAPIError, PyroMindAsyncAPIError]
@@ -136,9 +135,7 @@ def _normalize_node_id(raw: Any) -> str:
     if type(raw) not in (str, int):
         raise ValueError
     # Match the node IDs that Middleware returns in validation results.
-    code = str(raw)
-    if re.fullmatch(r"0\d+", code):
-        code = str(int(code))
+    code = str(normalize_dsl_node_id(raw))
     if not code.strip() or len(code) > _NODE_CODE_MAX_LENGTH:
         raise ValueError
     return code
