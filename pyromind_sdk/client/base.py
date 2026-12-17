@@ -7,6 +7,7 @@ HTTP requests, and error handling for all API clients.
 
 import os
 import logging
+from contextvars import ContextVar
 import requests
 from typing import Optional, Dict, Any, Callable
 from requests.adapters import HTTPAdapter
@@ -42,6 +43,25 @@ ENV_LOG_FORMAT = "PYROMIND_LOG_FORMAT"
 ENV_LOG_LEVEL = "PYROMIND_LOG_LEVEL"
 RETRY_STATUS_CODES = [502, 503, 504]
 RETRY_ALLOWED_METHODS = ["GET", "POST", "PUT", "DELETE"]
+
+_TRANSPORT_RETRY = ContextVar("pyromind_transport_retry", default=True)
+
+
+class _RequestRetry(Retry):
+    """Allow a request to opt out without changing the shared session policy."""
+
+    def is_retry(self, method: str, status_code: int, has_retry_after: bool = False) -> bool:
+        return _TRANSPORT_RETRY.get() and super().is_retry(
+            method, status_code, has_retry_after
+        )
+
+    def increment(self, *args: Any, **kwargs: Any) -> Retry:
+        if not _TRANSPORT_RETRY.get():
+            # Zero attempts beyond the first keep requests' connection error
+            # translation. False would raise the original urllib3 exception.
+            return Retry(total=0).increment(*args, **kwargs)
+        return super().increment(*args, **kwargs)
+
 
 ERROR_MESSAGE_MAX_LENGTH = 500
 _TRACE_ID_HEADER_KEYS = {
@@ -249,7 +269,7 @@ class PyroMindClient:
         self.timeout = timeout
 
         # Create session with retry strategy
-        retry_strategy = Retry(
+        retry_strategy = _RequestRetry(
             total=max_retries,
             backoff_factor=1,
             status_forcelist=RETRY_STATUS_CODES,
@@ -351,10 +371,11 @@ class PyroMindClient:
     def _extract_error_data(self, response) -> Dict[str, Any]:
         """Extract error data from response, handling JSON parse failures"""
         try:
-            return response.json()
+            data = response.json()
         except Exception:
             return {"message": response.text}
-    
+        return data if isinstance(data, dict) else {}
+
     def _truncate_error_message(self, error_data: Dict[str, Any], max_length: int = 500) -> Dict[str, Any]:
         """Truncate error message to avoid flooding logs"""
         if isinstance(error_data, dict) and isinstance(error_data.get("message"), str):
@@ -627,6 +648,7 @@ class PyroMindClient:
             endpoint: API endpoint (relative to base_url)
             params: Query parameters
             json_data: JSON request body
+            retry: Whether to allow transport-level replay.
             retry: Whether transient transport failures may be retried. This
                 must be False for non-idempotent create-style operations.
             response_log_filter: Optional projection of the response for DEBUG logs.
@@ -642,7 +664,7 @@ class PyroMindClient:
         url = self._build_url(endpoint)
         request_context = self._build_request_context(method, url)
         session = self.session if retry else self._no_retry_session
-        
+
         # Log request (single line) —— params 里也可能带 access_key / api_key
         safe_json = redact(json_data) if json_data else None
         safe_params = redact(params) if params else None
@@ -669,14 +691,18 @@ class PyroMindClient:
                     if self._tokens is not None
                     else f"Bearer {self.api_key}"
                 )
-                response = session.request(
-                    method=method,
-                    url=url,
-                    params=params,
-                    json=json_data,
-                    timeout=self.timeout,
-                    **kwargs
-                )
+                retry_token = _TRANSPORT_RETRY.set(retry)
+                try:
+                    response = session.request(
+                        method=method,
+                        url=url,
+                        params=params,
+                        json=json_data,
+                        timeout=self.timeout,
+                        **kwargs
+                    )
+                finally:
+                    _TRANSPORT_RETRY.reset(retry_token)
                 if (
                     response.status_code != 401
                     or attempt == 1
@@ -752,7 +778,7 @@ class PyroMindClient:
         """Close the session"""
         self.session.close()
         self._no_retry_session.close()
-    
+
     def __enter__(self):
         """Context manager entry"""
         return self

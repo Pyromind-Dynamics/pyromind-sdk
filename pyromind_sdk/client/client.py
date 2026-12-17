@@ -9,6 +9,11 @@ from __future__ import annotations
 import os
 from typing import List
 
+from ._model_catalog import (
+    MODEL_NODE_NAME,
+    NODES_ENDPOINT,
+    extract_model_options,
+)
 from .base import DEFAULT_API_BASE_URL, PyroMindClient
 from .echomind import EchoMindClient
 from .evaluation import EvaluationClient
@@ -197,6 +202,26 @@ class PyroMindAPIClient:
         if available_only:
             gpus = [gpu for gpu in gpus if gpu.available]
         return gpus
+
+    def get_models(self) -> List[str]:
+        """Return model identifiers available in the current cluster.
+
+        The list is the same one the Studio **Clone Model** node offers. The
+        cluster middleware derives it from that cluster's JuiceFS template
+        directory, so it is scoped by the client's ``cluster`` / ``X-Cluster``
+        like every other API call. Values are the identifiers accepted by the
+        node, for example ``"Qwen/Qwen3-0.6B"``.
+
+        Returns:
+            Model identifiers in the order the backend reports them. An empty
+            list means the cluster has no template models or the node catalog
+            has no model enum.
+        """
+        response = self._base_client.get(
+            NODES_ENDPOINT,
+            params={"names": MODEL_NODE_NAME},
+        )
+        return extract_model_options(self._base_client._extract_data(response))
 
     def close(self):
         """Close all client sessions"""

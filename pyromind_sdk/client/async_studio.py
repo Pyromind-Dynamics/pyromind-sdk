@@ -6,8 +6,15 @@ This module provides an async client for managing studio tasks via the PyroMind 
 
 import asyncio
 import logging
+from json import JSONDecodeError
 from typing import List, Dict, Any, Optional
 from .async_base import PyroMindAsyncClient, PyroMindAsyncAPIError
+from ._dsl_submission import (
+    DslSubmissionUnknownError,
+    handle_dsl_submission_error,
+    parse_dsl_submission_response,
+    prepare_dsl_submission,
+)
 from ._node_logs import build_node_logs_request, extract_node_logs
 from ._studio_results import (
     StudioTaskId,
@@ -24,6 +31,7 @@ from .models import (
     TrainingTaskResponse,
     WorkflowRunRequest,
 )
+from .trace import ensure_trace_id, trace_scope
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +88,33 @@ class AsyncStudioClient(PyroMindAsyncClient):
         data = self._extract_data(response)
 
         return TrainingTaskCreateResponse(**data)
+
+    async def submit_dsl(
+        self, dsl: str, *, name: str, out_id: Optional[str] = None
+    ) -> TrainingTaskCreateResponse:
+        """Validate and submit DSL source asynchronously through Studio.
+
+        Pass an out_id of up to 255 characters. The SDK generates one if
+        out_id is omitted, None, or empty. Validation failures raise
+        DslSubmissionValidationError. If the outcome is unknown,
+        DslSubmissionUnknownError exposes the out_id for lookup.
+        """
+        submission = prepare_dsl_submission(dsl, name, out_id)
+        trace_id = ensure_trace_id()
+        with trace_scope(trace_id):
+            try:
+                response = await self.post(
+                    "/studio/tasks", json_data=submission.request.model_dump(),
+                    retry=False, allow_redirects=False,
+                )
+            except PyroMindAsyncAPIError as exc:
+                handle_dsl_submission_error(exc, submission)
+                raise
+            except (JSONDecodeError, UnicodeDecodeError):
+                raise DslSubmissionUnknownError(submission.out_id, trace_id) from None
+            return parse_dsl_submission_response(
+                response, submission, PyroMindAsyncAPIError
+            )
 
     def _format_400_error(self, response: Any, error_data: Dict[str, Any]) -> str:
         detail = error_data.get("detail")
