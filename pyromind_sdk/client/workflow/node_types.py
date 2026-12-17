@@ -4,9 +4,8 @@ PRIMITIVE_NODE_TYPE = "PrimitiveNode"
 INPUT_NODE_TYPE = "InputNode"
 OUTPUT_NODE_TYPE = "OutputNode"
 
-# Local values are inlined. OutputNode executes, but also has no library entry.
+# 只有本地值节点会在执行前内联，无需查询用户节点库。
 LOCAL_VALUE_NODE_TYPES = frozenset({PRIMITIVE_NODE_TYPE, INPUT_NODE_TYPE})
-SPECIAL_NODE_TYPES = LOCAL_VALUE_NODE_TYPES | {OUTPUT_NODE_TYPE}
 
 # Cardinality is independent of library lookup and valid edge sources.
 SINGLETON_NODE_ISSUES = {

@@ -15,7 +15,6 @@ from .node_types import (
     OUTPUT_NODE_TYPE,
     PRIMITIVE_NODE_TYPE,
     SINGLETON_NODE_ISSUES,
-    SPECIAL_NODE_TYPES,
 )
 
 logger = logging.getLogger(__name__)
@@ -238,7 +237,7 @@ def _resolve_standard_node_info(
     if isinstance(node_info, dict) and client is None:
         return node_info, None
     executable = any(
-        isinstance(node, dict) and _standard_node_type(node) not in SPECIAL_NODE_TYPES
+        isinstance(node, dict) and _standard_node_type(node) not in LOCAL_VALUE_NODE_TYPES
         for node in nodes
     )
     if not executable:
@@ -376,7 +375,8 @@ def validate_lite_format(
             continue
         
         # Step 3.5: Validate node definition against node_info (if available)
-        if node_info:
+        # Lite 允许离线校验。显式提供空节点库时，OutputNode 也必须检查激活状态。
+        if node_info or (node_type == OUTPUT_NODE_TYPE and node_info is not None):
             definition_errors = _validate_lite_node_definition(node_name, node_data, node_info)
             errors.extend(definition_errors)
 
@@ -889,6 +889,22 @@ def _validate_xyflow_config(
     return errors
 
 
+def _node_library_error(node_ref: str, node_type: str, node_info: dict) -> str | None:
+    """校验用户节点库记录，动态端口由画布声明单独校验。"""
+    if node_type == OUTPUT_NODE_TYPE:
+        # /nodes 含未激活记录。Middleware 只传用户可见定义，省略 is_enabled。
+        definition = node_info.get(node_type)
+        if (
+            not isinstance(definition, dict)
+            or definition.get("node_type") != "system"
+            or definition.get("is_enabled", True) is not True
+        ):
+            return f"Node {node_ref}: system node '{node_type}' is not activated"
+    elif node_type not in node_info:
+        return f"Node {node_ref} has unknown type '{node_type}' (not found in node_info)"
+    return None
+
+
 def _validate_lite_node_definition(
     node_name: str,
     node_data: Dict,
@@ -914,17 +930,13 @@ def _validate_lite_node_definition(
     errors = []
     node_type = node_data.get("type")
 
-    if not node_type:
+    if not node_type or node_type in LOCAL_VALUE_NODE_TYPES:
         return errors
 
-    # Special handling for built-in special node types
-    if node_type in SPECIAL_NODE_TYPES:
-        # The canvas defines these ports without a node library entry.
-        return errors
-
-    # Check if node type exists in node_info
-    if node_type not in node_info:
-        errors.append(f"Node '{node_name}' has unknown type '{node_type}' (not found in node_info)")
+    error = _node_library_error(f"'{node_name}'", node_type, node_info)
+    if error:
+        return [error]
+    if node_type == OUTPUT_NODE_TYPE:
         return errors
 
     node_def = node_info[node_type]
@@ -974,16 +986,13 @@ def _validate_standard_node_definition(
 ) -> list[_StandardIssue]:
     """Check only schemas and bindings owned by the server."""
     node_type = _standard_node_type(node)
-    if not node_type or node_type in SPECIAL_NODE_TYPES:
+    if not node_type or node_type in LOCAL_VALUE_NODE_TYPES:
         return []
-    if node_type not in node_info:
-        return [
-            _node_definition_issue(
-                f"Node {node_id} has unknown type '{node_type}' (not found in node_info)",
-                node_id,
-                node_type,
-            )
-        ]
+    error = _node_library_error(str(node_id), node_type, node_info)
+    if error:
+        return [_node_definition_issue(error, node_id, node_type)]
+    if node_type == OUTPUT_NODE_TYPE:
+        return []
 
     definition = node_info[node_type]
     if not isinstance(definition, dict):

@@ -1853,3 +1853,15 @@ def test_lite_counts_disabled_canvas_nodes_toward_the_limit(kind):
     assert not valid and any(f"one {kind}" in message for message in errors)
     with pytest.raises(ValueError, match=f"one {kind}"):
         WorkflowLiteConverter(auto_layout=False).to_standard(lite)
+
+
+def test_lite_output_requires_activation_when_a_library_is_supplied():
+    lite = {"version": "1.0", "nodes": {
+        "out": {"type": "OutputNode", "inputs": {}, "outputs": [], "endSlots": []},
+    }}
+    assert validate_lite_format(lite) == (True, [])
+    assert validate_lite_format(lite, {"OutputNode": {"node_type": "system"}}) == (True, [])
+    for library in ({}, {"OutputNode": {"node_type": "system", "is_enabled": False}},
+                    {"OutputNode": {"node_type": "user", "is_enabled": True}}):
+        valid, errors = validate_lite_format(lite, library)
+        assert not valid and any("not activated" in error for error in errors)

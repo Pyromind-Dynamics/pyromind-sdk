@@ -267,6 +267,8 @@ run_request = WorkflowRunRequest(workflow_name="train", execution_argos=[submiss
 
 每个工作流最多包含一个 `InputNode` 和一个 `OutputNode`。两者均可省略，已禁用的节点也计入各自的数量限制。输出参数名（`endSlots[].name`）去掉首尾空白后必须唯一，长度为 1–64 个字符，只允许英文字母、数字、下划线和中划线。
 
+提交工作流时，服务端会检查提交用户是否已在 Studio 节点库激活系统节点 `OutputNode`，即使该节点没有连线也需要激活。`InputNode` 和 `PrimitiveNode` 只提供本地值，无需激活。
+
 DSL 直接使用槽位 ID（`primitiveSlots[].id`、`endSlots[].id`）。ID 在节点内须唯一，且符合 ASCII 标识符规则 `^[A-Za-z_][A-Za-z0-9_]*$`。不能使用 Python 关键字以及 `id`、`disabled`、`primitiveSlots`、`endSlots`、`origin`、`__debug__`。将输出槽位 ID 从 `e-1` 改为 `e_1` 时，需同步修改对应的 `targetHandle` 或 DSL 参数。输入槽位则同步修改 `sourceHandle` 或 DSL 属性引用。输出参数名仍可使用 `model-path`。
 
 同步和异步客户端都会在提交前检查节点数量、槽位 ID 和参数名。校验失败时，`create()` 抛出 `ValueError`，`submit_dsl()` 抛出 `DslSubmissionValidationError`。重复声明的错误码为 `DUPLICATE_INPUT_NODE` 或 `DUPLICATE_OUTPUT_NODE`，报告会标出前两个冲突节点的代码行。输入和输出槽位不合法的错误码分别为 `INVALID_INPUT_SLOT` 和 `INVALID_OUTPUT_SLOT`。

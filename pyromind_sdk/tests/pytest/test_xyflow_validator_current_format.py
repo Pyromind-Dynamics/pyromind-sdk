@@ -21,6 +21,7 @@ from pyromind_sdk.client.workflow.validator import (
 )
 
 NODE_INFO = {
+    "OutputNode": {"node_type": "system", "is_enabled": True, "input": {}, "output": []},
     "AnythingToString": {
         "input": {"required": {"anything": ["*", {}]}, "optional": {}},
         "output": ["STRING"],
@@ -104,16 +105,15 @@ def test_unknown_type_keeps_node_identity_and_diagnostic_order() -> None:
     )
 
 
-def _canvas_nodes() -> list[dict[str, Any]]:
+def _local_value_nodes() -> list[dict[str, Any]]:
     return [
         {"id": "input", "data": {"nodeType": "InputNode"}},
         {"id": "value", "data": {"nodeType": "PrimitiveNode", "config": {"value": 1}}},
-        {"id": "end", "data": {"nodeType": "OutputNode"}},
     ]
 
 
-def test_canvas_nodes_do_not_require_node_definitions() -> None:
-    workflow = {"id": "workflow", "nodes": _canvas_nodes(), "edges": []}
+def test_local_values_do_not_require_node_definitions() -> None:
+    workflow = {"id": "workflow", "nodes": _local_value_nodes(), "edges": []}
     valid, issues = validate_standard_format_with_metadata(workflow, node_info=None)
     assert valid, issues
 
@@ -136,7 +136,7 @@ def test_empty_registry_and_failed_lookup_have_distinct_diagnostics() -> None:
         "id": "workflow",
         "nodes": [
             {"id": 0, "data": {"nodeType": "MissingNode"}},
-            *_canvas_nodes(),
+            *_local_value_nodes(),
             {"id": "other", "data": {"nodeType": "MissingNode"}},
         ],
         "edges": [],
@@ -903,6 +903,39 @@ def test_slot_ids_are_unique_within_each_node(validator: Callable, kind: str, fi
     assert any(f"{field}[1].id" in error and "unique" in error for error in errors)
 
 
+@pytest.mark.parametrize("node_info", [
+    {},
+    {"OutputNode": {"node_type": "system", "is_enabled": False}},
+    {"OutputNode": {"node_type": "user", "is_enabled": True}},
+    {"OutputNode": {"node_type": "share", "is_enabled": True}},
+])
+def test_output_node_requires_the_users_system_record(node_info: dict) -> None:
+    workflow = _from_dsl('out = OutputNode(id="end", endSlots=[])')
+    workflow["nodes"][0]["data"]["nodeDefinition"] = NODE_INFO["OutputNode"]
+    valid, errors = validate_standard_format_with_metadata(workflow, node_info=node_info)
+    assert not valid
+    (failure,) = errors
+    assert failure["code"] == "NODE_INFO_UNAVAILABLE"
+    assert (failure["node_id"], failure["node_type"]) == ("end", "OutputNode")
+    assert "not activated" in failure["message"]
+
+
+def test_output_node_alone_fetches_current_user_status() -> None:
+    from unittest.mock import Mock
+
+    workflow = _from_dsl('out = OutputNode(id="3", endSlots=[])')
+    client = Mock()
+    client.studio.get_node_info.return_value = {
+        "OutputNode": {"node_type": "system", "is_enabled": False}
+    }
+    valid, errors = validate_workflow(workflow, client=client)
+    assert not valid and any("not activated" in error for error in errors)
+    client.studio.get_node_info.assert_called_once_with()
+    client.studio.get_node_info.return_value = NODE_INFO
+    valid, errors = validate_workflow(workflow, client=client)
+    assert valid, errors
+
+
 def test_output_node_collects_multiple_outputs(validator: Callable) -> None:
     valid, errors = validator(_output_node_workflow("e2"), node_info=NODE_INFO)
 
@@ -941,7 +974,7 @@ def test_singleton_policy_does_not_change_library_or_output_binding(monkeypatch)
         (issue["node_id"], issue["node_type"])
         for issue in issues
         if isinstance(issue, dict) and issue["code"] == "NODE_INFO_UNAVAILABLE"
-    ] == [("p", "Producer")]
+    ] == [("p", "Producer"), ("end", "OutputNode")]
 
     workflow["nodes"].append({"id": "p2", "data": {"nodeType": "Producer"}})
     with pytest.raises(ValueError, match="only one Producer"):
@@ -984,12 +1017,12 @@ def test_output_node_edge_requires_an_existing_slot(validator: Callable) -> None
 def test_canvas_node_limit_counts_disabled_nodes(validator: Callable, kind: str):
     node = {"id": "first", "data": {"nodeType": kind}}
     workflow = {"id": "workflow", "nodes": [node], "edges": []}
-    valid, errors = validator(workflow, node_info=None)
+    valid, errors = validator(workflow, node_info=NODE_INFO)
     assert valid, errors
     workflow["nodes"].append(
         {"id": "disabled", "data": {"nodeType": kind, "disabled": True}}
     )
-    valid, errors = validator(workflow, node_info=None)
+    valid, errors = validator(workflow, node_info=NODE_INFO)
     assert not valid
     assert any(f"only one {kind}" in error and "disabled" in error for error in errors)
 

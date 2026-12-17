@@ -267,6 +267,8 @@ run_request = WorkflowRunRequest(workflow_name="train", execution_argos=[submiss
 
 Each workflow may contain up to one `InputNode` and one `OutputNode`. Disabled nodes count toward their respective limits. Each output name (`endSlots[].name`) must be unique after trimming and contain 1–64 characters from `A-Z`, `a-z`, `0-9`, `_`, and `-`.
 
+`OutputNode` must be active in the submitting user's Studio node library, even when it has no connections. The server checks activation on submission. `InputNode` and `PrimitiveNode` supply local values and require no activation.
+
 The DSL uses each slot ID (`primitiveSlots[].id` or `endSlots[].id`) directly. IDs must be unique within a node and match the ASCII pattern `^[A-Za-z_][A-Za-z0-9_]*$`. Python keywords and `id`, `disabled`, `primitiveSlots`, `endSlots`, `origin` and `__debug__` are reserved. If you rename `e-1` to `e_1`, update the corresponding `targetHandle` or DSL argument. For an input slot, update `sourceHandle` or the DSL attribute. The output name may still be `model-path`.
 
 Both sync and async clients check node counts, slot IDs and output names before submission. On validation failure, `create()` raises `ValueError` and `submit_dsl()` raises `DslSubmissionValidationError`. The DSL report uses `DUPLICATE_INPUT_NODE` or `DUPLICATE_OUTPUT_NODE` with the source lines of the first two conflicting declarations, or `INVALID_INPUT_SLOT` or `INVALID_OUTPUT_SLOT` for an invalid slot.
