@@ -111,8 +111,8 @@ class TestAgentSandbox:
             assert (ready.status or "").lower() == SandboxStatus.RUNNING.value
             logger.info(f"agent running id={ready.id} name={ready.name}")
         finally:
-            # _cleanup(client, sandbox.id)
-            pass
+            _cleanup(client, sandbox.id)
+            # pass
 
     def test_create_agent_tag(self) -> None:
         """1. 创建 agent 类型沙箱并等到 Running。"""
