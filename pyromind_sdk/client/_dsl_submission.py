@@ -26,6 +26,7 @@ from .base import ERROR_MESSAGE_MAX_LENGTH, PyroMindAPIError, extract_trace_id
 from .models import TrainingTaskCreateRequest, TrainingTaskCreateResponse
 from .trace import current_trace_id
 from .workflow.dsl_converter import DslConverter
+from .workflow.validator import CanvasSlotError, DuplicateCanvasNodeError
 
 _StudioAPIError = Union[PyroMindAPIError, PyroMindAsyncAPIError]
 _VALIDATION_FAILED = "WORKFLOW_VALIDATION_FAILED"
@@ -247,7 +248,18 @@ def _convert_dsl(
         variables[variable] = node_id
         sources[node_id] = (variable, line)
 
-    return DslConverter()._from_ast(tree, name, literals)["workflow"], sources
+    try:
+        workflow = DslConverter()._from_ast(tree, name, literals)["workflow"]
+    except DuplicateCanvasNodeError as exc:
+        variable, line = sources[exc.duplicate_id]
+        fail(
+            exc.issue_code, str(exc), line, variable, exc.duplicate_id,
+            previous=exc.first_id,
+        )
+    except CanvasSlotError as exc:
+        variable, line = sources[exc.node_id]
+        fail(exc.issue_code, str(exc), line, variable, exc.node_id, field=exc.field)
+    return workflow, sources
 
 
 def prepare_dsl_submission(

@@ -12,7 +12,8 @@ import uuid
 from collections import defaultdict, deque
 from typing import Any, Dict, Optional
 
-from .validator import _is_end_node_type, _is_primitive_group_node_type
+from .node_types import INPUT_NODE_TYPE, OUTPUT_NODE_TYPE
+from .validator import validate_canvas_nodes
 
 
 def _require_dsl_identifier(value: Any, *, field: str) -> str:
@@ -40,7 +41,7 @@ def _format_workflow_header(name: Any) -> str:
 
 def _get_node_type(node: dict) -> str:
     node_type = node.get("type", "")
-    if node_type == "default":
+    if not node_type or node_type == "default":
         data = node.get("data", {})
         return data.get("nodeType", "")
     return node_type
@@ -97,6 +98,7 @@ class DslConverter:
         edges = workflow.get("edges", [])
         node_by_id = {n["id"]: n for n in nodes}
 
+        validate_canvas_nodes(nodes, edges)
         sorted_ids = self._topo_sort(nodes, edges)
 
         used_vars = set()
@@ -115,10 +117,13 @@ class DslConverter:
             node_var[nid] = self._generate_var_name(node, names, used_vars)
 
         incoming = defaultdict(dict)
+        resolved_handles = defaultdict(dict)
         for e in edges:
             src, tgt = e["source"], e["target"]
-            sh = _resolve_source_handle(e["sourceHandle"], node_outputs[src])
+            sh = _resolve_source_handle(e.get("sourceHandle", "0"), node_outputs[src])
             th = _require_dsl_identifier(e["targetHandle"], field="edge target handle")
+            if node_types[tgt] == OUTPUT_NODE_TYPE:
+                resolved_handles[tgt][th] = sh
             src_var = node_var[src]
             incoming[tgt][th] = f"{src_var}.{sh}"
 
@@ -143,9 +148,27 @@ class DslConverter:
             for param in ordered:
                 _require_dsl_identifier(param, field="node input")
 
-            if not ordered and config:
+            if node_type == OUTPUT_NODE_TYPE:
+                # Result-page config contains previous values, never input bindings.
+                slots = json.loads(json.dumps(data.get("endSlots", []), allow_nan=False))
+                for slot in slots:
+                    if "sourceHandle" in slot:
+                        slot["sourceHandle"] = resolved_handles[nid][slot["id"]]
+                args.append(f"endSlots={slots!r}")
+                if data.get("disabled"):
+                    args.append("disabled=True")
+                args.extend(f"{key}={ref}" for key, ref in conns.items())
+            elif node_type == INPUT_NODE_TYPE:
+                slots = json.loads(
+                    json.dumps(data.get("primitiveSlots", []), allow_nan=False)
+                )
+                args.append(f"primitiveSlots={slots!r}")
+                if data.get("disabled"):
+                    args.append("disabled=True")
+            elif not ordered:
+                args.extend(f"{key}={ref}" for key, ref in conns.items())
                 for k, v in config.items():
-                    if k == "controlMode":
+                    if k == "controlMode" or k in conns:
                         continue
                     _require_dsl_identifier(k, field="config parameter")
                     if v not in ("", None):
@@ -273,10 +296,12 @@ class DslConverter:
                 "nodeType": node_type,
                 "config": config,
             }
-            if _is_primitive_group_node_type(node_type) and "primitiveSlots" in config:
-                data["primitiveSlots"] = config.pop("primitiveSlots")
-            elif _is_end_node_type(node_type) and "endSlots" in config:
-                data["endSlots"] = config.pop("endSlots")
+            if node_type == INPUT_NODE_TYPE:
+                data["primitiveSlots"] = config.pop("primitiveSlots", [])
+            elif node_type == OUTPUT_NODE_TYPE:
+                data["endSlots"] = config.pop("endSlots", [])
+            if node_type in (INPUT_NODE_TYPE, OUTPUT_NODE_TYPE) and "disabled" in config:
+                data["disabled"] = config.pop("disabled")
             if display_name:
                 data["display_name"] = display_name
             nodes.append({
@@ -284,6 +309,7 @@ class DslConverter:
                 "data": data,
             })
 
+        validate_canvas_nodes(nodes)
         return {
             "workflow": {"name": name, "nodes": nodes, "edges": edges},
             "metadata": {

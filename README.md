@@ -228,12 +228,17 @@ The following tables are a complete index of the public service methods. Request
 | `export_node_outputs()` | Export outputs for selected workflow nodes. |
 | `wait_for_task_completion()` / `create_and_wait()` | Wait for completion, optionally from task creation onward. |
 
-`get_task()` includes saved node results, `out_id`, and workflow metadata when the cluster returns them. To fetch one node, use its public `node_code`. The async client supports the same methods with `await`.
+`get_task()` and `get_job()` return workflow outputs, node results, `out_id`, and workflow metadata. The async client supports the same methods with `await`.
+
+Once the workflow's `OutputNode` succeeds, `task.outputs` contains its saved parameter list, even if another branch is running or failed. An explicit empty list stays `[]`. The value is `None` if there is no output node, the node has yet to succeed, no parameters were saved, or the cluster omits the field.
 
 Task and node result details use the same fields as decoded Kafka events. Each `input` or `outputs` entry has `name`, `value`, and `truncated`. Each `error` entry has `message` and `truncated`. The HTTP API returns these as JSON. The SDK also reads error objects and `size_bytes` from earlier responses. Use `model_dump(exclude_unset=True)` to serialize only the fields returned by the API.
 
 ```python
 task = client.studio.get_task(task_id)
+for output in task.outputs or []:
+    print(output.name, output.value, output.truncated)
+
 result = client.studio.get_node(task_id, node_code="Raw/Code")
 for output in result.node.outputs or []:
     print(output.name, output.value)
@@ -259,6 +264,12 @@ create_request = TrainingTaskCreateRequest(
 )
 run_request = WorkflowRunRequest(workflow_name="train", execution_argos=[submission])
 ```
+
+Each workflow may contain up to one `InputNode` and one `OutputNode`. Disabled nodes count toward their respective limits. Each output name (`endSlots[].name`) must be unique after trimming and contain 1–64 characters from `A-Z`, `a-z`, `0-9`, `_`, and `-`.
+
+The DSL uses each slot ID (`primitiveSlots[].id` or `endSlots[].id`) directly. IDs must be unique within a node and match the ASCII pattern `^[A-Za-z_][A-Za-z0-9_]*$`. Python keywords and `id`, `disabled`, `primitiveSlots`, `endSlots`, `origin` and `__debug__` are reserved. If you rename `e-1` to `e_1`, update the corresponding `targetHandle` or DSL argument. For an input slot, update `sourceHandle` or the DSL attribute. The output name may still be `model-path`.
+
+Both sync and async clients check node counts, slot IDs and output names before submission. On validation failure, `create()` raises `ValueError` and `submit_dsl()` raises `DslSubmissionValidationError`. The DSL report uses `DUPLICATE_INPUT_NODE` or `DUPLICATE_OUTPUT_NODE` with the source lines of the first two conflicting declarations, or `INVALID_INPUT_SLOT` or `INVALID_OUTPUT_SLOT` for an invalid slot.
 
 Pass Python DSL source directly to `submit_dsl()`. It returns the same `TrainingTaskCreateResponse` as `create()`. The async client uses the same parameters with `await`. Source locations stay in memory for this submission's validation report.
 
@@ -289,7 +300,9 @@ event = decode_workflow_event(record.value)
 
 The decoder restores `gzip+base64` result fields. Workflow and node `error` fields decode into arrays of entries with `message` and `truncated`. Historical messages can still decode into error objects or carry a separate zlib+Base64 `data.error_msg`. Kafka `input` and `outputs` entries provide `name`, `value`, and `truncated`. The decoder preserves `size_bytes` when present in older Kafka records.
 
-The decoder preserves `null` and `"[Omit]"`. If Kafka omits a whole `input` or `outputs` field, use `get_node()` to read the saved parameters. Values truncated in storage still appear as `"[Omit]"`. Malformed compressed payloads raise `ValueError` with the field path. Use `max_decoded_bytes` to set the total decompression limit, which defaults to 16 MiB.
+If a terminal workflow event exceeds 512 KiB, the platform omits `input` and `outputs` fields in `data.nodes[]` in descending order of compressed size. It omits `data.outputs` only if the event still exceeds the limit. The decoder preserves `null` and `"[Omit]"`. If `data.outputs` is `"[Omit]"`, use `client.studio.get_task(task_id).outputs` to read saved workflow outputs. Use `get_node()` for individual node parameters. Values truncated in storage still appear as `"[Omit]"`.
+
+Malformed compressed payloads raise `ValueError` with the field path. Use `max_decoded_bytes` to set the total decompression limit, which defaults to 16 MiB.
 
 ### JupyterLab (`client.jupyter`)
 

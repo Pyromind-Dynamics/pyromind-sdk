@@ -1762,3 +1762,94 @@ class TestXyflowEdgeRoundTrip:
 
         config = back_to_standard["nodes"][1]["data"]["config"]
         assert config.get("input2") == "direct_value"
+
+
+def test_canvas_nodes_use_current_types_and_preserve_slots_in_lite():
+    slot = {"id": "s1", "name": "flag", "primitiveType": "BOOLEAN", "value": False}
+    result = {"id": "e1", "name": "answer", "sourceHandle": "source", "sourceNodeId": "2"}
+    workflow = {
+        "nodes": [
+            {"id": 1, "data": {"nodeType": "InputNode", "primitiveSlots": [slot]}},
+            {
+                "id": 2,
+                "data": {
+                    "nodeType": "SleepNode",
+                    "nodeDefinition": {"output_name": ["source"]},
+                },
+            },
+            {
+                "id": 3,
+                "data": {
+                    "nodeType": "OutputNode",
+                    "endSlots": [result],
+                    "config": {"e1": "stale"},
+                },
+            },
+        ],
+        "edges": [
+            {"source": 1, "target": 2, "sourceHandle": "s1", "targetHandle": "origin"},
+            {"source": 2, "target": 3, "sourceHandle": "source", "targetHandle": "e1"},
+        ],
+    }
+    converter = WorkflowLiteConverter(auto_layout=False)
+    lite = converter.to_lite(workflow)
+    valid, errors = validate_lite_format(lite)
+    assert valid, errors
+    assert [node["type"] for node in lite["nodes"].values()] == [
+        "InputNode",
+        "SleepNode",
+        "OutputNode",
+    ]
+    restored = converter.to_standard(lite)
+    source, _, output = restored["nodes"]
+    assert source["data"]["nodeType"] == "InputNode"
+    assert source["data"]["primitiveSlots"] == [slot]
+    assert output["data"]["nodeType"] == "OutputNode"
+    assert output["data"]["endSlots"] == [result]
+    assert output["data"]["config"] == {}
+    assert [(e["sourceHandle"], e["targetHandle"]) for e in restored["edges"]] == [
+        ("s1", "origin"),
+        ("source", "e1"),
+    ]
+
+
+@pytest.mark.parametrize("kind,field", [("InputNode", "primitiveSlots"), ("OutputNode", "endSlots")])
+def test_lite_rejects_reserved_slot_ids_before_conversion(kind, field):
+    node = {"type": kind, "inputs": {}, "outputs": [], field: [{"id": "id", "name": "out"}]}
+    lite = {"version": "1.0", "nodes": {"node": node}}
+    valid, errors = validate_lite_format(lite)
+    assert not valid and any(f"{field}[0].id" in error for error in errors)
+    with pytest.raises(ValueError, match=rf"{field}\[0\]\.id"):
+        WorkflowLiteConverter(auto_layout=False).to_standard(lite)
+
+
+@pytest.mark.parametrize("name", ["结果", "a" * 65])
+def test_lite_rejects_invalid_output_name_before_conversion(name):
+    lite = {
+        "version": "1.0",
+        "nodes": {
+            "out": {
+                "type": "OutputNode", "inputs": {}, "outputs": [],
+                "endSlots": [{"id": "e1", "name": name}],
+            },
+        },
+    }
+    valid, errors = validate_lite_format(lite)
+    assert not valid and any("endSlots[0].name" in message for message in errors)
+    with pytest.raises(ValueError, match=r"endSlots\[0\].name"):
+        WorkflowLiteConverter(auto_layout=False).to_standard(lite)
+
+
+@pytest.mark.parametrize("kind", ["InputNode", "OutputNode"])
+def test_lite_counts_disabled_canvas_nodes_toward_the_limit(kind):
+    lite = {
+        "version": "1.0",
+        "nodes": {
+            "disabled": {"type": kind, "inputs": {}, "outputs": [], "disabled": True},
+            "new": {"type": kind, "inputs": {}, "outputs": []},
+        },
+    }
+    valid, errors = validate_lite_format(lite)
+    assert not valid and any(f"one {kind}" in message for message in errors)
+    with pytest.raises(ValueError, match=f"one {kind}"):
+        WorkflowLiteConverter(auto_layout=False).to_standard(lite)

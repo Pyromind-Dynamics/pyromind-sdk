@@ -32,6 +32,7 @@ from .models import (
     WorkflowRunRequest,
 )
 from .trace import ensure_trace_id, trace_scope
+from .workflow.validator import validate_canvas_nodes
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,7 @@ class AsyncStudioClient(PyroMindAsyncClient):
         Returns:
             TrainingTaskCreateResponse object
         """
+        validate_canvas_nodes(request.workflow.get("nodes"))
         response = await self.post("/studio/tasks", json_data=request.model_dump())
         data = self._extract_data(response)
 

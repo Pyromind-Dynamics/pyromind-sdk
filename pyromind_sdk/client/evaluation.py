@@ -232,8 +232,8 @@ class EvaluationClient(PyroMindClient):
         """GET /workflow/workflow_nodes?workflow_name=...
 
         Returns ``items`` with ``value`` (template node id) and ``label`` for
-        every executable node. Local value nodes (PrimitiveNode / StartNode)
-        are excluded; their ids cannot be used as ``extra_params.output_node_id``.
+        eligible evaluation sources. PrimitiveNode, InputNode and
+        OutputNode cannot be used as ``extra_params.output_node_id``.
         """
         name = str(workflow_name or "").strip()
         if not name:

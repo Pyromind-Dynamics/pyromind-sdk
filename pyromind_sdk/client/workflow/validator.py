@@ -2,73 +2,197 @@
 
 from __future__ import annotations
 
+import keyword
 import logging
+import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple, TypedDict, Union
 
 from ._input_validation import _has_usable_input_value
+from .node_types import (
+    INPUT_NODE_TYPE,
+    LOCAL_VALUE_NODE_TYPES,
+    OUTPUT_NODE_TYPE,
+    PRIMITIVE_NODE_TYPE,
+    SINGLETON_NODE_ISSUES,
+    SPECIAL_NODE_TYPES,
+)
 
 logger = logging.getLogger(__name__)
 
-_PRIMITIVE_GROUP_NODE_TYPES = frozenset({"StartNode", "PrimitiveGroupNode"})
-SPECIAL_NODE_TYPES = _PRIMITIVE_GROUP_NODE_TYPES | {"PrimitiveNode", "EndNode"}
+OUTPUT_NAME_MAX_LENGTH = 64
 
 
-def _is_special_node_type(node_type: Optional[str]) -> bool:
-    return node_type in SPECIAL_NODE_TYPES
+class DuplicateCanvasNodeError(ValueError):
+    """Keep both conflicting IDs so DSL clients can report the source lines."""
+
+    def __init__(self, node_type: str, first_id: str, duplicate_id: str) -> None:
+        self.first_id = first_id
+        self.duplicate_id = duplicate_id
+        self.issue_code = SINGLETON_NODE_ISSUES[node_type]
+        super().__init__(
+            f"Node '{duplicate_id}': only one {node_type} is allowed, found {[first_id, duplicate_id]}"
+        )
 
 
-def _is_primitive_group_node_type(node_type: Optional[str]) -> bool:
-    return node_type in _PRIMITIVE_GROUP_NODE_TYPES
+def _check_node_limit(seen: dict[str, str], node_type: str | None, node_id: str) -> None:
+    """Count each restricted type independently, including disabled declarations."""
+    if not isinstance(node_type, str) or node_type not in SINGLETON_NODE_ISSUES:
+        return
+    if node_type in seen:
+        raise DuplicateCanvasNodeError(node_type, seen[node_type], node_id)
+    seen[node_type] = node_id
 
 
-def _is_end_node_type(node_type: Optional[str]) -> bool:
-    return node_type == "EndNode"
+_SLOT_FIELDS = {INPUT_NODE_TYPE: "primitiveSlots", OUTPUT_NODE_TYPE: "endSlots"}
+_RESERVED_SLOT_IDS = {"id", "disabled", "origin", "__debug__", *_SLOT_FIELDS.values()}
 
 
-def _end_node_slot(target_node: Dict[str, Any], target_handle: Any) -> Optional[Dict[str, Any]]:
-    """Return the EndNode property a target handle refers to, if any."""
-    data = target_node.get("data") if isinstance(target_node, dict) else None
-    if not isinstance(data, dict):
-        return None
-    slots = data.get("endSlots")
+class CanvasSlotError(ValueError):
+    """Identify the slot declaration for both workflow and DSL errors."""
+
+    def __init__(self, node_id: str, field: str, message: str) -> None:
+        self.node_id = node_id
+        self.field = field
+        self.issue_code = "INVALID_INPUT_SLOT" if field == "primitiveSlots" else "INVALID_OUTPUT_SLOT"
+        super().__init__(f"Node '{node_id}': {message}")
+
+
+def _valid_slot_id(key: object) -> Optional[str]:
+    if (
+        isinstance(key, str)
+        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
+        and not keyword.iskeyword(key)
+        and key not in _RESERVED_SLOT_IDS
+    ):
+        return key
+    return None
+
+
+def _validate_canvas_slots(node_id: str, field: str, slots: Any) -> list[tuple[str, str]]:
+    """Check IDs on both node types and return the OutputNode parameter bindings."""
     if not isinstance(slots, list):
-        return None
-    handle = "" if target_handle is None else str(target_handle)
-    for slot in slots:
-        if isinstance(slot, dict) and str(slot.get("id")) == handle:
-            return slot
-    return None
+        raise CanvasSlotError(node_id, field, f"{field} must be an array")
+    ids: set[str] = set()
+    names: set[str] = set()
+    pairs: list[tuple[str, str]] = []
+    for index, slot in enumerate(slots):
+        path = f"{field}[{index}]"
+        if not isinstance(slot, dict):
+            raise CanvasSlotError(node_id, field, f"{path} must be an object")
+        key = _valid_slot_id(slot.get("id"))
+        if key is None:
+            raise CanvasSlotError(
+                node_id, field, f"{path}.id must be a non-reserved ASCII identifier"
+            )
+        if key in ids:
+            raise CanvasSlotError(node_id, field, f"{path}.id must be a unique slot ID")
+        ids.add(key)
+        if field == "primitiveSlots":
+            continue
+
+        raw_name = slot.get("name")
+        name = raw_name.strip() if isinstance(raw_name, str) else ""
+        if not name or name in names:
+            raise CanvasSlotError(node_id, field, f"{path}.name must be non-empty and unique")
+        if len(name) > OUTPUT_NAME_MAX_LENGTH:
+            raise CanvasSlotError(
+                node_id, field, f"{path}.name must be at most {OUTPUT_NAME_MAX_LENGTH} characters"
+            )
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            raise CanvasSlotError(
+                node_id, field, f"{path}.name may only contain A-Z, a-z, 0-9, '_' and '-'"
+            )
+        names.add(name)
+        pairs.append((key, name))
+    return pairs
 
 
-def _primitive_group_slot_handle(source_handle: Any) -> Optional[str]:
-    """Return the StartNode property id an edge handle names, or None if invalid.
+def validate_canvas_nodes(
+    nodes: object, edges: list[dict] | None = None
+) -> tuple[str, list[tuple[str, str]]] | None:
+    """Check node limits and slot declarations, then bindings when given edges."""
+    if not isinstance(nodes, list):
+        return None
+    seen: dict[str, str] = {}
+    output = None
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        data = node.get("data")
+        data = data if isinstance(data, dict) else {}
+        node_type = _standard_node_type(node)
+        if not node_type:
+            # The converter also accepts top-level types. Middleware falls back to the label.
+            node_type = node.get("type")
+            if node_type not in (INPUT_NODE_TYPE, OUTPUT_NODE_TYPE):
+                node_type = data.get("label")
+        node_id = str(node.get("id"))
+        _check_node_limit(seen, node_type, node_id)
+        if not isinstance(node_type, str) or node_type not in _SLOT_FIELDS:
+            continue
+        field = _SLOT_FIELDS[node_type]
+        slots = data.get(field, [])
+        pairs = _validate_canvas_slots(node_id, field, slots)
+        if node_type == OUTPUT_NODE_TYPE:
+            output = node_id, slots, pairs
+    if output is None:
+        return None
+    node_id, slots, pairs = output
+    if edges is None:
+        return node_id, pairs
 
-    Mirrors ``XyflowParser._parse_edge``: a handle the parser can turn into an
-    ``int`` is an output *index*, not a property id, and ``origin`` is only the
-    connection anchor every new property is drawn from. Both are invalid on a
-    StartNode edge, and a slot id must be a non-empty string.
-    """
-    if not isinstance(source_handle, str) or source_handle == "":
-        return None
-    if source_handle == "origin":
-        return None
-    try:
-        int(source_handle)
-    except ValueError:
-        return source_handle
-    return None
+    sources = {
+        slot["id"]: (slot.get("sourceNodeId"), slot.get("sourceHandle"))
+        for slot in slots
+    }
+
+    node_types = {
+        str(n.get("id")): _standard_node_type(n) for n in nodes if isinstance(n, dict)
+    }
+    for edge in edges:
+        if not isinstance(edge, dict):
+            continue
+        source = str(edge.get("source"))
+        if source == node_id:
+            raise ValueError(f"Node '{node_id}': OutputNode cannot have outgoing edges")
+        if str(edge.get("target")) != node_id:
+            continue
+        key = edge.get("targetHandle")
+        if not isinstance(key, str) or key not in sources:
+            raise ValueError(
+                f"Node '{node_id}': unknown OutputNode property '{key}' or duplicate connection"
+            )
+        source_id, source_handle = sources.pop(key)
+        handle = edge.get("sourceHandle", "0")
+        if (
+            source not in node_types
+            or node_types[source] in LOCAL_VALUE_NODE_TYPES
+            or not isinstance(handle, (str, int))
+            or isinstance(handle, bool)
+            or not str(handle).strip()
+            or (source_id is not None and str(source_id) != source)
+            or (source_handle is not None and str(source_handle) != str(handle))
+        ):
+            raise ValueError(
+                f"Node '{node_id}': invalid output source for endSlots.{key}"
+            )
+    if sources:
+        raise ValueError(
+            f"Node '{node_id}': unconnected endSlots.{next(iter(sources))}"
+        )
+    return node_id, pairs
 
 
 def _primitive_group_slot(source_node: Dict[str, Any], source_handle: Any) -> Optional[Dict[str, Any]]:
-    """Return the StartNode property a source handle refers to, if any."""
+    """Return the InputNode property a source handle refers to, if any."""
     data = source_node.get("data") if isinstance(source_node, dict) else None
     if not isinstance(data, dict):
         return None
     slots = data.get("primitiveSlots")
     if not isinstance(slots, list):
         return None
-    handle = _primitive_group_slot_handle(source_handle)
+    handle = _valid_slot_id(source_handle)
     if handle is None:
         return None
     for slot in slots:
@@ -94,7 +218,7 @@ def _resolve_standard_node_info(
     if isinstance(node_info, dict) and client is None:
         return node_info, None
     executable = any(
-        isinstance(node, dict) and not _is_special_node_type(_standard_node_type(node))
+        isinstance(node, dict) and _standard_node_type(node) not in SPECIAL_NODE_TYPES
         for node in nodes
     )
     if not executable:
@@ -185,19 +309,33 @@ def validate_lite_format(
     node_ids_reverse = {}  # node_id -> node_name
     for node_name, node_data in nodes.items():
         if "index" in node_data:
-            node_id = node_data["index"]
+            # The converter preserves numeric indices but serializes edge references as strings.
+            node_id = str(node_data["index"])
             if node_id in node_ids:
                 errors.append(f"Duplicate node_id {node_id} found in nodes '{node_ids[node_id]}' and '{node_name}'")
             node_ids[node_id] = node_name
             node_ids_reverse[node_id] = node_name
 
     # Step 3: Node validation
+    seen: dict[str, str] = {}
     for node_name, node_data in nodes.items():
         # Validate type field
         node_type = node_data.get("type")
         if not node_type:
             errors.append(f"Node '{node_name}' is missing 'type' field")
             continue
+
+        try:
+            _check_node_limit(seen, node_type, node_name)
+        except DuplicateCanvasNodeError as exc:
+            errors.append(str(exc))
+
+        if isinstance(node_type, str) and node_type in _SLOT_FIELDS:
+            field = _SLOT_FIELDS[node_type]
+            try:
+                _validate_canvas_slots(node_name, field, node_data.get(field, []))
+            except CanvasSlotError as exc:
+                errors.append(str(exc))
 
         # Validate inputs
         if "inputs" not in node_data:
@@ -237,7 +375,7 @@ def validate_lite_format(
                     errors.append(f"Node '{node_name}' input '{input_name}' connection missing 'output_name'")
                     continue
 
-                source_id = input_value["node_id"]
+                source_id = str(input_value["node_id"])
                 output_name = input_value["output_name"]
 
                 # Check source node exists
@@ -269,7 +407,7 @@ def validate_lite_format(
         inputs = node_data.get("inputs", {})
         for input_value in inputs.values():
             if isinstance(input_value, dict) and "node_id" in input_value:
-                source_id = input_value["node_id"]
+                source_id = str(input_value["node_id"])
                 connected_nodes.add(node_name)
                 if source_id in node_ids_reverse:
                     connected_nodes.add(node_ids_reverse[source_id])
@@ -402,6 +540,10 @@ def _validate_standard_format(
     errors.extend(node_errors)
 
     # Step 4: Edge validation
+    try:
+        validate_canvas_nodes(nodes, data.get("edges", []))
+    except ValueError as exc:
+        errors.append(str(exc))
     edge_errors = _validate_edges(data.get("edges", []), node_map, edge_map, node_info)
     errors.extend(edge_errors)
 
@@ -527,7 +669,7 @@ def _validate_primitive_group_slots(
     data: Dict[str, Any],
     input_bindings: Optional[Dict[str, Dict[str, Dict]]],
 ) -> List[str]:
-    """Connected StartNode slots must inline a non-empty value, like the parser."""
+    """Connected InputNode slots must inline a non-empty value, like the parser."""
     slots = data.get("primitiveSlots")
     if not isinstance(slots, list):
         return []
@@ -542,15 +684,13 @@ def _validate_primitive_group_slots(
     for slot in slots:
         if not isinstance(slot, dict):
             continue
-        slot_id = slot.get("id")
-        if not isinstance(slot_id, str) or not slot_id or slot_id == "origin":
-            continue
-        if slot_id not in connected:
+        slot_id = _valid_slot_id(slot.get("id"))
+        if slot_id is None or slot_id not in connected:
             continue
         value = slot.get("value")
         if value is None or value == "":
             errors.append(
-                f"StartNode {node_id}: slot '{slot_id}' value is required and cannot be empty"
+                f"{data['nodeType']} {node_id}: slot '{slot_id}' value is required and cannot be empty"
             )
     return errors
 
@@ -623,11 +763,11 @@ def _validate_nodes(
             errors.append(
                 f"Node {node_id} 'data.config' must be a dict, got {type(data['config']).__name__}"
             )
-        if node_type == "PrimitiveNode":
+        if node_type == PRIMITIVE_NODE_TYPE:
             value = _node_parameters(data).get("value")
             if value is None or value == "":
                 errors.append(f"PrimitiveNode {node_id}: value is required and cannot be empty")
-        elif isinstance(node_type, str) and _is_primitive_group_node_type(node_type):
+        elif node_type == INPUT_NODE_TYPE:
             errors.extend(_validate_primitive_group_slots(node_id, data, input_bindings))
         elif node_info is not None and isinstance(node_type, str):
             errors.extend(_validate_standard_node_definition(
@@ -677,11 +817,11 @@ def _validate_xyflow_config(
     for param_name, edge in (input_bindings or {}).items():
         source = (node_map or {}).get(str(edge.get("source")), {})
         source_type = _standard_node_type(source)
-        if source_type == "PrimitiveNode":
+        if source_type == PRIMITIVE_NODE_TYPE:
             source_data = source.get("data", {})
             if isinstance(source_data, dict):
                 config[param_name] = _node_parameters(source_data).get("value")
-        elif _is_primitive_group_node_type(source_type):
+        elif source_type == INPUT_NODE_TYPE:
             config[param_name] = _primitive_group_slot_value(source, edge.get("sourceHandle"))
         else:
             config.pop(param_name, None)
@@ -759,8 +899,7 @@ def _validate_lite_node_definition(
 
     # Special handling for built-in special node types
     if node_type in SPECIAL_NODE_TYPES:
-        # Skip node_info validation for special nodes (e.g., PrimitiveNode)
-        # These are workflow infrastructure nodes, not executable nodes
+        # The canvas defines these ports without a node library entry.
         return errors
 
     # Check if node type exists in node_info
@@ -815,7 +954,7 @@ def _validate_standard_node_definition(
 ) -> list[_StandardIssue]:
     """Check only schemas and bindings owned by the server."""
     node_type = _standard_node_type(node)
-    if not node_type or _is_special_node_type(node_type):
+    if not node_type or node_type in SPECIAL_NODE_TYPES:
         return []
     if node_type not in node_info:
         return [
@@ -972,7 +1111,7 @@ def _validate_type_compatibility(
             continue
         source_type = _standard_node_type(node_map[source_id])
         target_type = _standard_node_type(node_map[target_id])
-        if _is_primitive_group_node_type(source_type):
+        if source_type == INPUT_NODE_TYPE:
             errors.extend(_validate_primitive_group_edge_type(
                 edge,
                 node_map[source_id],
@@ -1062,7 +1201,7 @@ _PRIMITIVE_GROUP_TYPE_TOKENS = {"STRING", "INT", "FLOAT", "NUMBER", "BOOLEAN", "
 
 
 def _primitive_group_slot_type(slot: Dict[str, Any]) -> Optional[str]:
-    """Type token of a StartNode property; arrays are COMBO, '*' is unknown."""
+    """Type token of an InputNode property; arrays are COMBO, '*' is unknown."""
     primitive = slot.get("primitiveType")
     if isinstance(primitive, list):
         return "COMBO"
@@ -1099,7 +1238,7 @@ def _validate_primitive_group_edge_type(
     node_info: Dict[str, Any],
     exclude_string_types: bool = False,
 ) -> List[str]:
-    """Type-check a StartNode property against the target input it feeds."""
+    """Type-check an InputNode property against the target input it feeds."""
     slot = _primitive_group_slot(source_node, edge.get("sourceHandle"))
     target_handle = edge.get("targetHandle")
     if slot is None or not isinstance(target_handle, str) or not target_handle:
@@ -1117,7 +1256,7 @@ def _validate_primitive_group_edge_type(
     if _is_type_compatible(slot_type, target_token, exclude_string_types=exclude_string_types):
         return []
     return [
-        f"Edge '{edge.get('id')}': Type mismatch between StartNode property "
+        f"Edge '{edge.get('id')}': Type mismatch between {_standard_node_type(source_node)} property "
         f"'{edge.get('sourceHandle')}' ({slot_type}) and "
         f"{target_type}.{target_handle} ({target_token})"
     ]
@@ -1248,10 +1387,10 @@ def _validate_edges(
             errors.append(f"Edge '{edge_id}': missing or invalid 'targetHandle' field")
         if source_id in node_map:
             source_type = _standard_node_type(node_map[source_id])
-            if _is_primitive_group_node_type(source_type):
+            if source_type == INPUT_NODE_TYPE:
                 if _primitive_group_slot(node_map[source_id], source_handle) is None:
                     errors.append(
-                        f"Edge '{edge_id}': unknown StartNode property '{source_handle}' on node '{source_id}'"
+                        f"Edge '{edge_id}': unknown {source_type} property '{source_handle}' on node '{source_id}'"
                     )
             elif node_info and _get_node_output_type_by_name(source_type, source_handle, node_info) is None:
                 errors.append(
@@ -1259,12 +1398,8 @@ def _validate_edges(
                 )
         if target_id in node_map and isinstance(target_handle, str) and target_handle:
             target_type = _standard_node_type(node_map[target_id])
-            if _is_end_node_type(target_type):
-                # EndNode 只收集上游输出，不执行；句柄必须是已登记的属性
-                if _end_node_slot(node_map[target_id], target_handle) is None:
-                    errors.append(
-                        f"Edge '{edge_id}': unknown EndNode property '{target_handle}' on node '{target_id}'"
-                    )
+            if target_type == OUTPUT_NODE_TYPE:
+                # Dynamic inputs were checked against the declared slots above.
                 continue
         if node_info:
             if target_id in node_map and isinstance(target_handle, str) and target_handle:
@@ -1508,11 +1643,11 @@ def _get_node_output_type_by_name(node_type: Optional[str], output_name: Any, no
     Returns:
         Expected type string, or None if not found
     """
-    if node_type == "PrimitiveNode":
+    if node_type == PRIMITIVE_NODE_TYPE:
         return "AUTO" if output_name in ("value", "0", 0) and not isinstance(output_name, bool) else None
-    if _is_primitive_group_node_type(node_type):
+    if node_type == INPUT_NODE_TYPE:
         # 与解析器一致：只有非空、非 origin、非数字的属性 id 才是合法输出名。
-        return "AUTO" if _primitive_group_slot_handle(output_name) is not None else None
+        return "AUTO" if _valid_slot_id(output_name) is not None else None
     if node_type not in node_info or isinstance(output_name, bool):
         return None
 
