@@ -36,6 +36,8 @@ from pyromind_sdk.client import (
     storage,
     storage_api,
     studio,
+    sub_account,
+    sub_account_assignment,
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -51,6 +53,10 @@ _SECTIONS: dict[str, tuple[type, ...]] = {
     "client.echomind": (echomind.EchoMindClient, async_echomind.AsyncEchoMindClient),
     "client.evaluations": (evaluation.EvaluationClient, evaluation.AsyncEvaluationClient),
     "client.profile": (profile.ProfileClient,),
+    "client.sub_account": (sub_account.SubAccountClient,),
+    "client.sub_account_assignments": (
+        sub_account_assignment.SubAccountAssignmentClient,
+    ),
     "client.storage_api": (
         storage_api.StorageAPIClient,
         async_storage_api.AsyncStorageAPIClient,

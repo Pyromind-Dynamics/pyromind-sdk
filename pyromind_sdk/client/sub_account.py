@@ -1,0 +1,166 @@
+"""子账号管理 client（SDK，设计 §8.5）。
+
+**地址保持在 Portal**（`KEEP_PORTAL_BASE = True`）：这些接口全部由 Portal
+本地处理，换成集群直连地址会 404。
+
+**相对路径不带 `/api/v1`、不带 `sub_accounts` 集合根段**：
+`DEFAULT_API_BASE_URL` 已含 `/api/v1`，集合根就是 `/account`。
+"""
+
+from typing import Any, Dict, Optional
+
+from .base import PyroMindClient
+
+
+class SubAccountClient(PyroMindClient):
+    """主账号管理子账号（创建 / 列表 / 详情 / 密码 / Access Key / 公钥 / 停用启用 / 删除）。"""
+
+    USE_TICKET_AUTH = True
+    #: Portal 本地接口，换票后仍用 Portal 地址。
+    KEEP_PORTAL_BASE = True
+
+    # ------------------------------------------------------------------
+    # 集合根：`/account`
+    # ------------------------------------------------------------------
+
+    def create_sub_account(
+        self,
+        email: str,
+        display_name: str,
+        ssh_username: str,
+        password_sha256: str,
+        password_plain: str,
+    ) -> Dict[str, Any]:
+        """创建子账号。**发到集合根 `/account`，没有 `sub_accounts` 段。**
+
+        `password_sha256` 与 `password_plain` 必须成对：服务端重算摘要比对。
+        """
+        response = self.post("/account", json_data={
+            "email": email,
+            "display_name": display_name,
+            "ssh_username": ssh_username,
+            "password_sha256": password_sha256,
+            "password_plain": password_plain,
+        })
+        return self._extract_data(response)
+
+    def list_sub_accounts(self, page: int = 1, page_size: int = 20) -> Dict[str, Any]:
+        """分页列出当前主账号名下的子账号。"""
+        response = self.get("/account", params={"page": page, "page_size": page_size})
+        return self._extract_data(response)
+
+    # ------------------------------------------------------------------
+    # 单个子账号
+    # ------------------------------------------------------------------
+
+    def get_sub_account(self, sub_id: int) -> Dict[str, Any]:
+        response = self.get(f"/account/sub_accounts/{sub_id}")
+        return self._extract_data(response)
+
+    def list_assignable_types(self) -> Dict[str, Any]:
+        """当前允许分配的资源类型（读常量，不查库）。"""
+        response = self.get("/account/sub_accounts/assignable_types")
+        return self._extract_data(response)
+
+    # ------------------------------------------------------------------
+    # 密码
+    # ------------------------------------------------------------------
+
+    def reset_password(
+        self,
+        sub_id: int,
+        new_password_sha256: str,
+        password_plain: str,
+    ) -> Dict[str, Any]:
+        """重置密码。`disabled` 下会被拒（扩张类写操作，设计 §6.4.1.3）。"""
+        response = self.post(
+            f"/account/sub_accounts/{sub_id}/reset_password",
+            json_data={
+                "new_password_sha256": new_password_sha256,
+                "password_plain": password_plain,
+            },
+        )
+        return self._extract_data(response)
+
+    def read_initial_password(self, sub_id: int) -> Dict[str, Any]:
+        """回看初始密码。**POST 但语义只读**，`disabled` 下也允许。"""
+        response = self.post(f"/account/sub_accounts/{sub_id}/initial_password")
+        return self._extract_data(response)
+
+    def reset_access_key(self, sub_id: int) -> Dict[str, Any]:
+        """重置子账号的 Access Key，**新值只在本次响应返回一次**。
+
+        与 Web 面（`POST /account/sub_accounts/{id}/reset_access_key`）调
+        同一个 `sub_account_service.reset_access_key`，判定逻辑不分叉。
+
+        **这是写操作**：停用 / 回收中的子账号返回 `409`
+        （`SUB_ACCOUNT_DISABLED` / `SUB_ACCOUNT_DELETING`）。与
+        `read_initial_password` 不同——后者在停用态仍允许。
+
+        Returns:
+            `{"accessKey": "..."}`。平台不提供第二次查看，之后只能看到掩码，
+            调用方需自行安全保存或交给子账号。
+
+        Note:
+            旧 key 在同步到达各集群后失效，**不是「下一次请求立即失效」**
+            （设计 §6.3.5）。
+        """
+        response = self.post(f"/account/sub_accounts/{sub_id}/reset_access_key")
+        return self._extract_data(response)
+
+    # ------------------------------------------------------------------
+    # SSH 公钥（主账号代管）
+    # ------------------------------------------------------------------
+
+    def list_ssh_keys(self, sub_id: int) -> Dict[str, Any]:
+        response = self.get(f"/account/sub_accounts/{sub_id}/ssh_keys")
+        return self._extract_data(response)
+
+    def add_ssh_key(
+        self,
+        sub_id: int,
+        ssh_public_key: str,
+        title: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """代管添加公钥。**不接受 `parent_user_id`**——它由登录态决定。"""
+        response = self.post(
+            f"/account/sub_accounts/{sub_id}/ssh_keys",
+            json_data={"ssh_public_key": ssh_public_key, "title": title},
+        )
+        return self._extract_data(response)
+
+    def delete_ssh_key(self, sub_id: int, key_id: int) -> Dict[str, Any]:
+        """删除公钥。**最后一枚也可以删**（2026-12-14 口径变更）。
+
+        原先「仍有有效分配时删最后一枚返回 `409 LAST_SSH_KEY_REQUIRED`」的守卫
+        已删除：公钥数量与可分配性解耦。删光公钥后集群重建 Pipe 时该子账号
+        不再有登录项，SSH 进不去——**这正是正确结果**，没有公钥本来就不该
+        能访问实例。
+        """
+        response = self.delete(f"/account/sub_accounts/{sub_id}/ssh_keys/{key_id}")
+        return self._extract_data(response)
+
+    # ------------------------------------------------------------------
+    # 停用 / 启用 / 删除 / 回收进度
+    # ------------------------------------------------------------------
+
+    def disable_sub_account(self, sub_id: int) -> Dict[str, Any]:
+        response = self.post(f"/account/sub_accounts/{sub_id}/disable")
+        return self._extract_data(response)
+
+    def enable_sub_account(self, sub_id: int) -> Dict[str, Any]:
+        response = self.post(f"/account/sub_accounts/{sub_id}/enable")
+        return self._extract_data(response)
+
+    def delete_sub_account(self, sub_id: int, delete_files: bool = False) -> Dict[str, Any]:
+        """发起回收。**`delete_files` 默认 `false`**——数据保留，可找回。"""
+        response = self.delete(
+            f"/account/sub_accounts/{sub_id}",
+            params={"delete_files": str(bool(delete_files)).lower()},
+        )
+        return self._extract_data(response)
+
+    def get_revocation(self, sub_id: int) -> Dict[str, Any]:
+        """回收进度。终态是 `deleted` 或 `revocation_failed`。"""
+        response = self.get(f"/account/sub_accounts/{sub_id}/revocation")
+        return self._extract_data(response)
