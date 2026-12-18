@@ -118,7 +118,9 @@ The synchronous client exposes these service clients:
 | `client.jupyter` | JupyterLab instances |
 | `client.inference` | Inference jobs |
 | `client.echomind` | EchoMind instances |
+| `client.evaluations` | Evaluation jobs, runs, ATIF results, and assets |
 | `client.profile` | User profile and SSH keys |
+| `client.storage` | Cross-cluster file-share tasks |
 
 For asynchronous applications, use `PyroMindAsyncAPIClient`:
 
@@ -151,6 +153,44 @@ with PyroMindAPIClient(
     sandboxes = client.sandboxes.list()
 ```
 
+### Cluster GPUs
+
+`get_gpu_info()` lists the GPU products for the current cluster and whether each is available. The response includes `name`, `display_name`, `memory`, `disable`, `status`, and `available`. `status="exhausted"` means the GPU is sold out; `disable=true` means the product is not enabled in this region.
+`available` is true only for `sufficient` / `moderate` / `critical` statuses on enabled products. A missing or `unknown` status is treated as unavailable so callers do not select a GPU whose capacity could not be verified.
+
+When passing a GPU to an evaluation workflow, use `display_name` for `extra_params.gpu_product` (for example `NVIDIA-H100-NVL`); `name` is the short resource value (for example `H100`).
+
+```python
+gpus = client.get_gpu_info()
+available = client.get_gpu_info(available_only=True)
+for gpu in available:
+    print(gpu.name, gpu.display_name, gpu.memory, gpu.status)
+```
+
+The async client exposes the same method:
+
+```python
+gpus = await client.get_gpu_info(available_only=True)
+```
+
+### Cluster models
+
+`get_models()` lists the model identifiers available in the current cluster. The values match the options offered by the Studio **Clone Model** node (for example `Qwen/Qwen3-0.6B`), and the cluster middleware derives them from that cluster's template storage. The result is scoped by the client's `cluster` / `X-Cluster` like every other API call.
+
+See [Query cluster models](docs/sdk-models.md) for the full contract, data source, and troubleshooting.
+
+```python
+models = client.get_models()
+for model in models:
+    print(model)
+```
+
+The async client exposes the same method:
+
+```python
+models = await client.get_models()
+```
+
 ### Storage client
 
 `StorageClient` is constructed separately from `PyroMindAPIClient` and provides file and object-storage operations such as listing, uploading, downloading, and checking files. See the [API client guide](pyromind_sdk/client/README.md#storage-operations) for configuration and examples.
@@ -178,6 +218,7 @@ The following tables are a complete index of the public service methods. Request
 | Method | Purpose |
 | --- | --- |
 | `list()` / `create()` / `get_job()` / `get_task()` | List, create, and inspect training tasks. |
+| `submit_dsl(dsl, *, name, out_id=None)` | Convert Python DSL source in memory and submit it as a Studio task. |
 | `list_tasks_by_out_id(out_id, limit=20, cursor=None)` | List the current user's matching tasks in descending task ID order. |
 | `stop()` / `delete()` | Stop or remove a task. |
 | `get_node(task_id, node_code)` | Read one node's saved inputs, outputs, status, and error by its public code. |
@@ -218,6 +259,25 @@ create_request = TrainingTaskCreateRequest(
 )
 run_request = WorkflowRunRequest(workflow_name="train", execution_argos=[submission])
 ```
+
+Pass Python DSL source directly to `submit_dsl()`. It returns the same `TrainingTaskCreateResponse` as `create()`. The async client uses the same parameters with `await`. Source locations stay in memory for this submission's validation report.
+
+The SDK passes a custom `out_id` of 1–255 characters unchanged. If you omit it or pass `None` or `""`, the SDK generates a fresh `sdk-dsl:<UUIDv4>` for each submission.
+
+```python
+from pyromind_sdk import DslSubmissionUnknownError, DslSubmissionValidationError
+
+try:
+    task = client.studio.submit_dsl(dsl_source, name="train", out_id="agent#run")
+except DslSubmissionValidationError as exc:
+    validation = exc.report.model_dump()
+except DslSubmissionUnknownError as exc:
+    candidates = client.studio.list_tasks_by_out_id(exc.out_id)
+```
+
+The validation report's `stage` distinguishes local DSL errors from platform validation errors. If Studio returns the ID of a task it created before validation failed, use `client.studio.get_task(exc.report.task_id)` to inspect the failed task. The ID is `None` for local validation errors or when the platform omits it.
+
+When a structured platform error identifies a node in the submitted DSL, the report includes its `node_code`, `dsl_variable`, and `dsl_line`. It also preserves the platform issue code, message, and parameter name when supplied. A legacy summary is reported at workflow scope. If submission acceptance is unknown, follow pagination and confirm the original task with the same client and cluster before considering another submission.
 
 Decode a workflow or node Kafka event locally by passing the record value as JSON bytes, a JSON string, or a dictionary.
 
@@ -261,6 +321,30 @@ The async client exposes this service as `client.instances`.
 | `get_internal_ip()` | Get a job's cluster-internal IP address. |
 | `pause()` / `resume()` | Suspend or resume a job. |
 
+### Evaluation (`client.evaluations`)
+
+| Method | Purpose |
+| --- | --- |
+| `list_scripts()` / `list_workflows()` / `list_workflow_nodes()` | Discover built-in scripts, saved workflows, and the executable nodes of one workflow. |
+| `list_jobs()` / `create_job()` / `get_job()` / `update_job()` / `delete_job()` | Create and manage evaluation jobs. |
+| `create_run()` / `list_runs()` / `get_run()` / `wait_run()` / `stop_run()` / `delete_run()` | Submit, poll, wait for, stop, and delete runs. |
+| `read_atif()` / `read_atifs()` | Read one ATIF document (the first when a run produced several) or every ATIF of a run. |
+| `read_asset()` | Read a file stored next to the run's ATIF or at an absolute `/workspace/...` path, such as images referenced by the trajectory. |
+
+Both clients expose this service as `client.evaluations`. `wait_run()` raises `EvaluationRunTimeout` (importable from `pyromind_sdk`) when the run is still active at the deadline. Business errors come back as HTTP 400; branch on `PyroMindAPIError.error_code` (`"404"`, `"409"`, `"413"`, ...) rather than `status_code`.
+
+### File share API (`client.storage`)
+
+| Method | Purpose |
+| --- | --- |
+| `list()` / `list_page()` | List file-share tasks, optionally paged. |
+| `submit()` | Submit a cross-cluster file-share task. |
+| `cancel()` | Cancel a pending share task. |
+| `clear_finished()` | Clear finished tasks from the task list. |
+| `delete()` | Hide terminal tasks from the current user's list. |
+
+Both clients expose this service as `client.storage`.
+
 ### Profile (`client.profile`)
 
 | Method | Purpose |
@@ -269,6 +353,7 @@ The async client exposes this service as `client.instances`.
 | `get_user_clusters()` | List the cluster codes enabled for the account. |
 | `get_access_key()` / `get_storage_info()` | Get an access key or storage credentials. |
 | `add_key()` / `list_keys()` | Add and list SSH public keys. |
+| `get_user_clusters()` | List the cluster codes enabled for the signed-in account. |
 
 ### Storage API (`client.storage_api`)
 
@@ -420,12 +505,9 @@ pyromind python-to-yaml examples.py uppercase \
 
 ## Development
 
-Install the package and development tools, then run the test suite:
+For local unit tests, follow the [CI unit-test workflow](.github/workflows/unit-tests.yml) for the Python version and dependency setup. Use its separate commands for the SDK and `docker-rt`, including the SDK test exclusions.
 
-```bash
-pip install -e ".[dev]"
-pytest
-```
+For integration tests, select specific cases and verify the Portal URL, target cluster, and credentials before running them. Some cases default to production and can create or delete cluster resources.
 
 ## License
 

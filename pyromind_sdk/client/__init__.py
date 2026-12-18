@@ -11,6 +11,13 @@ from .inference import InferenceClient
 from .studio import StudioClient
 from .storage import StorageClient
 from .echomind import EchoMindClient
+from .evaluation import (
+    AsyncEvaluationClient,
+    EvaluationAsset,
+    EvaluationClient,
+    EvaluationJobCreateRequest,
+    EvaluationRunTimeout,
+)
 from .profile import ProfileClient
 from .sub_account import SubAccountClient
 from .sub_account_assignment import SubAccountAssignmentClient
@@ -43,6 +50,7 @@ from .models import (
     FileShareStatus,
     FileShareTask,
     FileShareTaskDisplay,
+    GpuInfo,
     InferencePage,
     InternalIPResponse,
     JupyterPage,
@@ -64,6 +72,10 @@ __all__ = [
     "StudioClient",
     "StorageClient",
     "EchoMindClient",
+    "EvaluationClient",
+    "EvaluationJobCreateRequest",
+    "EvaluationRunTimeout",
+    "EvaluationAsset",
     "ProfileClient",
     "SubAccountClient",
     "SubAccountAssignmentClient",
@@ -83,8 +95,10 @@ __all__ = [
     "AsyncStorageAPIClient",
     "AsyncFileShareResource",
     "AsyncEchoMindClient",
+    "AsyncEvaluationClient",
     "PyroMindAsyncAPIClient",
     "InternalIPResponse",
+    "GpuInfo",
     "SandboxPage",
     "JupyterPage",
     "InferencePage",

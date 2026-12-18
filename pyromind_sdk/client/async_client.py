@@ -6,13 +6,22 @@ This module provides the main async client for the PyroMind API.
 
 from __future__ import annotations
 
+from typing import List
+
+from ._model_catalog import (
+    MODEL_NODE_NAME,
+    NODES_ENDPOINT,
+    extract_model_options,
+)
 from .async_base import PyroMindAsyncClient as _PyroMindAsyncClientBase
 from .async_echomind import AsyncEchoMindClient
+from .evaluation import AsyncEvaluationClient
 from .async_inference import AsyncInferenceClient
 from .async_jupyterlab import AsyncJupyterLabClient
 from .async_sandbox import AsyncSandboxClient
 from .async_storage_api import AsyncStorageAPIClient
 from .async_studio import AsyncStudioClient
+from .models import GpuInfo
 
 
 class PyroMindAsyncAPIClient:
@@ -38,7 +47,8 @@ class PyroMindAsyncAPIClient:
                  https://api-portal.pyromind.ai/api/v1
         cluster: Target cluster identifier. Will be sent as X-Cluster header
                 on every request. If not provided, will try to read from
-                PYROMIND_CLUSTER environment variable. Defaults to "default".
+                PYROMIND_CLUSTER environment variable. If neither is set,
+                the header is left empty; pass the cluster explicitly.
         timeout: Request timeout in seconds (default: 60)
         max_retries: Maximum number of retries for failed requests (default: 3)
         create_timeout: Sandbox create timeout in seconds (default: 300)
@@ -114,6 +124,57 @@ class PyroMindAsyncAPIClient:
             timeout=timeout,
             max_retries=max_retries
         )
+        self.evaluations = AsyncEvaluationClient(
+            api_key=api_key,
+            base_url=base_url,
+            cluster=cluster,
+            timeout=timeout,
+            max_retries=max_retries
+        )
+
+    async def get_gpu_info(self, available_only: bool = False) -> List[GpuInfo]:
+        """Return GPU products and availability for the current cluster.
+
+        ``exhausted`` status means the GPU is sold out and ``available`` is
+        false; missing or ``unknown`` status is also not available. ``disable``
+        means it is not enabled in the current region.
+        """
+        response = await self._base_client.get("/gpu/info")
+        data = self._base_client._extract_data(response)
+        items = data.get("items", []) if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            items = []
+
+        gpus: List[GpuInfo] = []
+        for item in items:
+            if isinstance(item, GpuInfo):
+                gpus.append(item)
+            elif isinstance(item, dict):
+                gpus.append(GpuInfo(**item))
+
+        if available_only:
+            gpus = [gpu for gpu in gpus if gpu.available]
+        return gpus
+
+    async def get_models(self) -> List[str]:
+        """Return model identifiers available in the current cluster (async).
+
+        The list is the same one the Studio **Clone Model** node offers. The
+        cluster middleware derives it from that cluster's JuiceFS template
+        directory, so it is scoped by the client's ``cluster`` / ``X-Cluster``
+        like every other API call. Values are the identifiers accepted by the
+        node, for example ``"Qwen/Qwen3-0.6B"``.
+
+        Returns:
+            Model identifiers in the order the backend reports them. An empty
+            list means the cluster has no template models or the node catalog
+            has no model enum.
+        """
+        response = await self._base_client.get(
+            NODES_ENDPOINT,
+            params={"names": MODEL_NODE_NAME},
+        )
+        return extract_model_options(self._base_client._extract_data(response))
 
     async def close(self):
         """Close all client sessions"""
@@ -124,6 +185,7 @@ class PyroMindAsyncAPIClient:
         await self.sandboxes.close()
         await self.studio.close()
         await self.storage.close()
+        await self.evaluations.close()
 
     async def __aenter__(self):
         """Async context manager entry"""

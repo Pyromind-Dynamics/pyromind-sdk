@@ -64,6 +64,10 @@ from .client import (
     StorageClient,
     PyroMindAPIClient,
     EchoMindClient,
+    EvaluationClient,
+    EvaluationAsset,
+    EvaluationJobCreateRequest,
+    EvaluationRunTimeout,
     ProfileClient,
     SubAccountClient,
     SubAccountAssignmentClient,
@@ -76,8 +80,14 @@ from .client import (
     AsyncInferenceClient,
     AsyncStudioClient,
     AsyncEchoMindClient,
+    AsyncEvaluationClient,
     AsyncStorageAPIClient,
     PyroMindAsyncAPIClient,
+)
+
+from .client._dsl_submission import (
+    DslSubmissionUnknownError,
+    DslSubmissionValidationError,
 )
 
 # Export models
@@ -86,6 +96,7 @@ from .client.models import (
     ExecutionMode,
     EchoMindJobRequest,
     EchoMindJobResponse,
+    GpuInfo,
     InternalIPResponse,
     ResourceConfig,
     VolumeMount,
@@ -166,6 +177,10 @@ __all__ = [
     "StorageClient",
     "PyroMindAPIClient",
     "EchoMindClient",
+    "EvaluationClient",
+    "EvaluationAsset",
+    "EvaluationJobCreateRequest",
+    "EvaluationRunTimeout",
     "ProfileClient",
     "SubAccountClient",
     "SubAccountAssignmentClient",
@@ -178,6 +193,7 @@ __all__ = [
     "AsyncInferenceClient",
     "AsyncStudioClient",
     "AsyncEchoMindClient",
+    "AsyncEvaluationClient",
     "AsyncStorageAPIClient",
     "PyroMindAsyncAPIClient",
     # Models
@@ -185,6 +201,7 @@ __all__ = [
     "ExecutionMode",
     "EchoMindJobRequest",
     "EchoMindJobResponse",
+    "GpuInfo",
     "InternalIPResponse",
     "ResourceConfig",
     "VolumeMount",
@@ -193,6 +210,8 @@ __all__ = [
     "TrainingTaskNodeResponse",
     "TrainingTaskPage",
     "TrainingTaskSummary",
+    "DslSubmissionUnknownError",
+    "DslSubmissionValidationError",
     "TransferRequest",
     "TransferLocation",
     "TransferTask",

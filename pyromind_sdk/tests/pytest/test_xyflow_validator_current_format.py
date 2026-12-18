@@ -8,9 +8,12 @@ from typing import Any
 
 import pytest
 
+from pyromind_sdk.client._dsl_submission import prepare_dsl_submission
 from pyromind_sdk.client.workflow.dsl_converter import DslConverter
 from pyromind_sdk.client.workflow.validator import (
+    SchemaValidationError,
     validate_standard_format,
+    validate_standard_format_with_metadata,
     validate_workflow,
 )
 
@@ -68,6 +71,88 @@ def _connected_workflow() -> dict[str, Any]:
         'first = AnythingToString(id="one", anything="sdk-readonly-check")\n'
         'second = AnythingToString(id="two", anything=first.string)'
     )
+
+
+def test_unknown_type_keeps_node_identity_and_diagnostic_order() -> None:
+    workflow = _from_dsl(
+        'first = StringSink(id="train")\n'
+        'second = MissingNode(id="train:step 2")\n'
+        'third = CountSink(id="count")'
+    )
+
+    valid, issues = validate_standard_format_with_metadata(
+        workflow, node_info=NODE_INFO
+    )
+
+    assert not valid
+    before, unknown, after, warning = issues
+    assert "missing required parameter 'text'" in before
+    assert unknown == {
+        "code": "NODE_INFO_UNAVAILABLE",
+        "node_id": "train:step 2",
+        "node_type": "MissingNode",
+        "message": "Node train:step 2 has unknown type 'MissingNode' (not found in node_info)",
+    }
+    assert "missing required parameter 'count'" in after
+    assert warning.startswith("Warning:")
+    assert validate_standard_format(workflow, node_info=NODE_INFO) == (
+        False,
+        [before, unknown["message"], after, warning],
+    )
+
+
+def _canvas_nodes() -> list[dict[str, Any]]:
+    return [
+        {"id": "start", "data": {"nodeType": "StartNode"}},
+        {"id": "group", "data": {"nodeType": "PrimitiveGroupNode"}},
+        {"id": "value", "data": {"nodeType": "PrimitiveNode", "config": {"value": 1}}},
+        {"id": "end", "data": {"nodeType": "EndNode"}},
+    ]
+
+
+def test_canvas_nodes_do_not_require_node_definitions() -> None:
+    workflow = {"id": "workflow", "nodes": _canvas_nodes(), "edges": []}
+    valid, issues = validate_standard_format_with_metadata(workflow, node_info=None)
+    assert valid, issues
+
+
+def test_empty_registry_and_failed_lookup_have_distinct_diagnostics() -> None:
+    workflow = {
+        "id": "workflow",
+        "nodes": [
+            {"id": 0, "data": {"nodeType": "MissingNode"}},
+            *_canvas_nodes(),
+            {"id": "other", "data": {"nodeType": "MissingNode"}},
+        ],
+        "edges": [],
+    }
+    valid, issues = validate_standard_format_with_metadata(
+        workflow, node_info={}, strict=True
+    )
+    assert not valid
+    assert [(e["node_id"], e["node_type"]) for e in issues if isinstance(e, dict)] == [
+        ("0", "MissingNode"),
+        ("other", "MissingNode"),
+    ]
+    valid, errors = validate_standard_format_with_metadata(workflow, node_info=None)
+    assert not valid
+    (failure,) = errors
+    assert isinstance(failure, dict)
+    assert failure["code"] == "NODE_INFO_UNAVAILABLE"
+    assert failure["node_id"] is None
+    assert failure["node_type"] is None
+    assert "Node definitions are unavailable" in failure["message"]
+    assert validate_standard_format_with_metadata(
+        workflow, node_info=None, strict=True
+    ) == (False, errors)
+
+    # The legacy text interface keeps its warnings and strict exceptions.
+    valid, messages = validate_standard_format(workflow, node_info={})
+    assert not valid
+    assert messages[0] == failure["message"]
+    assert messages[1].startswith("Warning: Orphan nodes")
+    with pytest.raises(SchemaValidationError, match="Node definitions are unavailable"):
+        validate_standard_format(workflow, node_info=None, strict=True)
 
 
 def test_single_dsl_node_uses_definition_outputs(validator: Callable) -> None:
@@ -179,6 +264,148 @@ def test_primitive_value_can_supply_required_input(validator: Callable) -> None:
 
     valid, errors = validator(workflow, node_info=NODE_INFO)
 
+    assert valid, errors
+
+
+@pytest.mark.parametrize("node_type", ["StartNode", "PrimitiveGroupNode"])
+def test_dsl_slot_bindings_survive_conversion_and_submission(node_type: str) -> None:
+    source = (
+        f'start = {node_type}(id="s", primitiveSlots=['
+        '{"id": "s1", "primitiveType": "STRING", "value": "hello"}])\n'
+        'job = AnythingToString(id="p", anything=start.s1)\n'
+        'end = EndNode(id="e", endSlots=['
+        '{"id": "e1", "sourceNodeId": "p", "sourceHandle": "string"}], e1=job.string)'
+    )
+    workflow = _from_dsl(source)
+    submitted = prepare_dsl_submission(source, "workflow", None).request.workflow
+    assert workflow["nodes"] == submitted["nodes"]
+    assert workflow["edges"] == submitted["edges"]
+    start, _, end = submitted["nodes"]
+    assert start["data"]["primitiveSlots"][0]["value"] == "hello"
+    assert end["data"]["endSlots"][0]["id"] == "e1"
+    assert start["data"]["config"] == end["data"]["config"] == {}
+    assert [(e["sourceHandle"], e["targetHandle"]) for e in submitted["edges"]] == [
+        ("s1", "anything"),
+        ("string", "e1"),
+    ]
+    valid, issues = validate_standard_format_with_metadata(
+        submitted, node_info=NODE_INFO
+    )
+    assert valid, issues
+
+
+@pytest.mark.parametrize("node_type", ["StartNode", "PrimitiveGroupNode"])
+def test_primitive_group_slot_can_supply_required_input(
+    validator: Callable, node_type: str
+) -> None:
+    workflow = {
+        "id": "workflow",
+        "nodes": [
+            {
+                "id": "one",
+                "type": "default",
+                "data": {
+                    "nodeType": node_type,
+                    "config": {},
+                    "primitiveSlots": [
+                        {"id": "s1", "name": "anything", "primitiveType": "STRING", "value": "hello"},
+                    ],
+                },
+            },
+            {"id": "two", "data": {"nodeType": "AnythingToString", "config": {}}},
+        ],
+        "edges": [{"source": "one", "target": "two", "sourceHandle": "s1", "targetHandle": "anything"}],
+    }
+
+    valid, errors = validator(workflow, node_info=NODE_INFO)
+
+    assert valid, errors
+
+
+def test_connected_primitive_group_slot_cannot_be_empty(validator: Callable) -> None:
+    workflow = {
+        "id": "workflow",
+        "nodes": [
+            {
+                "id": "one",
+                "type": "default",
+                "data": {
+                    "nodeType": "StartNode",
+                    "config": {},
+                    "primitiveSlots": [
+                        {"id": "s1", "name": "anything", "primitiveType": "STRING", "value": ""},
+                        {"id": "s2", "name": "unused", "primitiveType": "STRING", "value": ""},
+                    ],
+                },
+            },
+            {"id": "two", "data": {"nodeType": "AnythingToString", "config": {}}},
+        ],
+        "edges": [{"source": "one", "target": "two", "sourceHandle": "s1", "targetHandle": "anything"}],
+    }
+
+    valid, errors = validator(workflow, node_info=NODE_INFO)
+
+    assert not valid
+    assert any("slot 's1'" in error for error in errors)
+    # 未连线的属性不参与内联，允许为空。
+    assert not any("slot 's2'" in error for error in errors)
+
+
+def test_primitive_group_edge_requires_an_existing_slot(validator: Callable) -> None:
+    workflow = {
+        "id": "workflow",
+        "nodes": [
+            {
+                "id": "one",
+                "type": "default",
+                "data": {
+                    "nodeType": "StartNode",
+                    "config": {},
+                    "primitiveSlots": [
+                        {"id": "s1", "name": "anything", "primitiveType": "STRING", "value": "hello"},
+                    ],
+                },
+            },
+            {"id": "two", "data": {"nodeType": "AnythingToString", "config": {}}},
+        ],
+        "edges": [{"source": "one", "target": "two", "sourceHandle": "s9", "targetHandle": "anything"}],
+    }
+
+    valid, errors = validator(workflow, node_info=NODE_INFO)
+
+    assert not valid
+    assert any("unknown StartNode property 's9'" in error for error in errors)
+
+
+def test_primitive_group_slot_type_must_match_target(validator: Callable) -> None:
+    workflow = {
+        "id": "workflow",
+        "nodes": [
+            {
+                "id": "one",
+                "type": "default",
+                "data": {
+                    "nodeType": "StartNode",
+                    "config": {},
+                    "primitiveSlots": [
+                        {"id": "s1", "name": "text", "primitiveType": "INT", "value": 3},
+                    ],
+                },
+            },
+            {"id": "two", "data": {"nodeType": "StringSink", "config": {}}},
+        ],
+        "edges": [{"source": "one", "target": "two", "sourceHandle": "s1", "targetHandle": "text"}],
+    }
+
+    valid, errors = validator(workflow, node_info=NODE_INFO)
+
+    assert not valid
+    assert any("Type mismatch between StartNode property 's1'" in error for error in errors)
+
+    workflow["nodes"][0]["data"]["primitiveSlots"][0].update(
+        {"primitiveType": "STRING", "value": "ok"}
+    )
+    valid, errors = validator(workflow, node_info=NODE_INFO)
     assert valid, errors
 
 
@@ -625,3 +852,41 @@ def test_dynamic_input_can_satisfy_required_input_with_empty_default(validator: 
     valid, errors = validator(workflow, node_info=node_info)
 
     assert valid, errors
+
+
+def _end_node_workflow(target_handle: str) -> dict[str, Any]:
+    return {
+        "id": "workflow",
+        "nodes": [
+            {"id": "p", "data": {"nodeType": "Producer", "config": {}}},
+            {
+                "id": "end",
+                "type": "default",
+                "data": {
+                    "nodeType": "EndNode",
+                    "config": {},
+                    "endSlots": [
+                        {"id": "e1", "name": "string", "type": "STRING", "sourceNodeId": "p", "sourceHandle": "string"},
+                        {"id": "e2", "name": "number", "type": "INT", "sourceNodeId": "p", "sourceHandle": "number"},
+                    ],
+                },
+            },
+        ],
+        "edges": [
+            {"source": "p", "target": "end", "sourceHandle": "string", "targetHandle": "e1"},
+            {"source": "p", "target": "end", "sourceHandle": "number", "targetHandle": target_handle},
+        ],
+    }
+
+
+def test_end_node_collects_multiple_outputs(validator: Callable) -> None:
+    valid, errors = validator(_end_node_workflow("e2"), node_info=NODE_INFO)
+
+    assert valid, errors
+
+
+def test_end_node_edge_requires_an_existing_slot(validator: Callable) -> None:
+    valid, errors = validator(_end_node_workflow("e9"), node_info=NODE_INFO)
+
+    assert not valid
+    assert any("unknown EndNode property 'e9'" in error for error in errors)

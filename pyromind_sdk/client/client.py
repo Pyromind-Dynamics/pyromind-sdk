@@ -7,11 +7,19 @@ This module provides the main client class that integrates all resource clients.
 from __future__ import annotations
 
 import os
+from typing import List
 
+from ._model_catalog import (
+    MODEL_NODE_NAME,
+    NODES_ENDPOINT,
+    extract_model_options,
+)
 from .base import DEFAULT_API_BASE_URL, PyroMindClient
 from .echomind import EchoMindClient
+from .evaluation import EvaluationClient
 from .inference import InferenceClient
 from .jupyterLab import JupyterLabClient
+from .models import GpuInfo
 from .profile import ProfileClient
 from .sandbox import SandboxClient
 from .storage_api import StorageAPIClient
@@ -36,7 +44,8 @@ class PyroMindAPIClient:
                  defaults to https://api-portal.pyromind.ai/api/v1
         cluster: Target cluster identifier. Will be sent as X-Cluster header
                 on every request. If not provided, will try to read from
-                PYROMIND_CLUSTER environment variable. Defaults to "default".
+                PYROMIND_CLUSTER environment variable. If neither is set,
+                the header is left empty; pass the cluster explicitly.
         timeout: Request timeout in seconds (default: 30)
         max_retries: Maximum number of retries for failed requests (default: 3)
     
@@ -83,7 +92,9 @@ class PyroMindAPIClient:
                      PYROMIND_BASE_URL environment variable. If neither is provided,
                      defaults to https://api-portal.pyromind.ai/api/v1
             cluster: Target cluster identifier. Will be sent as X-Cluster header
-                    on every request. Defaults to "default".
+                    on every request. If not provided, will try to read from
+                    PYROMIND_CLUSTER environment variable. If neither is set,
+                    the header is left empty; pass the cluster explicitly.
             timeout: Request timeout in seconds
             max_retries: Maximum number of retries for failed requests
         """
@@ -176,6 +187,59 @@ class PyroMindAPIClient:
             timeout=timeout,
             max_retries=max_retries
         )
+        self.evaluations = EvaluationClient(
+            api_key=api_key,
+            base_url=base_url,
+            cluster=cluster,
+            timeout=timeout,
+            max_retries=max_retries
+        )
+
+    def get_gpu_info(self, available_only: bool = False) -> List[GpuInfo]:
+        """Return GPU products and availability for the current cluster.
+
+        ``status`` is one of ``sufficient`` / ``moderate`` / ``critical`` /
+        ``exhausted`` / ``unknown`` when the metric service reports it.
+        Only positive capacity statuses make ``available`` true; missing or
+        ``unknown`` status is not treated as available. ``disable`` means the
+        product is not enabled in the current region.
+        """
+        response = self._base_client.get("/gpu/info")
+        data = self._base_client._extract_data(response)
+        items = data.get("items", []) if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            items = []
+
+        gpus: List[GpuInfo] = []
+        for item in items:
+            if isinstance(item, GpuInfo):
+                gpus.append(item)
+            elif isinstance(item, dict):
+                gpus.append(GpuInfo(**item))
+
+        if available_only:
+            gpus = [gpu for gpu in gpus if gpu.available]
+        return gpus
+
+    def get_models(self) -> List[str]:
+        """Return model identifiers available in the current cluster.
+
+        The list is the same one the Studio **Clone Model** node offers. The
+        cluster middleware derives it from that cluster's JuiceFS template
+        directory, so it is scoped by the client's ``cluster`` / ``X-Cluster``
+        like every other API call. Values are the identifiers accepted by the
+        node, for example ``"Qwen/Qwen3-0.6B"``.
+
+        Returns:
+            Model identifiers in the order the backend reports them. An empty
+            list means the cluster has no template models or the node catalog
+            has no model enum.
+        """
+        response = self._base_client.get(
+            NODES_ENDPOINT,
+            params={"names": MODEL_NODE_NAME},
+        )
+        return extract_model_options(self._base_client._extract_data(response))
 
     def close(self):
         """Close all client sessions"""
@@ -189,7 +253,8 @@ class PyroMindAPIClient:
         self.storage.close()
         self.sub_account.close()
         self.sub_account_assignments.close()
-    
+        self.evaluations.close()
+
     def __enter__(self):
         """Context manager entry"""
         return self

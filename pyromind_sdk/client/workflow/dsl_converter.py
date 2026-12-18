@@ -10,7 +10,9 @@ import keyword
 import re
 import uuid
 from collections import defaultdict, deque
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
+
+from .validator import _is_end_node_type, _is_primitive_group_node_type
 
 
 def _require_dsl_identifier(value: Any, *, field: str) -> str:
@@ -42,6 +44,22 @@ def _get_node_type(node: dict) -> str:
         data = node.get("data", {})
         return data.get("nodeType", "")
     return node_type
+
+
+def _config_literal(value: ast.AST) -> Any:
+    """Read complete literals, preserving the standalone converter's dynamic fallback."""
+    try:
+        return ast.literal_eval(value)
+    except (TypeError, ValueError):
+        if isinstance(value, ast.List):
+            return [item.value for item in value.elts if isinstance(item, ast.Constant)]
+        if isinstance(value, ast.Dict):
+            return {
+                key.value: item.value
+                for key, item in zip(value.keys, value.values)
+                if isinstance(key, ast.Constant) and isinstance(item, ast.Constant)
+            }
+        return ast.dump(value)
 
 
 def _get_defaults(node_def: dict) -> Dict[str, Any]:
@@ -154,13 +172,22 @@ class DslConverter:
         return "\n".join(line.lstrip() for line in code.splitlines())
 
     def from_python(self, code: str, name: str = "workflow") -> dict:
-        if not code.strip():
-            return {
-                "name": name,
-                "nodes": [],
-                "edges": [],
-            }
-        tree = ast.parse(self._normalise_indent(code))
+        return self.from_python_with_metadata(code, name=name)["workflow"]
+
+    def from_python_with_metadata(self, code: str, name: str = "workflow") -> dict:
+        try:
+            tree = ast.parse(code)
+        except IndentationError:
+            # Accept indented snippets without stripping valid multiline strings.
+            tree = ast.parse(self._normalise_indent(code))
+        return self._from_ast(tree, name)
+
+    def _from_ast(
+        self, tree: ast.Module, name: str, literals: Optional[Dict[ast.keyword, Any]] = None
+    ) -> dict:
+        """Build the graph and line maps together, using any prechecked literal values."""
+        literals = literals or {}
+        node_line_map = {}
         nodes = []
         edges = []
         var_to_node = {}
@@ -172,11 +199,20 @@ class DslConverter:
                 continue
 
             call = node.value
+            node_id = str(node.lineno)
+            for kw in call.keywords:
+                if kw.arg != "id":
+                    continue
+                if kw in literals:
+                    node_id = literals[kw]
+                    break
+                if isinstance(kw.value, ast.Constant):
+                    node_id = str(kw.value.value)
+                    break
+            node_line_map[node_id] = node.lineno
             node_type = self._get_call_func_name(call.func)
             if not node_type:
                 continue
-
-            node_id = str(node.lineno)
 
             var_name = None
             for t in node.targets:
@@ -192,6 +228,10 @@ class DslConverter:
                 if param_name is None:
                     continue
                 value = kw.value
+                if kw in literals:
+                    if param_name != "id":
+                        config[param_name] = literals[kw]
+                    continue
                 if param_name == "id" and isinstance(value, ast.Constant):
                     node_id = str(value.value)
                     continue
@@ -212,20 +252,8 @@ class DslConverter:
                         }
                     else:
                         raise ValueError(f"Undefined variable '{value.value.id}' referenced by node '{node_type}' at line {node.lineno}, column {node.col_offset}")
-                elif isinstance(value, ast.Constant):
-                    config[param_name] = value.value
-                elif isinstance(value, ast.List):
-                    config[param_name] = [e.value for e in value.elts if isinstance(e, ast.Constant)]
-                elif isinstance(value, ast.Dict):
-                    config[param_name] = {
-                        k.value: v.value for k, v in zip(value.keys, value.value)
-                        if isinstance(k, ast.Constant) and isinstance(v, ast.Constant)
-                    }
                 else:
-                    try:
-                        config[param_name] = ast.literal_eval(value)
-                    except (ValueError, SyntaxError):
-                        config[param_name] = ast.dump(value)
+                    config[param_name] = _config_literal(value)
 
             if var_name:
                 var_to_node[var_name] = node_id
@@ -245,6 +273,10 @@ class DslConverter:
                 "nodeType": node_type,
                 "config": config,
             }
+            if _is_primitive_group_node_type(node_type) and "primitiveSlots" in config:
+                data["primitiveSlots"] = config.pop("primitiveSlots")
+            elif _is_end_node_type(node_type) and "endSlots" in config:
+                data["endSlots"] = config.pop("endSlots")
             if display_name:
                 data["display_name"] = display_name
             nodes.append({
@@ -253,29 +285,7 @@ class DslConverter:
             })
 
         return {
-            "name": name,
-            "nodes": nodes,
-            "edges": edges,
-        }
-
-    def from_python_with_metadata(self, code: str, name: str = "workflow") -> dict:
-        workflow = self.from_python(code, name=name)
-        node_line_map = {}
-        if code.strip():
-            tree = ast.parse(self._normalise_indent(code))
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Assign):
-                    continue
-                if not isinstance(node.value, ast.Call):
-                    continue
-                node_id = str(node.lineno)
-                for keyword in node.value.keywords:
-                    if keyword.arg == "id" and isinstance(keyword.value, ast.Constant):
-                        node_id = str(keyword.value.value)
-                        break
-                node_line_map[node_id] = node.lineno
-        return {
-            "workflow": workflow,
+            "workflow": {"name": name, "nodes": nodes, "edges": edges},
             "metadata": {
                 "node_line_map": node_line_map,
                 "line_node_map": {

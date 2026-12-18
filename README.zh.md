@@ -118,7 +118,9 @@ with PyroMindAPIClient() as client:
 | `client.jupyter` | JupyterLab 实例 |
 | `client.inference` | 推理任务 |
 | `client.echomind` | EchoMind 实例 |
+| `client.evaluations` | 评测任务、运行、ATIF 结果和资源文件 |
 | `client.profile` | 用户信息和 SSH 密钥 |
+| `client.storage` | 跨集群文件共享任务 |
 
 异步应用可使用 `PyroMindAsyncAPIClient`：
 
@@ -151,6 +153,44 @@ with PyroMindAPIClient(
     sandboxes = client.sandboxes.list()
 ```
 
+### 集群显卡
+
+`get_gpu_info()` 返回当前集群的显卡产品及可用状态，包括 `name`、`display_name`、`memory`、`disable`、`status` 和 `available`。`status="exhausted"` 表示售罄；`disable=true` 表示该产品在当前区域未启用。
+只有 `sufficient` / `moderate` / `critical` 且未禁用时 `available` 才为 `true`；指标服务没有返回状态或返回 `unknown` 时，`available` 为 `false`，避免把状态未知误判为可分配。
+
+将显卡传给评测工作流时，`extra_params.gpu_product` 应使用 `display_name`（例如 `NVIDIA-H100-NVL`）；`name` 是资源接口使用的短值（例如 `H100`）。
+
+```python
+gpus = client.get_gpu_info()
+available = client.get_gpu_info(available_only=True)
+for gpu in available:
+    print(gpu.name, gpu.display_name, gpu.memory, gpu.status)
+```
+
+异步客户端用法相同：
+
+```python
+gpus = await client.get_gpu_info(available_only=True)
+```
+
+### 集群模型
+
+`get_models()` 返回当前集群可用的模型标识。返回值与 Studio **Clone Model** 节点的下拉选项一致（例如 `Qwen/Qwen3-0.6B`），由集群中间件从该集群的模板存储目录解析得到；和其他接口一样，结果由客户端的 `cluster` / `X-Cluster` 决定。
+
+完整契约、数据来源和排查步骤见 [查询集群模型](docs/sdk-models.md)。
+
+```python
+models = client.get_models()
+for model in models:
+    print(model)
+```
+
+异步客户端用法相同：
+
+```python
+models = await client.get_models()
+```
+
 ### 存储客户端
 
 `StorageClient` 需独立于 `PyroMindAPIClient` 创建，提供文件和对象存储操作，例如列出、上传、下载文件及检查文件是否存在。配置方式和示例见 [API 客户端指南](pyromind_sdk/client/README_CN.md)。
@@ -178,6 +218,7 @@ with PyroMindAPIClient(
 | 方法 | 用途 |
 | --- | --- |
 | `list()` / `create()` / `get_job()` / `get_task()` | 列出、创建和查询训练任务。 |
+| `submit_dsl(dsl, *, name, out_id=None)` | 在内存中转换 Python DSL 源码并提交 Studio 任务。 |
 | `list_tasks_by_out_id(out_id, limit=20, cursor=None)` | 按外部标识查询当前用户的任务，按任务 ID 降序返回。 |
 | `stop()` / `delete()` | 停止或删除任务。 |
 | `get_node(task_id, node_code)` | 按公开节点编码查询已保存的输入、输出、状态和异常。 |
@@ -218,6 +259,25 @@ create_request = TrainingTaskCreateRequest(
 )
 run_request = WorkflowRunRequest(workflow_name="train", execution_argos=[submission])
 ```
+
+将 Python DSL 源码直接传给 `submit_dsl()`，返回与 `create()` 相同的 `TrainingTaskCreateResponse`。异步客户端使用相同参数，通过 `await` 调用。源码位置仅保留在本次调用的内存中，供提交校验报告使用。
+
+SDK 原样提交 1–255 个字符的自定义业务号 `out_id`。省略、传 `None` 或空字符串时，SDK 为每次提交生成新的 `sdk-dsl:<UUIDv4>`。
+
+```python
+from pyromind_sdk import DslSubmissionUnknownError, DslSubmissionValidationError
+
+try:
+    task = client.studio.submit_dsl(dsl_source, name="train", out_id="agent#run")
+except DslSubmissionValidationError as exc:
+    validation = exc.report.model_dump()
+except DslSubmissionUnknownError as exc:
+    candidates = client.studio.list_tasks_by_out_id(exc.out_id)
+```
+
+校验报告通过 `stage` 区分本地 DSL 错误与平台校验错误。平台在校验失败时返回已创建的任务 ID，SDK 将其保存在 `exc.report.task_id`，可用 `client.studio.get_task(exc.report.task_id)` 查看失败记录。本地校验失败或平台未提供 ID 时，该字段为 `None`。
+
+平台结构化校验项命中本次提交的节点时，SDK 返回 `node_code`、`dsl_variable` 和 `dsl_line`，并保留平台提供的校验项错误码、消息和参数名。旧平台只返回摘要时，SDK 以工作流级错误报告。受理结果未知时，用原客户端和集群按游标查找并核对原任务，再判断能否重提。
 
 将 Kafka 消息值传给本地解码函数，可接收 JSON 字节串、JSON 字符串或字典。
 
@@ -261,6 +321,30 @@ event = decode_workflow_event(record.value)
 | `get_internal_ip()` | 获取任务的集群内网 IP。 |
 | `pause()` / `resume()` | 暂停或恢复任务。 |
 
+### 评测 (`client.evaluations`)
+
+| 方法 | 用途 |
+| --- | --- |
+| `list_scripts()` / `list_workflows()` / `list_workflow_nodes()` | 查询内置脚本、已保存的工作流，以及某个工作流里的可执行节点。 |
+| `list_jobs()` / `create_job()` / `get_job()` / `update_job()` / `delete_job()` | 创建和管理评测任务。 |
+| `create_run()` / `list_runs()` / `get_run()` / `wait_run()` / `stop_run()` / `delete_run()` | 提交运行、轮询、等待完成、停止和删除运行。 |
+| `read_atif()` / `read_atifs()` | 读取一份 ATIF（一份运行产出多份时取第一份），或读取本次运行的全部 ATIF。 |
+| `read_asset()` | 读取与运行 ATIF 同目录的文件，或 `/workspace/...` 绝对路径下的文件，例如轨迹里引用的图片。 |
+
+同步和异步客户端都通过 `client.evaluations` 暴露该服务。`wait_run()` 在到达超时时间后运行仍未结束时抛出 `EvaluationRunTimeout`（可从 `pyromind_sdk` 导入）。业务错误统一以 HTTP 400 返回，请根据 `PyroMindAPIError.error_code`（`"404"`、`"409"`、`"413"` 等）分支，而不是 `status_code`。
+
+### 文件共享 API (`client.storage`)
+
+| 方法 | 用途 |
+| --- | --- |
+| `list()` / `list_page()` | 列出文件共享任务，支持分页。 |
+| `submit()` | 提交跨集群文件共享任务。 |
+| `cancel()` | 取消待执行的共享任务。 |
+| `clear_finished()` | 清理已完成的任务记录。 |
+| `delete()` | 从当前用户的列表里隐藏终态任务。 |
+
+同步和异步客户端都通过 `client.storage` 暴露该服务。
+
 ### 用户信息 (`client.profile`)
 
 | 方法 | 用途 |
@@ -269,6 +353,7 @@ event = decode_workflow_event(record.value)
 | `get_user_clusters()` | 列出账户已开通的集群编码。 |
 | `get_access_key()` / `get_storage_info()` | 获取访问密钥或存储凭据。 |
 | `add_key()` / `list_keys()` | 添加和列出 SSH 公钥。 |
+| `get_user_clusters()` | 列出当前账户已开通的集群编码。 |
 
 ### 存储 API (`client.storage_api`)
 
@@ -410,12 +495,9 @@ pyromind python-to-yaml examples.py uppercase \
 
 ## 开发
 
-安装项目和开发依赖后运行测试：
+本地运行单测时，按 [CI 单测配置](.github/workflows/unit-tests.yml) 选择 Python 版本并安装依赖。分别使用其中的 SDK 和 `docker-rt` 单测命令，保留 SDK 单测的排除项。
 
-```bash
-pip install -e ".[dev]"
-pytest
-```
+运行集成测试前，选择具体用例并核对 Portal 地址、目标集群和凭据。部分用例默认访问生产环境，可能创建或删除集群资源。
 
 ## 许可证
 

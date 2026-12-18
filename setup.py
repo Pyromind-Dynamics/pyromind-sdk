@@ -114,7 +114,7 @@ setup(
         "kubernetes>=29.0.0",
         "fastapi>=0.110",
         "uvicorn[standard]>=0.27",
-        "protobuf>=5.29,<6",
+        "protobuf>=5.29,<8",
     ],
     entry_points={
         "console_scripts": [

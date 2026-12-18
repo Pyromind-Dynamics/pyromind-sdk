@@ -153,6 +153,29 @@ lite = converter.to_lite(standard_workflow)
 standard = converter.to_standard(lite_workflow, original_workflow=original)
 ```
 
+### Submit a Python DSL workflow
+
+Pass the source text to `client.studio.submit_dsl(dsl_source, name="train", out_id="agent#run")`. It converts the DSL in memory and returns a `TrainingTaskCreateResponse` with `task_id`. Use the same parameters with `await` in async clients. Use your own `out_id` (1–255 characters) to associate a task with your session. Omitting it or passing `None` or `""` generates a new `sdk-dsl:<UUIDv4>` for each submission.
+
+- On `DslSubmissionValidationError`, use `exc.report.model_dump()` for the stage and error code. When a structured platform issue identifies a node from this submission, the report includes its node code, DSL variable, and source line. A legacy error summary is reported at workflow scope.
+- On `DslSubmissionUnknownError`, page through `client.studio.list_tasks_by_out_id(exc.out_id)` using the original account and cluster. Confirm the original task and execution status before another submission.
+- Associate existing Kafka events with the authorised session using `task_id` or the original `out_id`. For a node status event, use `data.node_code` and `data.node.error`. For workflow events, read workflow errors from `data.error` and node errors from `data.nodes`.
+
+For example, after decoding an authorised node event for `train`, fetch its logs only when needed.
+
+```python
+from pyromind_sdk import decode_workflow_event
+
+event = decode_workflow_event(kafka_value)
+if event["event_type"] == "training_node_status_changed":
+    task_id = event["task_id"]
+    node_code = event["data"]["node_code"]
+    if node_code == "train":
+        logs = client.studio.scroll_node_logs(task_id=task_id, node_id=node_code)
+```
+
+For numeric codes or codes containing `/`, find the exact `node_code` in the authorised task's `nodes` and use its database `node_id` if the match is unique. For a missing event, inspect the platform record with `get_task()` or `get_node()`.
+
 ### Platform API: Jupyter / Inference / Sandbox
 
 ```python
