@@ -43,6 +43,10 @@ _LEGACY_TASK = {
     "error_message": "Execution failed",
     "nodes": [_LEGACY_NODE],
 }
+_WORKFLOW_OUTPUTS = [
+    {"name": "model_path", "value": "/workspace/模型", "truncated": False},
+    {"name": "report", "value": "[Omit]", "truncated": True},
+]
 _TASK = {
     **_LEGACY_TASK,
     "out_id": "agent#run",
@@ -52,7 +56,18 @@ _TASK = {
     "execution_mode": "workflow",
     "finished_at": _NODE["finished_at"],
     "error": [{"message": "Execution failed", "truncated": False}],
-    "nodes": [{**_LEGACY_NODE, **_NODE, "node_code": "007"}],
+    "outputs": _WORKFLOW_OUTPUTS,
+    "nodes": [
+        {**_LEGACY_NODE, **_NODE, "node_code": "007"},
+        {
+            "node_id": 124,
+            "task_id": 17,
+            "node_name": "#008",
+            "node_code": "008",
+            "status": "Succeeded",
+            "outputs": _WORKFLOW_OUTPUTS,
+        },
+    ],
 }
 
 _STOP_RESPONSE = {"success": True, "data": {"task_id": "17", "status": "Terminated"}}
@@ -81,6 +96,7 @@ def _assert_node_result(node: TrainingTaskNodeResult) -> None:
 
 def _assert_task_result(task: TrainingTaskResponse, legacy: bool) -> None:
     assert task.task_id == "17"
+    assert "output_node_code" not in task.model_dump()
     assert task.completed_at is not None
     assert task.error_message == "Execution failed"
     assert task.nodes is not None
@@ -92,6 +108,7 @@ def _assert_task_result(task: TrainingTaskResponse, legacy: bool) -> None:
     assert node.url == _LEGACY_NODE["url"]
 
     if legacy:
+        assert task.outputs is None
         assert task.out_id is None
         assert task.metadata is None
         assert task.error is None
@@ -106,6 +123,10 @@ def _assert_task_result(task: TrainingTaskResponse, legacy: bool) -> None:
     assert task.user_id == "7"
     assert task.workflow_name == "training-argo"
     assert task.execution_mode == "workflow"
+    assert task.outputs is not None
+    assert task.outputs == task.nodes[1].outputs
+    outputs = [item.model_dump(exclude_unset=True) for item in task.outputs]
+    assert outputs == _WORKFLOW_OUTPUTS
     assert task.finished_at == task.completed_at
     assert isinstance(task.error, list)
     assert [error.model_dump() for error in task.error] == _TASK["error"]
@@ -138,6 +159,14 @@ async def test_async_get_task_reads_new_results_and_legacy_responses(
     client.get.assert_awaited_once_with(
         "/studio/tasks/17", response_log_filter=studio_result_log_body
     )
+
+
+@pytest.mark.parametrize("outputs", [None, []], ids=["unavailable", "empty-execution"])
+def test_get_task_distinguishes_missing_and_empty_outputs(outputs: object) -> None:
+    client = StudioClient(api_key="test-key")
+    data = {**_LEGACY_TASK, "outputs": outputs}
+    client.get = Mock(return_value={"success": True, "data": data})
+    assert client.get_task("17").outputs == outputs
 
 
 @pytest.mark.parametrize("method", ["get_job", "stop"])
@@ -305,6 +334,7 @@ async def test_async_get_node_preserves_slashes_and_result_values(empty: bool) -
 
 _DEBUG_INPUT = "studio-input-value-for-test"
 _DEBUG_OUTPUT = "studio-output-value-for-test"
+_DEBUG_WORKFLOW_OUTPUT = "studio-workflow-output-for-test"
 
 
 @pytest.fixture
@@ -334,7 +364,13 @@ def _debug_response(node_detail: bool) -> dict:
     if node_detail:
         data = {"node_code": "007", "node": node}
     else:
-        data = {**_TASK, "nodes": [{**_LEGACY_NODE, **node, "node_code": "007"}]}
+        data = {
+            **_TASK,
+            "outputs": [
+                {"name": "result", "value": _DEBUG_WORKFLOW_OUTPUT, "truncated": False}
+            ],
+            "nodes": [{**_LEGACY_NODE, **node, "node_code": "007"}],
+        }
     return {"success": True, "data": data}
 
 
@@ -350,6 +386,7 @@ def _assert_safe_result_logs(
     debug_log = "\n".join(record.getMessage() for record in logs.records)
     assert _DEBUG_INPUT not in debug_log
     assert _DEBUG_OUTPUT not in debug_log
+    assert _DEBUG_WORKFLOW_OUTPUT not in debug_log
     if not debug_enabled:
         assert "[RESPONSE]" not in debug_log
         return
@@ -384,6 +421,7 @@ def test_sync_studio_debug_logs_hide_material_values(
             node = client.get_node(17, "007").node
         else:
             task = getattr(client, method)("17")
+            assert task.outputs and task.outputs[0].value == _DEBUG_WORKFLOW_OUTPUT
             assert task.nodes is not None
             node = task.nodes[0]
 
@@ -423,6 +461,7 @@ async def test_async_studio_debug_logs_hide_material_values(
             node = (await client.get_node(17, "007")).node
         else:
             task = await getattr(client, method)("17")
+            assert task.outputs and task.outputs[0].value == _DEBUG_WORKFLOW_OUTPUT
             assert task.nodes is not None
             node = task.nodes[0]
 
