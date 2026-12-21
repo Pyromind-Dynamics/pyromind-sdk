@@ -209,6 +209,7 @@ The following tables are a complete index of the public service methods. Request
 | `get_internal_ip()` / `get_internal_ips()` | Get one or more cluster-internal IP addresses. |
 | `wait_for_sandbox_status()` | Wait until a sandbox reaches a target status. |
 | `update()` / `pause()` / `resume()` / `delete()` | Change configuration or manage lifecycle. |
+| `create_snapshot()` / `list_snapshots()` / `get_snapshot()` | Agent only: trigger a snapshot (returns `Suspended`), list tags, or get one tag. |
 | `exec_command()` / `exec_command_stream()` | Run a command once or consume streamed stdout, stderr, and exit chunks. Defaults to the rift data plane; on an unreachable rift it falls back to the middleware exec-stream silently and logs one WARNING. The response/exit chunk carries `channel` and `fallback_reason`. |
 | `read_file()` / `write_file()` / `delete_file()` | Read, upload, or remove files in a sandbox. |
 | `execute_action()` / `execute_batch_actions()` / `get_vnc()` | Async client only: desktop actions and VNC connection information. |
