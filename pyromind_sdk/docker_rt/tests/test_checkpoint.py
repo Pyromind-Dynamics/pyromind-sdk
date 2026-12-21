@@ -1,0 +1,380 @@
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from .helpers import FakeKubeEnv
+
+
+def _agent_env(pod_name: str = "sb-agent") -> FakeKubeEnv:
+    env = FakeKubeEnv(pod_name=pod_name)
+    env.sandbox_type = "agent"
+    env.sandbox_id = pod_name
+    env.sandbox_status = "Running"
+    env._client = MagicMock()
+    env._client.create_snapshot = AsyncMock(
+        return_value=SimpleNamespace(status="Suspended")
+    )
+    env._client.list_snapshots = AsyncMock(
+        return_value=[SimpleNamespace(name="cp-1"), SimpleNamespace(name="cp-2")]
+    )
+    env._client.delete_snapshot = AsyncMock(return_value=True)
+    return env
+
+
+@pytest.fixture(autouse=True)
+def _stub_workspace(monkeypatch):
+    from ..backend import context_staging
+
+    monkeypatch.setattr(
+        context_staging, "list_workspace_images", lambda *args, **kwargs: []
+    )
+
+
+async def _create_and_start_agent(client, monkeypatch, *, name: str, env: FakeKubeEnv):
+    from .. import aio_server as mod
+
+    monkeypatch.setattr(mod, "start_kube_environment", lambda **kw: env)
+
+    resp = await client.post(
+        f"/containers/create?name={name}",
+        json={
+            "Image": "ubuntu:22.04",
+            "Cmd": ["sleep", "2h"],
+            "Labels": {"sandbox-type": "agent"},
+        },
+    )
+    assert resp.status == 201, await resp.text()
+    cid = (await resp.json())["Id"]
+    start = await client.post(f"/containers/{cid}/start")
+    assert start.status == 204, await start.text()
+    return cid
+
+
+@pytest.mark.asyncio
+async def test_ping_and_version_advertise_experimental(aiohttp_client):
+    from ..aio_server import create_aio_app
+
+    app = create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+
+    ping = await client.get("/_ping")
+    assert ping.headers["Docker-Experimental"] == "true"
+
+    version = await client.get("/version")
+    assert version.headers["Docker-Experimental"] == "true"
+    payload = await version.json()
+    assert payload["Components"][0]["Details"]["Experimental"] == "true"
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_create_exit_true_stops_container(
+    aiohttp_client, monkeypatch
+):
+    from .. import aio_server as mod
+    from ..backend.store import ContainerState
+
+    app = mod.create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    env = _agent_env()
+
+    async def resume_after_stop(sandbox_id, **kwargs):
+        env._phase = "Succeeded"
+        return SimpleNamespace(status="Stopped")
+
+    env._client.create_snapshot.side_effect = resume_after_stop
+    cid = await _create_and_start_agent(client, monkeypatch, name="agent-cp1", env=env)
+
+    resp = await client.post(
+        f"/containers/{cid}/checkpoints",
+        json={"CheckpointID": "cp-1", "CheckpointDir": "", "Exit": True},
+    )
+
+    assert resp.status == 201, await resp.text()
+    env._client.create_snapshot.assert_awaited_once_with(
+        "sb-agent", tag_name="cp-1", resume_after=False
+    )
+    record = app["store"].get(cid)
+    assert record.state == ContainerState.EXITED
+    assert record.finished_at is not None
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_create_exit_false_keeps_running(
+    aiohttp_client, monkeypatch
+):
+    from .. import aio_server as mod
+    from ..backend.store import ContainerState
+
+    app = mod.create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    env = _agent_env()
+    cid = await _create_and_start_agent(client, monkeypatch, name="agent-cp2", env=env)
+
+    resp = await client.post(
+        f"/containers/{cid}/checkpoints",
+        json={"CheckpointID": "cp-2", "CheckpointDir": "", "Exit": False},
+    )
+
+    assert resp.status == 201, await resp.text()
+    env._client.create_snapshot.assert_awaited_once_with(
+        "sb-agent", tag_name="cp-2", resume_after=True
+    )
+    record = app["store"].get(cid)
+    assert record.state == ContainerState.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_rejects_non_agent_and_invalid_inputs(
+    aiohttp_client, monkeypatch
+):
+    from .. import aio_server as mod
+
+    app = mod.create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    custom = FakeKubeEnv(pod_name="sb-custom")
+    monkeypatch.setattr(mod, "start_kube_environment", lambda **kw: custom)
+    created = await client.post(
+        "/containers/create?name=custom-cp",
+        json={"Image": "ubuntu:22.04", "Cmd": ["sleep", "2h"]},
+    )
+    custom_cid = (await created.json())["Id"]
+    assert (await client.post(f"/containers/{custom_cid}/start")).status == 204
+
+    assert (
+        await client.post(
+            f"/containers/{custom_cid}/checkpoints",
+            json={"CheckpointID": "cp", "Exit": True},
+        )
+    ).status == 400
+    assert (await client.get(f"/containers/{custom_cid}/checkpoints")).status == 400
+    assert (
+        await client.delete(f"/containers/{custom_cid}/checkpoints/cp")
+    ).status == 400
+    assert (
+        await client.post(f"/containers/{custom_cid}/start?checkpoint=cp")
+    ).status == 400
+
+    env = _agent_env(pod_name="sb-agent-bad")
+    agent_cid = await _create_and_start_agent(
+        client, monkeypatch, name="agent-bad", env=env
+    )
+    assert (
+        await client.post(
+            f"/containers/{agent_cid}/checkpoints",
+            json={"CheckpointID": "cp", "CheckpointDir": "/tmp/ckpt", "Exit": True},
+        )
+    ).status == 400
+    assert (
+        await client.post(
+            f"/containers/{agent_cid}/checkpoints",
+            json={"CheckpointDir": "", "Exit": True},
+        )
+    ).status == 400
+    assert (
+        await client.post(f"/containers/{agent_cid}/start?checkpoint=cp")
+    ).status == 409
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_list_and_delete(aiohttp_client, monkeypatch):
+    from .. import aio_server as mod
+
+    app = mod.create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    env = _agent_env(pod_name="sb-agent-list")
+    cid = await _create_and_start_agent(
+        client, monkeypatch, name="agent-list", env=env
+    )
+
+    listed = await client.get(f"/containers/{cid}/checkpoints")
+    assert listed.status == 200
+    assert await listed.json() == [{"Name": "cp-1"}, {"Name": "cp-2"}]
+    env._client.list_snapshots.assert_awaited_once_with()
+
+    deleted = await client.delete(f"/containers/{cid}/checkpoints/cp-1")
+    assert deleted.status == 204
+    env._client.delete_snapshot.assert_awaited_once_with("cp-1")
+
+    env._client.delete_snapshot.return_value = False
+    missing = await client.delete(f"/containers/{cid}/checkpoints/cp-x")
+    assert missing.status == 404
+
+
+@pytest.mark.asyncio
+async def test_ps_lists_both_types_and_exec_works_for_each(
+    aiohttp_client, monkeypatch
+):
+    from .. import aio_server as mod
+
+    app = mod.create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    custom_env = FakeKubeEnv(pod_name="sb-custom-ps")
+    agent_env = _agent_env(pod_name="sb-agent-ps")
+    envs = [custom_env, agent_env]
+    monkeypatch.setattr(mod, "start_kube_environment", lambda **kw: envs.pop(0))
+
+    custom_create = await client.post(
+        "/containers/create?name=custom-ps",
+        json={"Image": "ubuntu:22.04", "Cmd": ["sleep", "2h"]},
+    )
+    custom_cid = (await custom_create.json())["Id"]
+    agent_create = await client.post(
+        "/containers/create?name=agent-ps",
+        json={
+            "Image": "ubuntu:22.04",
+            "Cmd": ["sleep", "2h"],
+            "Labels": {"sandbox-type": "agent"},
+        },
+    )
+    agent_cid = (await agent_create.json())["Id"]
+    assert (await client.post(f"/containers/{custom_cid}/start")).status == 204
+    assert (await client.post(f"/containers/{agent_cid}/start")).status == 204
+
+    items = await (await client.get("/containers/json")).json()
+    by_name = {item["Names"][0]: item for item in items}
+    assert by_name["/custom-ps"]["Labels"]["sandbox-type"] == "custom"
+    assert by_name["/agent-ps"]["Labels"]["sandbox-type"] == "agent"
+
+    for cid, env in ((custom_cid, custom_env), (agent_cid, agent_env)):
+        created = await client.post(
+            f"/containers/{cid}/exec",
+            json={"Cmd": ["echo", "hi"], "AttachStdout": False},
+        )
+        assert created.status == 200, await created.text()
+        eid = (await created.json())["Id"]
+        started = await client.post(
+            f"/exec/{eid}/start", json={"Detach": True, "Tty": False}
+        )
+        assert started.status == 200, await started.text()
+        for _ in range(100):
+            if getattr(env, "last_execute", None) is not None:
+                break
+            await asyncio.sleep(0.02)
+        assert env.last_execute["action"]["command"] == ["echo", "hi"]
+
+
+@pytest.mark.asyncio
+async def test_start_with_checkpoint_created_and_exited(aiohttp_client, monkeypatch):
+    from .. import aio_server as mod
+    from ..backend.store import ContainerState
+
+    app = mod.create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    env = _agent_env(pod_name="sb-agent-start")
+    captured = {}
+
+    def fake_start_env(**kwargs):
+        captured.update(kwargs)
+        return env
+
+    monkeypatch.setattr(mod, "start_kube_environment", fake_start_env)
+    created = await client.post(
+        "/containers/create?name=agent-start",
+        json={
+            "Image": "ubuntu:22.04",
+            "Cmd": ["sleep", "2h"],
+            "Labels": {"sandbox-type": "agent"},
+        },
+    )
+    cid = (await created.json())["Id"]
+
+    started = await client.post(f"/containers/{cid}/start?checkpoint=cp-1")
+    assert started.status == 204, await started.text()
+    assert captured["snapshot_tag"] == "cp-1"
+    assert captured["sandbox_type"] == "agent"
+
+    # Stop → EXITED with adapter kept, then start --checkpoint resumes from tag.
+    def fake_stop():
+        env.sandbox_status = "Stopped"
+        env._phase = "Succeeded"
+
+    env.stop = fake_stop
+    stopped = await client.post(f"/containers/{cid}/stop")
+    assert stopped.status == 204
+    record = app["store"].get(cid)
+    assert record.state == ContainerState.EXITED
+    record.kube_env = env
+
+    resumed = await client.post(f"/containers/{cid}/start?checkpoint=cp-2")
+    assert resumed.status == 204, await resumed.text()
+    assert env.resumed is True
+    assert env.snapshot_tag == "cp-2"
+
+
+def test_adapter_create_snapshot_start_and_type_resolution():
+    from pyromind_sdk.client.models import (
+        SandboxResponse,
+        SandboxStartType,
+        SandboxType,
+    )
+    from ..backend.pyromind_sdk_env import (
+        PyromindSDK,
+        resolve_docker_rt_sandbox_type,
+    )
+
+    assert resolve_docker_rt_sandbox_type({"sandbox-type": "agent"}) == "agent"
+    assert resolve_docker_rt_sandbox_type({"sandbox-type": "custom"}) == "custom"
+    assert resolve_docker_rt_sandbox_type({}) == "custom"
+    with pytest.raises(ValueError):
+        resolve_docker_rt_sandbox_type({"sandbox-type": "substrate"})
+
+    fake_client = MagicMock()
+    fake_client.create = AsyncMock(
+        return_value=SandboxResponse(
+            id="sb-new",
+            name="from-snap",
+            type=SandboxType.AGENT,
+            status="Pending",
+            image="ubuntu:22.04",
+        )
+    )
+    adapter = asyncio.run(
+        PyromindSDK.create(
+            image="ubuntu:22.04",
+            name="from-snap",
+            sandbox_type="agent",
+            snapshot_tag="cp-1",
+            binds=["/workspace:/data"],
+            client=fake_client,
+        )
+    )
+    request = fake_client.create.call_args.args[0]
+    assert request.sandbox_type is SandboxType.AGENT
+    assert request.start_type is SandboxStartType.SNAPSHOT
+    assert request.snapshot_tag == "cp-1"
+    assert request.volume_mounts is None
+    assert request.port_mappings is None
+    assert adapter.sandbox_id == "sb-new"
+
+
+def test_adapter_resume_passes_snapshot_tag():
+    from ..backend.pyromind_sdk_env import PyromindSDK
+    from pyromind_sdk.client.models import SandboxResponse, SandboxType
+
+    adapter = PyromindSDK.__new__(PyromindSDK)
+    adapter.sandbox_id = "sb-1"
+    adapter.name = "n"
+    adapter.image = "img:1"
+    adapter.logger = MagicMock()
+    adapter.rift_ready = True
+    adapter._rift_client = None
+    adapter._terminal_phase = None
+    adapter.sandbox_type = "agent"
+    fake_client = MagicMock()
+    fake_client.resume = AsyncMock(
+        return_value=SandboxResponse(
+            id="sb-1",
+            name="n",
+            type=SandboxType.AGENT,
+            status="Pending",
+        )
+    )
+    adapter._client = fake_client
+
+    asyncio.run(adapter.resume(snapshot_tag="cp-1"))
+
+    fake_client.resume.assert_awaited_once_with("sb-1", snapshot_tag="cp-1")

@@ -114,6 +114,8 @@ class ContainerRecord:
     cpu_request: str | None = None
     gpu: str | None = None
     gpu_card: str | None = None
+    # 容器 label `sandbox-type` 解析结果（custom / agent）
+    sandbox_type: str | None = None
     # Runtime (set after start)
     kube_env: Any = None
     sandbox_id: str | None = None
@@ -293,6 +295,7 @@ class ContainerStore:
         cpu_request: str | None = None,
         gpu: str | None = None,
         gpu_card: str | None = None,
+        sandbox_type: str | None = None,
     ) -> ContainerRecord:
         cid = _docker_id()
         cname = name or f"docker-rt-{cid[:12]}"
@@ -338,6 +341,7 @@ class ContainerStore:
                 cpu_request=cpu_request,
                 gpu=gpu,
                 gpu_card=gpu_card,
+                sandbox_type=sandbox_type,
             )
             self._containers[cid] = record
             self._names[cname] = cid
@@ -462,6 +466,7 @@ class ContainerStore:
         state: ContainerState | None = None,
         sandbox_id: str | None = None,
         sandbox_status: str | None = None,
+        sandbox_type: str | None = None,
     ) -> ContainerRecord:
         """Re-register a running Pod after daemon restart."""
         async with self._lock:
@@ -478,6 +483,7 @@ class ContainerStore:
                 pod_name=pod_name,
                 sandbox_id=sandbox_id or pod_name,
                 sandbox_status=sandbox_status,
+                sandbox_type=sandbox_type,
                 kube_env=kube_env,
                 started_at=time.time(),
                 port_bindings=dict(port_bindings or {}),

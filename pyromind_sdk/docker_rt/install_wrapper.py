@@ -12,7 +12,7 @@ from pathlib import Path
 WRAPPER_DIR = Path.home() / ".pyromind" / "bin"
 WRAPPER_PATH = WRAPPER_DIR / "docker"
 PATH_LINE = 'export PATH="$HOME/.pyromind/bin:$PATH"'
-WRAPPER_VERSION = "23"
+WRAPPER_VERSION = "24"
 
 
 def _wrapper_version() -> str | None:
@@ -223,6 +223,35 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+if [[ "${{args[0]:-}}" == "checkpoint" ]]; then
+  ckpt_sub=""
+  for arg in "${{args[@]:1}}"; do
+    case "$arg" in
+      -h|--help)
+        exec "$REAL_DOCKER" "${{args[@]}}"
+        ;;
+      -*)
+        continue
+        ;;
+      *)
+        ckpt_sub="$arg"
+        break
+        ;;
+    esac
+  done
+  case "$ckpt_sub" in
+    create|ls|rm)
+      ;;
+    "")
+      printf 'docker-rt: docker checkpoint requires one of: create, ls, rm\n' >&2
+      exit 1
+      ;;
+    *)
+      printf 'docker-rt: docker checkpoint %s is not supported; supported subcommands: create, ls, rm\n' "$ckpt_sub" >&2
+      exit 1
+      ;;
+  esac
+fi
 if [[ "${{args[0]:-}}" == "rm" ]]; then
   rm_opts=()
   rm_targets=()

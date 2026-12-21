@@ -6,6 +6,7 @@ This module provides a client for managing sandboxes via the PyroMind API.
 
 import os
 import time
+from urllib.parse import quote
 import traceback
 import logging
 from typing import (
@@ -475,17 +476,29 @@ class SandboxClient(PyroMindClient):
         
         return SandboxResponse(**data)
     
-    def resume(self, sandbox_id: str) -> SandboxResponse:
+    def resume(
+        self,
+        sandbox_id: str,
+        snapshot_tag: Optional[str] = None,
+    ) -> SandboxResponse:
         """
-        Resume a paused sandbox
-        
+        Resume a paused sandbox.
+
         Args:
             sandbox_id: ID of the sandbox to resume
-            
+            snapshot_tag: AGENT only: restore from this snapshot tag instead of
+                the original template golden snapshot.
+
         Returns:
             SandboxResponse object
         """
-        response = self.post(f"/sandboxes/{sandbox_id}/resume")
+        if snapshot_tag is not None:
+            response = self.post(
+                f"/sandboxes/{sandbox_id}/resume",
+                json_data={"snapshot_tag": snapshot_tag},
+            )
+        else:
+            response = self.post(f"/sandboxes/{sandbox_id}/resume")
         # API returns {success: True, data: {...}} format
         data = self._extract_data(response)
         
@@ -495,28 +508,53 @@ class SandboxClient(PyroMindClient):
         
         return SandboxResponse(**data)
 
-    def create_snapshot(self, sandbox_id: str) -> SandboxResponse:
+    def create_snapshot(
+        self,
+        sandbox_id: str,
+        tag_name: Optional[str] = None,
+        scope: Optional[str] = "atespace",
+        resume_after: bool = True,
+    ) -> SandboxResponse:
         """Trigger a snapshot for an agent sandbox.
-
-        The server answers immediately with status ``Suspended``; the actual
-        suspend → create tag → resume runs in the background and flips the
-        sandbox back to ``Running`` when done (``Failed`` on error).
 
         Args:
             sandbox_id: ID of the agent sandbox.
+            tag_name: Optional tag name; omitted lets the server generate one.
+            scope: Tag scope, ``atespace`` (default) or ``published``.
+            resume_after: Resume the sandbox after the snapshot completes.
+                ``False`` leaves it stopped (used by docker checkpoint create
+                without ``--leave-running``).
 
         Returns:
             SandboxResponse with the current (suspended) status.
         """
-        response = self.post(f"/sandboxes/{sandbox_id}/snapshots", retry=False)
+        payload: Dict[str, Any] = {"resume_after_snapshot": bool(resume_after)}
+        if tag_name is not None and str(tag_name).strip():
+            payload["tag_name"] = str(tag_name).strip()
+        if scope:
+            payload["scope"] = str(scope)
+        response = self.post(
+            f"/sandboxes/{sandbox_id}/snapshots",
+            json_data=payload,
+            retry=False,
+        )
         data = self._extract_data(response)
         if isinstance(data, dict):
             data = self._convert_sandbox_data(data, sandbox_id)
         return SandboxResponse(**data)
 
-    def list_snapshots(self, sandbox_id: str) -> List[SandboxSnapshot]:
-        """List the snapshot tags of an agent sandbox's atespace."""
-        response = self.get(f"/sandboxes/{sandbox_id}/snapshots")
+    def list_snapshots(self, sandbox_id: Optional[str] = None) -> List[SandboxSnapshot]:
+        """List snapshot tags.
+
+        With ``sandbox_id`` queries that sandbox; without it lists all tags of
+        the current user's atespace (``GET /sandboxes/snapshots``).
+        """
+        endpoint = (
+            f"/sandboxes/{sandbox_id}/snapshots"
+            if sandbox_id
+            else "/sandboxes/snapshots"
+        )
+        response = self.get(endpoint)
         data = self._extract_data(response) or {}
         items = data.get("snapshots", []) if isinstance(data, dict) else data
         return [
@@ -527,9 +565,19 @@ class SandboxClient(PyroMindClient):
 
     def get_snapshot(self, sandbox_id: str, tag_name: str) -> SandboxSnapshot:
         """Get one snapshot tag of an agent sandbox."""
-        response = self.get(f"/sandboxes/{sandbox_id}/snapshots/{tag_name}")
+        response = self.get(f"/sandboxes/{sandbox_id}/snapshots/{quote(str(tag_name), safe='')}")
         data = self._extract_data(response) or {}
         return SandboxSnapshot.from_api(data if isinstance(data, dict) else {})
+
+    def delete_snapshot(self, tag_name: str) -> bool:
+        """Delete a snapshot tag (OSS snapshot + volume snapshot)."""
+        name = str(tag_name or "").strip()
+        if not name:
+            raise ValueError("tag_name is required")
+        response = self._request("DELETE", f"/sandboxes/snapshots/{quote(name, safe='')}")
+        if isinstance(response, dict) and "success" in response:
+            return bool(response.get("success"))
+        return True
 
 
     def exec_command(

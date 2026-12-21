@@ -379,6 +379,8 @@ async def start_kube_environment(
     cpu_request: str | None = None,
     gpu: str | None = None,
     gpu_card: str | None = None,
+    sandbox_type: str | None = None,
+    snapshot_tag: str | None = None,
     sandbox_client: AsyncSandboxClient | None = None,
 ) -> Any:
     """Start a sandbox through the k8s-middleware PyromindSDK backend.
@@ -435,6 +437,8 @@ async def start_kube_environment(
         cpu_limit=cpu_limit,
         gpu=gpu,
         gpu_card=gpu_card,
+        sandbox_type=sandbox_type,
+        snapshot_tag=snapshot_tag,
         ready_timeout=ready_timeout,
         client=sandbox_client,
     )

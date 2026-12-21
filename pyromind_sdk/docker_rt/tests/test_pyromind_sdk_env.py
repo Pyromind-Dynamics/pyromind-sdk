@@ -785,7 +785,8 @@ def test_list_item_marks_sandbox_type() -> None:
     )
     item = _to_list_item(record)
 
-    assert item["Labels"]["docker-rt.type"] == "osworld"
+    assert item["Labels"]["sandbox-type"] == "osworld"
+    assert "docker-rt.type" not in item["Labels"]
     assert item["Labels"]["docker-rt.created"] == str(int(record.created))
 
 
@@ -956,12 +957,13 @@ def test_inspect_includes_sandbox_api_fields(monkeypatch: MonkeyPatch) -> None:
     assert insp["uid"] == "u-1"
     assert insp["system_image_path"] == "/sys/img"
     assert insp["screen_size"]["width"] == 1280
-def test_legacy_docker_rt_type_label_filter_still_works() -> None:
-    filters = _parse_filters(json.dumps({"label": ["docker-rt.type=osworld"]}))
+def test_sandbox_type_label_filter_matches_container_type() -> None:
+    filters = _parse_filters(json.dumps({"label": ["sandbox-type=agent"]}))
 
     assert _has_type_filter(filters) is True
-    assert _matches_filters(_record("osworld"), filters) is True
+    assert _matches_filters(_record("agent"), filters) is True
     assert _matches_filters(_record("custom"), filters) is False
+    assert _matches_filters(_record("osworld"), filters) is False
 
 
 def test_standard_filters_match_record() -> None:

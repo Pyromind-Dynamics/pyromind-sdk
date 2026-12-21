@@ -8,7 +8,7 @@
 
 以前 ``client/base.py`` 和 ``client/async_base.py`` 各抄了一份
 ``_mask_sensitive_data``，只认 ``password`` / ``api_key`` 这种**全等**键名：
-``secret_key``、``access_key_id``、``DOCKER_RT_REGISTRY_PASSWORD``、``DB_PASSWORD=x``
+``secret_key``、``access_key_id``、``SERVICE_PASSWORD``、``DB_PASSWORD=x``
 全都漏了。这里按「键名分词」判断，覆盖面才够。
 
 三层防线：

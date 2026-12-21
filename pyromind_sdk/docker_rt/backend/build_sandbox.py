@@ -58,7 +58,6 @@ from pathlib import Path
 from typing import Any, AsyncIterator, NamedTuple
 
 from . import buildkit, context_staging, kaniko, registry_push
-from .registry_push import RegistryConfigError
 
 logger = logging.getLogger("docker_rt.build_sandbox")
 
@@ -1113,14 +1112,9 @@ async def _build_once(
     if context_warning:
         yield {"stream": context_warning}
 
-    try:
-        registry = registry_push.build_registry()
-    except RegistryConfigError:
-        # 构建不再自动推送：前缀解析失败不是构建失败。短 tag 原样保留，
-        # 之后由显式的 `docker push` 决定它落到哪个仓库。
-        registry = ""
-
-    aliases, error = resolve_targets(tags, registry=registry)
+    # 构建 tag 由用户自己填写完整镜像引用（registry/namespace/repo:tag），
+    # docker-rt 不再自动补仓库前缀；推送统一由显式 docker push 完成。
+    aliases, error = resolve_targets(tags, registry="")
     if error:
         yield buildkit.error_event(error)
         return

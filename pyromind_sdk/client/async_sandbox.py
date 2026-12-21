@@ -6,6 +6,7 @@ This module provides an async client for managing sandboxes via the PyroMind API
 
 import asyncio
 import os
+from urllib.parse import quote
 import logging
 from contextlib import asynccontextmanager
 from typing import (
@@ -534,17 +535,29 @@ class AsyncSandboxClient(PyroMindAsyncClient):
 
         return SandboxResponse(**data)
 
-    async def resume(self, sandbox_id: str) -> SandboxResponse:
+    async def resume(
+        self,
+        sandbox_id: str,
+        snapshot_tag: Optional[str] = None,
+    ) -> SandboxResponse:
         """
-        Resume a paused sandbox (async)
+        Resume a paused sandbox (async).
 
         Args:
             sandbox_id: ID of the sandbox to resume
+            snapshot_tag: AGENT only: restore from this snapshot tag instead of
+                the original template golden snapshot.
 
         Returns:
             SandboxResponse object
         """
-        response = await self.post(f"/sandboxes/{sandbox_id}/resume")
+        if snapshot_tag is not None:
+            response = await self.post(
+                f"/sandboxes/{sandbox_id}/resume",
+                json_data={"snapshot_tag": snapshot_tag},
+            )
+        else:
+            response = await self.post(f"/sandboxes/{sandbox_id}/resume")
         data = self._extract_data(response)
 
         if isinstance(data, dict):
@@ -552,24 +565,50 @@ class AsyncSandboxClient(PyroMindAsyncClient):
 
         return SandboxResponse(**data)
 
-    async def create_snapshot(self, sandbox_id: str) -> SandboxResponse:
+    async def create_snapshot(
+        self,
+        sandbox_id: str,
+        tag_name: Optional[str] = None,
+        scope: Optional[str] = "atespace",
+        resume_after: bool = True,
+    ) -> SandboxResponse:
         """Trigger a snapshot for an agent sandbox (async).
 
-        The server answers immediately with status ``Suspended``; the actual
-        suspend → create tag → resume runs in the background and flips the
-        sandbox back to ``Running`` when done (``Failed`` on error).
+        Args:
+            sandbox_id: ID of the agent sandbox.
+            tag_name: Optional tag name; omitted lets the server generate one.
+            scope: Tag scope, ``atespace`` (default) or ``published``.
+            resume_after: Resume the sandbox after the snapshot completes.
+                ``False`` leaves it stopped (docker checkpoint create without
+                ``--leave-running``).
         """
+        payload: Dict[str, Any] = {"resume_after_snapshot": bool(resume_after)}
+        if tag_name is not None and str(tag_name).strip():
+            payload["tag_name"] = str(tag_name).strip()
+        if scope:
+            payload["scope"] = str(scope)
         response = await self.post(
-            f"/sandboxes/{sandbox_id}/snapshots", retry=False
+            f"/sandboxes/{sandbox_id}/snapshots",
+            json_data=payload,
+            retry=False,
         )
         data = self._extract_data(response)
         if isinstance(data, dict):
             data = self._convert_sandbox_data(data, sandbox_id)
         return SandboxResponse(**data)
 
-    async def list_snapshots(self, sandbox_id: str) -> List[SandboxSnapshot]:
-        """List the snapshot tags of an agent sandbox's atespace (async)."""
-        response = await self.get(f"/sandboxes/{sandbox_id}/snapshots")
+    async def list_snapshots(self, sandbox_id: Optional[str] = None) -> List[SandboxSnapshot]:
+        """List snapshot tags (async).
+
+        With ``sandbox_id`` queries that sandbox; without it lists all tags of
+        the current user's atespace (``GET /sandboxes/snapshots``).
+        """
+        endpoint = (
+            f"/sandboxes/{sandbox_id}/snapshots"
+            if sandbox_id
+            else "/sandboxes/snapshots"
+        )
+        response = await self.get(endpoint)
         data = self._extract_data(response) or {}
         items = data.get("snapshots", []) if isinstance(data, dict) else data
         return [
@@ -580,9 +619,23 @@ class AsyncSandboxClient(PyroMindAsyncClient):
 
     async def get_snapshot(self, sandbox_id: str, tag_name: str) -> SandboxSnapshot:
         """Get one snapshot tag of an agent sandbox (async)."""
-        response = await self.get(f"/sandboxes/{sandbox_id}/snapshots/{tag_name}")
+        response = await self.get(
+            f"/sandboxes/{sandbox_id}/snapshots/{quote(str(tag_name), safe='')}"
+        )
         data = self._extract_data(response) or {}
         return SandboxSnapshot.from_api(data if isinstance(data, dict) else {})
+
+    async def delete_snapshot(self, tag_name: str) -> bool:
+        """Delete a snapshot tag (OSS snapshot + volume snapshot, async)."""
+        name = str(tag_name or "").strip()
+        if not name:
+            raise ValueError("tag_name is required")
+        response = await self._request(
+            "DELETE", f"/sandboxes/snapshots/{quote(name, safe='')}"
+        )
+        if isinstance(response, dict) and "success" in response:
+            return bool(response.get("success"))
+        return True
 
     async def execute_action(self, sandbox_id: str, request: ActionRequest) -> ActionResponse:
         """

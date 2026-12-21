@@ -237,7 +237,7 @@ _REGISTRY_ENDPOINTS = {
 #: Token services we send the registry credential to even though they are not
 #: the registry host itself. Everything else must be declared explicitly:
 #: a registry controls the ``WWW-Authenticate`` realm, so following it blindly
-#: hands ``DOCKER_RT_REGISTRY_USERNAME/PASSWORD`` to whatever host it names.
+#: hands the registry credential to whatever host it names.
 _KNOWN_TOKEN_HOSTS = frozenset({"auth.docker.io"})
 
 #: Comma-separated extra token hosts (self-hosted registries with a separate

@@ -56,8 +56,7 @@ def _restore_pyromind_env():
     into the rest of the session. That used to be harmless, but once
     ``registry_push.current_cluster()`` learned to read ``PYROMIND_CLUSTER`` it
     made unrelated tests fail purely on file ordering (a ``us-west-1`` profile
-    needs ``DOCKER_RT_REGISTRY_NAMESPACE``, so the push prefix stopped
-    resolving). Restoring explicitly is order-independent, unlike
+    changed the registry profile the tests saw). Restoring explicitly is order-independent, unlike
     ``monkeypatch.delenv(..., raising=False)``, which records nothing when the
     variable is already absent and therefore never undoes a later direct write.
     """

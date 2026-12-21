@@ -218,8 +218,6 @@ async def test_volumes_networks_api(aiohttp_client: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_build_registers_alias(aiohttp_client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "reg.example.com/rt")
-
     async def fake_build_in_sandbox(**_kwargs: Any):
         yield {"stream": "Building…\n"}
         yield {

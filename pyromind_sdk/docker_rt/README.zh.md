@@ -43,7 +43,8 @@ docker-rt 的目标是让为 Docker 编写的工具无需改动即可运行。�
 | 镜像 | `images`、`inspect`、`pull`、`rmi`、`build` | `pull` / `rmi` 只操作登记记录，见下文。 |
 | 登录 | `login` | `POST /auth` 让 CLI 把凭据写入 `~/.docker/config.json`；`docker push` 从该文件读取。 |
 | 卷 | `volume create`、`ls`、`inspect`、`rm` | 命名卷数据持久化在 workspace 中，Sandbox 删除后仍然保留。 |
-| 端口 | TCP `-p` / `--publish`、`port` | 仅 TCP。 |
+| 端口 | TCP `-p` / `--publish`、`port` | 仅 TCP；agent 沙箱不支持 `-p` / `--publish` / `--publish-all`。 |
+| 快照（agent） | `checkpoint create`、`checkpoint ls`、`checkpoint rm`、`start --checkpoint` | 对齐 Docker checkpoint 语义；仅 agent 沙箱可用，底层映射平台快照接口（见下文「Agent 沙箱与快照」）。 |
 
 ### 部分支持：可用，但语义与 Docker 不同
 
@@ -78,6 +79,7 @@ PyroMind 后端（默认后端）没有 Kubernetes API 端口转发端点，因�
 | `docker logs` | CLI 包装器直接拦截并提示改用 `docker exec`；API 默认返回 501。 |
 | `docker events` | CLI 包装器直接拦截；API 返回 501。 |
 | `docker compose` | CLI 包装器**拦截全部子命令**（含 `up`、`ps`、`build`），提示改用 `docker` 基本命令逐容器管理。 |
+| 不支持的 `docker checkpoint` 子命令 | CLI 包装器只放行 `create` / `ls` / `rm`，其余子命令直接拦截并提示；`--checkpoint-dir` 非空返回 400（快照统一存储在平台 OSS）。 |
 | `docker network` | CLI 包装器**拦截全部子命令**，提示用 `-p` 或 Pod IP 互连。底层 API 仅保留给 docker-py 等直接调用方。 |
 | `docker buildx` | CLI 包装器**拦截全部子命令**（含 `ls` / `create`），提示改用 `docker build`。 |
 | BuildKit | `docker build` 强制 `DOCKER_BUILDKIT=0`，走经典构建器路径。 |
@@ -90,6 +92,18 @@ PyroMind 后端（默认后端）没有 Kubernetes API 端口转发端点，因�
 1. **构建在集群 Sandbox 内执行。** `docker build` 的每一步都使用集群的出网能力。docker-rt 运行在 JupyterLab 中，daemon 与 Sandbox 共享 `/workspace`：context 直接拷贝到该目录，构建结果归档到 `/workspace/docker_images/<image-tag>.tar`。无论是否推送镜像都会写入归档，重复构建覆盖同名归档。
 2. **归档不是可运行的镜像。** 仅生成归档不会让镜像可被 `docker run` 使用——集群运行镜像仍需从镜像仓库拉取。
 3. **`docker compose`、`docker network`、`docker buildx` 不可用。** CLI 包装器会拦截这三个命令的全部子命令；改用 `docker run` / `exec` / `cp`，负载互联使用 `-p` 或 Pod IP。
+
+
+### Agent 沙箱与快照
+
+- 沙箱类型通过容器 label `sandbox-type`（`agent`、`custom` 或 `osworld`）选择，默认 `custom`。
+- 按类型过滤容器：`docker ps --filter label=sandbox-type=agent`（也支持 `custom` / `osworld`）。
+- 非 agent 容器调用 `docker checkpoint *` 或 `docker start --checkpoint` 会返回 400；agent 容器创建时带 `-p`/`--publish`/`--publish-all` 也返回 400。
+- `docker checkpoint create [--leave-running] CONTAINER NAME` 创建快照：默认（`Exit=true`）创建后停止容器（本地置 `EXITED`）；带 `--leave-running`（`Exit=false`）创建后自动恢复并复检 rift 通道。
+- `docker checkpoint ls CONTAINER` 列出当前用户全部快照（可跨容器恢复，可用 `| grep` 过滤）。
+- `docker start --checkpoint NAME CONTAINER` 从指定快照启动：未启动（CREATED）的容器用快照创建沙箱；已停止（EXITED）的容器从快照恢复；容器已在运行时返回 409。
+- `docker checkpoint rm CONTAINER NAME` 删除快照（OSS 快照与卷快照）。
+- 快照相关操作要求 daemon 声明 `Docker-Experimental: true`（`/_ping` 与 `/version` 已开启）。
 
 ## 中国区集群（cn-east-1）使用差异
 
@@ -146,15 +160,15 @@ docker push registry.example.com/team/myapp:dev
 
 只解析明文 `auths`。如果登录凭据由 `credsStore` / `credHelpers`（Docker Desktop 常见）保存，它们不在文件里，docker-rt 读不到。
 
-短标签由 `DOCKER_RT_BUILD_REGISTRY` 或集群配置的前缀补全；完整标签按原样使用。ACR 需要先手动创建仓库——docker-rt 不再预创建。
+镜像 tag 需自行写成完整引用（registry/namespace/repo:tag）；docker-rt 不再自动补仓库前缀，推送由显式 `docker push` 完成。ACR 需要先手动创建仓库——docker-rt 不再预创建。
 
 ### 只构建并保留归档
 
 ```bash
-docker build -t myapp:dev .
+docker build -t registry.example.com/team/myapp:dev .
 ```
 
-产物为 `/workspace/docker_images/myapp_dev.tar`，位于共享 workspace，不会自动下载到本机；可通过 workspace 挂载取回，再用本地 Docker Engine 导入（`docker load` 未由 docker-rt 实现）。
+产物为 `/workspace/docker_images/registry.example.com_team_myapp_dev.tar`，位于共享 workspace，不会自动下载到本机；可通过 workspace 挂载取回，再用本地 Docker Engine 导入（`docker load` 未由 docker-rt 实现）。
 
 ## 故障排查
 
@@ -197,9 +211,7 @@ daemon 的 API **只靠传输层**做访问控制，没有 token、也没有 TLS
 
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
-| `DOCKER_RT_BUILD_REGISTRY` | 集群配置 | 补全短镜像标签时使用的仓库前缀（含命名空间）。 |
 | `DOCKER_RT_BUILD_IMAGE` | 随集群选择 | 临时构建 Sandbox 使用的镜像；必须包含 shell 和 `sleep`（`-debug` 版本）。 |
-| `DOCKER_RT_REGISTRY_NAMESPACE` | 集群配置 | 短标签使用的命名空间。 |
 
 ### 端口
 

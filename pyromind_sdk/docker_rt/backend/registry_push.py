@@ -19,8 +19,7 @@ first.
 Everything is resolved from environment variables at call time (never at import
 time) so the same wheel can be deployed to every cluster with a different env.
 A cluster that is not listed falls back to :data:`GENERIC_PROFILE`, whose
-behaviour is identical to the pre-profile code path: it only honours
-``DOCKER_RT_BUILD_REGISTRY``.
+behaviour is identical to the pre-profile code path.
 """
 
 from __future__ import annotations
@@ -130,34 +129,18 @@ def registry_profile(cluster: str | None = None) -> RegistryProfile:
 
 
 def registry_namespace(profile: RegistryProfile, cluster: str | None = None) -> str:
-    """Namespace inside the registry host."""
-    explicit = _env("DOCKER_RT_REGISTRY_NAMESPACE")
-    if explicit:
-        return explicit.strip("/")
+    """Namespace inside the registry host (from the cluster profile)."""
     return profile.default_namespace.strip("/")
 
 
 def build_registry(cluster: str | None = None) -> str:
-    """Registry prefix short tags are pushed under.
-
-    Explicit ``DOCKER_RT_BUILD_REGISTRY`` always wins (that path is unchanged
-    from before profiles existed). Otherwise the cluster profile supplies
-    ``host + namespace``; a profile with a host but no namespace is a
-    **configuration error**, never a guess.
-    """
-    explicit = _env("DOCKER_RT_BUILD_REGISTRY").rstrip("/")
-    if explicit:
-        return explicit
+    """Registry prefix from the cluster profile (host/namespace)."""
     profile = registry_profile(cluster)
     if not profile.host:
         return ""
     namespace = registry_namespace(profile, cluster)
     if not namespace:
-        raise RegistryConfigError(
-            "DOCKER_RT_REGISTRY_NAMESPACE is required to resolve the push prefix "
-            f"for cluster {current_cluster() or '<unknown>'!r} "
-            f"(host {profile.host!r})"
-        )
+        return ""
     return f"{profile.host.rstrip('/')}/{namespace}"
 
 
@@ -196,7 +179,7 @@ def registry_prefix_error(prefix: str, cluster: str | None = None) -> str | None
     *namespace* — which does not exist — and answers a push with a bare
     ``401 Unauthorized``, **after the whole build**.
 
-    实测（2026-10-09）：用户设 ``DOCKER_RT_BUILD_REGISTRY=pyromind-registry.cn-shanghai.cr.aliyuncs.com``，
+    实测（2026-10-09）：用户设了只有 host 的前缀（`.../pyromind-registry.cn-shanghai.cr.aliyuncs.com`），
     于是推 ``…cn-shanghai.cr.aliyuncs.com/my-console:dev-5``（少了 ``/my-team``）——
     kaniko 跑了 91 秒、构建全成功，最后一行才 401；而同一个 host
     ``docker login`` 是成功的（登录成功说明不了任何关于**仓库路径**的事）。
@@ -218,16 +201,15 @@ def registry_prefix_error(prefix: str, cluster: str | None = None) -> str | None
     if not namespace:
         return None
     return (
-        f"DOCKER_RT_BUILD_REGISTRY={prefix!r} carries no namespace, and cluster "
+        f"image prefix {prefix!r} carries no namespace, and cluster "
         f"{key!r} pushes to ACR — whose paths are <host>/<namespace>/<repo>. "
         "Without the namespace ACR reads the repo name as a namespace, finds "
         "nothing, and rejects the push with a bare '401 Unauthorized' after the "
         "whole build (a successful `docker login` to that host says nothing about "
         "the repo path). "
         "The namespace is entirely yours to choose — put it in the parameter, "
-        f"e.g. DOCKER_RT_BUILD_REGISTRY={host}/<your-namespace> "
-        f"(this cluster's profile default is {namespace!r}; DOCKER_RT_REGISTRY_NAMESPACE "
-        "overrides it when you let the profile supply the prefix). "
+        f"e.g. {host}/<your-namespace>/<repo>:<tag> "
+        f"(this cluster's profile default is {namespace!r}). "
         "Nothing is appended for you. The repository itself must already exist "
         "in ACR: docker-rt never creates repositories."
     )
@@ -237,26 +219,23 @@ def registry_prefix_error(prefix: str, cluster: str | None = None) -> str | None
 # environment typos
 # --------------------------------------------------------------------------
 
-#: Variables this module actually reads. Registry push credentials are **not**
-#: here: they come from the Docker CLI config, so ``DOCKER_RT_REGISTRY_USERNAME``
-#: / ``_PASSWORD`` and every ``DOCKER_RT_ACR_*`` name are no longer read at all.
+#: Variables this module actually reads. Push credentials are **not** here:
+#: they come from the Docker CLI config.
 KNOWN_REGISTRY_ENV = (
     "DOCKER_RT_REGISTRY_CLUSTER",
-    "DOCKER_RT_REGISTRY_NAMESPACE",
     "DOCKER_RT_REGISTRY_AUTH_HOSTS",  # registry_client._AUTH_HOSTS_ENV
 )
 #: Other variables this subsystem reads (not part of the registry group).
 KNOWN_MISC_ENV = (
     "DOCKER_RT_CLUSTER",
     "DOCKER_RT_KUBE_CONTEXT",
-    "DOCKER_RT_BUILD_REGISTRY",
     "DOCKER_RT_BUILD_REGISTRY_INSECURE",
 )
 KNOWN_ENV = KNOWN_REGISTRY_ENV + KNOWN_MISC_ENV
 
 #: 只对这几个前缀做"拼错了"的体检。ACR / ALIBABA_CLOUD 两组已经不再被读取，
 #: 设置它们会被如实报成 "docker-rt never reads it"。
-_TRACKED_ENV_PREFIXES = ("DOCKER_RT_ACR_", "DOCKER_RT_REGISTRY_", "ALIBABA_CLOUD_")
+_TRACKED_ENV_PREFIXES = ("DOCKER_RT_ACR_", "DOCKER_RT_REGISTRY_", "DOCKER_RT_BUILD_REGISTRY", "ALIBABA_CLOUD_")
 
 
 def unknown_env_warnings(environ: Mapping[str, str] | None = None) -> list[str]:

@@ -43,7 +43,8 @@ docker-rt exists so that tools written for Docker keep working unchanged. The on
 | Images | `images`, `inspect`, `pull`, `rmi`, `build` | `pull` and `rmi` only touch registry bookkeeping; see below. |
 | Auth | `login` | `POST /auth` lets the CLI store the credential in `~/.docker/config.json`; `docker push` reads that file. |
 | Volumes | `volume create`, `ls`, `inspect`, `rm` | Named volume data is persisted in the workspace and survives sandbox removal. |
-| Ports | TCP `-p` / `--publish`, `port` | TCP only. |
+| Ports | TCP `-p` / `--publish`, `port` | TCP only; agent sandboxes reject `-p` / `--publish` / `--publish-all`. |
+| Snapshots (agent) | `checkpoint create`, `checkpoint ls`, `checkpoint rm`, `start --checkpoint` | Docker checkpoint semantics backed by platform snapshots; agent sandboxes only (see "Agent sandboxes and checkpoints"). |
 
 ### Partially supported: works, but not with Docker semantics
 
@@ -78,6 +79,7 @@ These are unimplemented. docker-rt never succeeds silently — the CLI wrapper e
 | `docker logs` | The CLI wrapper intercepts it and points at `docker exec`; the API returns 501 on the default backend. |
 | `docker events` | Intercepted by the CLI wrapper; the API returns 501. |
 | `docker compose` | The CLI wrapper **blocks every subcommand** (including `up`, `ps`, `build`); use plain `docker` commands to manage containers one by one. |
+| Unsupported `docker checkpoint` subcommands | The CLI wrapper only allows `create` / `ls` / `rm` and blocks the rest; a non-empty `--checkpoint-dir` returns 400 (snapshots live in platform OSS). |
 | `docker network` | The CLI wrapper **blocks every subcommand**, pointing at `-p` or Pod IPs. The underlying API remains for direct callers such as docker-py. |
 | `docker buildx` | The CLI wrapper **blocks every subcommand** (including `ls` / `create`); it points at `docker build`. |
 | BuildKit | `docker build` forces `DOCKER_BUILDKIT=0` and uses the classic builder path. |
@@ -90,6 +92,18 @@ Also unavailable: UDP publishing, privileged execution, Docker detach-key handli
 1. **Builds run inside a sandbox in the cluster.** Every step of `docker build` uses the cluster's outbound network. docker-rt runs in JupyterLab, so the daemon and the sandbox share `/workspace`: the context is copied straight there and the final result is archived to `/workspace/docker_images/<image-tag>.tar`. The archive is written whether or not the image is pushed; rebuilding the same destination replaces its archive.
 2. **An archive is not a runnable image.** An archive-only build does not make the image available to `docker run` — the cluster still pulls images from a registry.
 3. **`docker compose`, `docker network` and `docker buildx` are not available.** The CLI wrapper blocks every subcommand of these three; use `docker run` / `exec` / `cp`, and connect workloads with `-p` or Pod IPs.
+
+
+### Agent sandboxes and checkpoints
+
+- The sandbox type is selected by container label `sandbox-type` (`agent`, `custom`, or `osworld`); default is `custom`.
+- Filter containers by type with `docker ps --filter label=sandbox-type=agent` (`custom` / `osworld` also work).
+- Non-agent containers calling `docker checkpoint *` or `docker start --checkpoint` return 400; agent containers created with `-p` / `--publish` / `--publish-all` return 400.
+- `docker checkpoint create [--leave-running] CONTAINER NAME` creates a snapshot: by default (`Exit=true`) the container is stopped locally (`EXITED`) afterwards; with `--leave-running` (`Exit=false`) it resumes and re-verifies the rift channel.
+- `docker checkpoint ls CONTAINER` lists all snapshots of the current user (recoverable across containers; pipe through `grep` to filter).
+- `docker start --checkpoint NAME CONTAINER` boots from a snapshot: a CREATED container is created with `snapshot_tag`, an EXITED container resumes from it, and a RUNNING container returns 409.
+- `docker checkpoint rm CONTAINER NAME` deletes the snapshot (OSS + volume snapshot).
+- Snapshot operations require the daemon to advertise `Docker-Experimental: true` (`/_ping` and `/version` do).
 
 ## China region cluster (cn-east-1) differences
 
@@ -146,15 +160,15 @@ Credentials come **only** from the Docker CLI config file — `~/.docker/config.
 
 Only plain `auths` entries are read. Credentials stored by a helper (`credsStore` / `credHelpers`, common on Docker Desktop) are not in the file and are not visible to docker-rt.
 
-Short tags are expanded with `DOCKER_RT_BUILD_REGISTRY` or the cluster's configured registry; a fully qualified tag is used as written. For ACR, create the repository first — docker-rt no longer pre-creates it.
+Image tags must be written as full references (registry/namespace/repo:tag); docker-rt no longer prefixes short tags, and publishing is done by an explicit `docker push`. For ACR, create the repository first — docker-rt no longer pre-creates it.
 
 ### Archive-only builds
 
 ```bash
-docker build -t myapp:dev .
+docker build -t registry.example.com/team/myapp:dev .
 ```
 
-The result is `/workspace/docker_images/myapp_dev.tar`, stored in the shared workspace and not downloaded automatically to your machine. Retrieve it through a workspace mount, then load it with a local Docker Engine (`docker load` is not implemented by docker-rt).
+The result is `/workspace/docker_images/registry.example.com_team_myapp_dev.tar`, stored in the shared workspace and not downloaded automatically to your machine. Retrieve it through a workspace mount, then load it with a local Docker Engine (`docker load` is not implemented by docker-rt).
 
 ## Troubleshooting
 
@@ -197,9 +211,7 @@ The daemon protects its API **only** with the transport. There is no token and n
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `DOCKER_RT_BUILD_REGISTRY` | Cluster profile | Registry prefix (with namespace) used to expand short tags. |
 | `DOCKER_RT_BUILD_IMAGE` | Cluster-specific | Builder sandbox image; must include shell and `sleep` (the `-debug` variant). |
-| `DOCKER_RT_REGISTRY_NAMESPACE` | Cluster profile | Namespace for short tags. |
 
 ### Ports
 

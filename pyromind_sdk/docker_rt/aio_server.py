@@ -89,11 +89,14 @@ from .backend.resources import (  # noqa: E402
     resolve_memory_resources,
 )
 from .backend.pyromind_sdk_env import (  # noqa: E402
+    SANDBOX_TYPE_LABEL,
     PyromindSDK,
     call_environment_method,
     call_maybe_async,
     close_sandbox_client,
     get_sandbox_client,
+    normalize_sandbox_type,
+    resolve_docker_rt_sandbox_type,
 )
 from ..rift.config import load_rift_config  # noqa: E402
 from ..rift.errors import (  # noqa: E402
@@ -1018,7 +1021,7 @@ def _iso(ts: float | None) -> str:
 def _json(data: Any, status: int = 200, headers: dict | None = None) -> web.Response:
     hdrs = {
         "Api-Version": API_VERSION,
-        "Docker-Experimental": "false",
+        "Docker-Experimental": "true",
         "Ostype": "linux",
         "Cache-Control": "no-cache",
         "Content-Type": "application/json",
@@ -1037,7 +1040,7 @@ def _empty(status: int = 204) -> web.Response:
         status=status,
         headers={
             "Api-Version": API_VERSION,
-            "Docker-Experimental": "false",
+            "Docker-Experimental": "true",
             "Ostype": "linux",
         },
     )
@@ -1055,7 +1058,7 @@ async def ping(request: web.Request) -> web.Response:
         text="OK",
         headers={
             "Api-Version": API_VERSION,
-            "Docker-Experimental": "false",
+            "Docker-Experimental": "true",
             "Content-Type": "text/plain",
         },
     )
@@ -1067,7 +1070,7 @@ async def ping_head(request: web.Request) -> web.Response:
         status=200,
         headers={
             "Api-Version": API_VERSION,
-            "Docker-Experimental": "false",
+            "Docker-Experimental": "true",
             "Content-Type": "text/plain",
             "Content-Length": "2",
         },
@@ -1090,6 +1093,7 @@ async def version(_request: web.Request) -> web.Response:
                         "GoVersion": "go1.20",
                         "MinAPIVersion": MIN_API_VERSION,
                         "Os": "linux",
+                        "Experimental": "true",
                     },
                 }
             ],
@@ -1516,7 +1520,7 @@ def _to_list_item(c: Any) -> dict[str, Any]:
     published = getattr(c, "published_ports", None) or {}
     sandbox_id, sandbox_status = _sandbox_identity(c)
     labels: dict[str, Any] = {"com.docker-rt.pod": c.pod_name or ""}
-    labels["docker-rt.type"] = _container_type(c)
+    labels[SANDBOX_TYPE_LABEL] = _container_type(c)
     labels["docker-rt.created"] = str(_created_epoch(c))
     if sandbox_id:
         labels["docker-rt.sandbox-id"] = sandbox_id
@@ -1575,12 +1579,25 @@ def _to_list_item(c: Any) -> dict[str, Any]:
     return result
 
 
-def _container_type(c: Any) -> str:
+def _record_sandbox_type(c: Any) -> str:
+    """Resolve the sandbox type for a record (adapter > record > label)."""
     kube_env = getattr(c, "kube_env", None)
-    sandbox_type = getattr(kube_env, "sandbox_type", None)
-    if sandbox_type:
-        return str(sandbox_type).lower()
-    return "custom"
+    raw = getattr(kube_env, "sandbox_type", None) or getattr(c, "sandbox_type", None)
+    if raw is None or not str(raw).strip():
+        labels = getattr(c, "labels", None) or {}
+        raw = labels.get(SANDBOX_TYPE_LABEL)
+    try:
+        return normalize_sandbox_type(raw)
+    except ValueError:
+        return str(raw or "").strip().lower() or "custom"
+
+
+def _is_agent_record(c: Any) -> bool:
+    return _record_sandbox_type(c) == "agent"
+
+
+def _container_type(c: Any) -> str:
+    return _record_sandbox_type(c)
 
 
 def _parse_filters(filters: str | None) -> dict[str, list[str]]:
@@ -1608,7 +1625,7 @@ def _has_type_filter(filters: dict[str, list[str]]) -> bool:
         if key == "label":
             for item in values:
                 label_key, _, _ = item.partition("=")
-                if label_key in ("docker-rt.type", "type"):
+                if label_key == SANDBOX_TYPE_LABEL:
                     return True
     return False
 
@@ -1624,9 +1641,16 @@ def _matches_filters(c: Any, filters: dict[str, list[str]]) -> bool:
     def type_matches(values: list[str]) -> bool:
         container_type = _container_type(c).lower()
         for value in values:
-            alts = [alt.lower() for alt in value.split("/")]
-            if "all" in alts or container_type in alts:
-                return True
+            for alt in value.split("/"):
+                token = alt.strip().lower()
+                if token == "all":
+                    return True
+                try:
+                    token = normalize_sandbox_type(token)
+                except ValueError:
+                    pass
+                if token == container_type:
+                    return True
         return False
 
     for key, values in filters.items():
@@ -1655,7 +1679,7 @@ def _matches_filters(c: Any, filters: dict[str, list[str]]) -> bool:
                 if not sep:
                     if label_key not in labels:
                         return False
-                elif label_key in ("docker-rt.type", "type"):
+                elif label_key == SANDBOX_TYPE_LABEL:
                     if not type_matches([label_value]):
                         return False
                 elif labels.get(label_key) != label_value:
@@ -2102,6 +2126,12 @@ async def create_container(request: web.Request) -> web.Response:
         pod_timeout = str(cmd[1])
 
     try:
+        sandbox_type = resolve_docker_rt_sandbox_type(labels)
+        if sandbox_type == "agent" and (port_bindings or publish_all_ports):
+            raise ValueError(
+                "agent sandboxes do not support port publishing "
+                "(-p / --publish / --publish-all)"
+            )
         # Validate publish spec early so create fails fast.
         parse_publish_spec(
             port_bindings=port_bindings,
@@ -2167,6 +2197,7 @@ async def create_container(request: web.Request) -> web.Response:
             extra_hosts=extra_hosts,
             gpu=gpu_count,
             gpu_card=gpu_card,
+            sandbox_type=sandbox_type,
         )
     except ValueError as exc:
         return _err(400, format_exception_message(exc))
@@ -2240,7 +2271,17 @@ async def start_container(request: web.Request) -> web.Response:
     record = store.get(cid)
     if record is None:
         return _err(404, f"No such container: {cid}")
-    return await _start_record(request, store, record)
+    checkpoint = request.rel_url.query.get("checkpoint")
+    if checkpoint is not None:
+        checkpoint = checkpoint.strip()
+        if not checkpoint:
+            return _err(400, "checkpoint name is empty")
+        if not _is_agent_record(record):
+            return _err(
+                400,
+                "docker start --checkpoint is only supported for agent sandboxes",
+            )
+    return await _start_record(request, store, record, checkpoint=checkpoint)
 
 
 async def _auto_remove_container(app: Any, record: Any) -> None:
@@ -2395,11 +2436,20 @@ async def _start_record(
     request: web.Request,
     store: ContainerStore,
     record: Any,
+    *,
+    checkpoint: str | None = None,
 ) -> web.Response:
     """启动 sandbox 并等它 Running（create 与 start 共用）。"""
     await _refresh_record_state(record, store)
     async with record.lock:
+        if checkpoint is not None and not _is_agent_record(record):
+            return _err(
+                400,
+                "docker start --checkpoint is only supported for agent sandboxes",
+            )
         if record.state == ContainerState.RUNNING:
+            if checkpoint is not None:
+                return _err(409, f"Container {record.name} is already running")
             kube_env = getattr(record, "kube_env", None)
             if isinstance(kube_env, PyromindSDK) and not getattr(
                 kube_env, "rift_ready", False
@@ -2410,9 +2460,29 @@ async def _start_record(
                 if rift_error is not None:
                     return rift_error
             return _empty(304)
+        if (
+            checkpoint is not None
+            and record.kube_env is None
+            and record.sandbox_id
+            and record.state in {ContainerState.EXITED, ContainerState.DEAD}
+        ):
+            # Daemon restart loses the adapter for a stopped sandbox; rebuild it
+            # so ``docker start --checkpoint`` can resume the existing sandbox.
+            record.kube_env = PyromindSDK.attach_existing(
+                record.sandbox_id,
+                name=record.name,
+                image=record.image,
+                sandbox_type=_record_sandbox_type(record),
+                client=get_sandbox_client(),
+            )
         if record.kube_env is not None and hasattr(record.kube_env, "resume"):
             try:
-                await call_environment_method(record.kube_env, "resume")
+                if checkpoint is not None:
+                    await call_environment_method(
+                        record.kube_env, "resume", snapshot_tag=checkpoint
+                    )
+                else:
+                    await call_environment_method(record.kube_env, "resume")
             except Exception as exc:
                 record.error = format_exception_message(exc)
                 await store.set_state(record, ContainerState.DEAD)
@@ -2540,6 +2610,8 @@ async def _start_record(
                 cpu_request=getattr(record, "cpu_request", None),
                 gpu=getattr(record, "gpu", None),
                 gpu_card=getattr(record, "gpu_card", None),
+                sandbox_type=_record_sandbox_type(record),
+                snapshot_tag=checkpoint,
             )
         except Exception as exc:
             record.error = format_exception_message(exc)
@@ -2765,6 +2837,253 @@ def _spawn_pod_watch(app: web.Application, cid: str) -> None:
     task.add_done_callback(_done)
 
 
+def _parse_checkpoint_exit(body: dict[str, Any]) -> bool:
+    """Parse Docker's CheckpointCreate ``Exit`` flag (default: exit/stop)."""
+    raw = body.get("Exit", body.get("exit", True))
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    text = str(raw).strip().lower()
+    if text in {"0", "false", "no", "off", ""}:
+        return False
+    return True
+
+
+def _checkpoint_client(record: Any) -> Any:
+    env = getattr(record, "kube_env", None)
+    client = getattr(env, "_client", None)
+    if client is not None:
+        return client
+    return get_sandbox_client()
+
+
+async def _wait_checkpoint_transition(
+    record: Any,
+    *,
+    resume_after: bool,
+    timeout: float | None = None,
+) -> str:
+    """Wait until the snapshot transition reaches its final state.
+
+    ``resume_after=True`` → waits for Running (or failed/stopped).
+    ``resume_after=False`` → waits for Stopped (or failed).
+    """
+    ready_timeout = timeout
+    if ready_timeout is None:
+        ready_timeout = float(getattr(record, "ready_timeout", 600) or 600)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, float(ready_timeout))
+    interval = 1.0
+    env = getattr(record, "kube_env", None)
+    while True:
+        phase = "Unknown"
+        if env is not None and hasattr(env, "refresh_phase"):
+            try:
+                phase = await call_environment_method(
+                    env, "refresh_phase", force=True
+                )
+            except TypeError:
+                phase = await call_environment_method(env, "refresh_phase")
+            except Exception:  # noqa: BLE001 - transient poll failure
+                phase = "Unknown"
+        phase = str(phase or "Unknown")
+        if resume_after:
+            if phase == "Running":
+                return "running"
+            if phase in {"Failed", "Succeeded", "NotFound"}:
+                return "failed"
+        else:
+            if phase in {"Succeeded", "NotFound"}:
+                return "stopped"
+            if phase == "Failed":
+                return "failed"
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return "timeout"
+        await asyncio.sleep(min(interval, remaining))
+
+
+async def create_container_checkpoint(request: web.Request) -> web.Response:
+    """POST /containers/{id}/checkpoints — docker checkpoint create."""
+    store: ContainerStore = request.app["store"]
+    cid = request.match_info["id"]
+    record = store.get(cid)
+    if record is None:
+        return _err(404, f"No such container: {cid}")
+    if not _is_agent_record(record):
+        return _err(
+            400,
+            "docker checkpoint is only supported for agent sandboxes",
+        )
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        return _err(400, "invalid checkpoint request body")
+    checkpoint_dir = (
+        body.get("CheckpointDir")
+        or body.get("checkpoint-dir")
+        or body.get("checkpoint_dir")
+        or body.get("dir")
+        or ""
+    )
+    if str(checkpoint_dir).strip():
+        return _err(
+            400,
+            "docker-rt stores snapshots on the platform OSS; a custom "
+            "CheckpointDir is not supported",
+        )
+    checkpoint_id = str(
+        body.get("CheckpointID")
+        or body.get("CheckpointId")
+        or body.get("checkpoint_id")
+        or ""
+    ).strip()
+    if not checkpoint_id:
+        return _err(400, "CheckpointID is required")
+
+    await _refresh_record_state(record, store)
+    async with record.lock:
+        if record.state != ContainerState.RUNNING:
+            return _err(409, f"Container {cid} is not running")
+        exit_flag = _parse_checkpoint_exit(body)
+        resume_after = not exit_flag
+        sandbox_id, _ = _sandbox_identity(record)
+        if not sandbox_id:
+            return _err(500, "sandbox id is missing for this container")
+        client = _checkpoint_client(record)
+        try:
+            await client.create_snapshot(
+                sandbox_id,
+                tag_name=checkpoint_id,
+                resume_after=resume_after,
+            )
+        except Exception as exc:  # noqa: BLE001
+            record.error = format_exception_message(exc)
+            logger.error(
+                "checkpoint create failed id=%s name=%s: %s",
+                cid[:12],
+                checkpoint_id,
+                record.error,
+            )
+            return _err(500, format_exception_message(exc))
+
+        outcome = await _wait_checkpoint_transition(
+            record, resume_after=resume_after
+        )
+        if outcome == "failed" or outcome == "timeout":
+            record.error = (
+                f"snapshot {checkpoint_id!r} "
+                f"{'did not resume' if resume_after else 'did not stop'} "
+                f"({outcome})"
+            )
+            logger.error(
+                "checkpoint transition failed id=%s name=%s outcome=%s",
+                cid[:12],
+                checkpoint_id,
+                outcome,
+            )
+            return _err(500, record.error)
+
+        if resume_after:
+            rift_error = await _ensure_rift_for_record(record)
+            if rift_error is not None:
+                return rift_error
+            record.sandbox_status = "Running"
+            record.error = None
+            await store.set_state(record, ContainerState.RUNNING)
+            return _json({"Id": checkpoint_id}, status=201)
+
+        # Exit=true: sandbox stopped after checkpoint; close data plane locally.
+        await _stop_port_forward(record)
+        env = getattr(record, "kube_env", None)
+        close_rift = getattr(env, "_close_rift", None)
+        if callable(close_rift):
+            try:
+                await call_environment_method(env, "_close_rift")
+            except Exception:  # noqa: BLE001 - best effort
+                logger.debug("close rift failed id=%s", cid[:12], exc_info=True)
+        record.sandbox_status = "Stopped"
+        record.finished_at = time.time()
+        record.exit_code = 0
+        record.error = None
+        await store.set_state(record, ContainerState.EXITED)
+
+    await _release_service(record, request.app)
+    await _emit(request, action="die", record=record)
+    return _json({"Id": checkpoint_id}, status=201)
+
+
+async def list_container_checkpoints(request: web.Request) -> web.Response:
+    """GET /containers/{id}/checkpoints — docker checkpoint ls."""
+    store: ContainerStore = request.app["store"]
+    cid = request.match_info["id"]
+    record = store.get(cid)
+    if record is None:
+        return _err(404, f"No such container: {cid}")
+    if not _is_agent_record(record):
+        return _err(
+            400,
+            "docker checkpoint is only supported for agent sandboxes",
+        )
+    client = _checkpoint_client(record)
+    try:
+        snapshots = await client.list_snapshots()
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "checkpoint list failed id=%s: %s",
+            cid[:12],
+            format_exception_message(exc),
+        )
+        return _err(500, format_exception_message(exc))
+    result: list[dict[str, Any]] = []
+    for item in snapshots or []:
+        if isinstance(item, dict):
+            name = item.get("name") or (item.get("metadata") or {}).get("name")
+        else:
+            name = getattr(item, "name", None)
+        if name:
+            result.append({"Name": str(name)})
+    return _json(result, status=200)
+
+
+async def delete_container_checkpoint(request: web.Request) -> web.Response:
+    """DELETE /containers/{id}/checkpoints/{checkpoint} — docker checkpoint rm."""
+    store: ContainerStore = request.app["store"]
+    cid = request.match_info["id"]
+    record = store.get(cid)
+    if record is None:
+        return _err(404, f"No such container: {cid}")
+    if not _is_agent_record(record):
+        return _err(
+            400,
+            "docker checkpoint is only supported for agent sandboxes",
+        )
+    checkpoint = str(request.match_info.get("checkpoint") or "").strip()
+    if not checkpoint:
+        return _err(400, "checkpoint name is required")
+    client = _checkpoint_client(record)
+    try:
+        deleted = await client.delete_snapshot(checkpoint)
+    except Exception as exc:  # noqa: BLE001
+        status_code = getattr(exc, "status_code", None)
+        message = format_exception_message(exc)
+        if status_code == 404 or "not found" in message.lower():
+            return _err(404, f"No such checkpoint: {checkpoint}")
+        logger.error(
+            "checkpoint delete failed id=%s name=%s: %s",
+            cid[:12],
+            checkpoint,
+            message,
+        )
+        return _err(500, message)
+    if deleted is False:
+        return _err(404, f"No such checkpoint: {checkpoint}")
+    return _empty(204)
+
+
 async def stop_container(request: web.Request) -> web.Response:
     store: ContainerStore = request.app["store"]
     cid = request.match_info["id"]
@@ -2924,6 +3243,7 @@ async def restart_container(request: web.Request) -> web.Response:
                 cpu_request=getattr(record, "cpu_request", None),
                 gpu=getattr(record, "gpu", None),
                 gpu_card=getattr(record, "gpu_card", None),
+                sandbox_type=_record_sandbox_type(record),
             )
         except Exception as exc:
             record.error = format_exception_message(exc)
@@ -3078,7 +3398,7 @@ async def wait_container(request: web.Request) -> web.StreamResponse:
         status=200,
         headers={
             "Api-Version": API_VERSION,
-            "Docker-Experimental": "false",
+            "Docker-Experimental": "true",
             "Ostype": "linux",
             "Cache-Control": "no-cache",
             "Content-Type": "application/json",
@@ -6820,6 +7140,14 @@ def _add_routes(app: web.Application) -> None:
     _add_route(app, "POST", "/containers/{id}/stop", stop_container)
     _add_route(app, "POST", "/containers/{id}/kill", kill_container)
     _add_route(app, "POST", "/containers/{id}/restart", restart_container)
+    _add_route(app, "POST", "/containers/{id}/checkpoints", create_container_checkpoint)
+    _add_route(app, "GET", "/containers/{id}/checkpoints", list_container_checkpoints)
+    _add_route(
+        app,
+        "DELETE",
+        "/containers/{id}/checkpoints/{checkpoint}",
+        delete_container_checkpoint,
+    )
     _add_route(app, "POST", "/containers/{id}/rename", rename_container)
     _add_route(app, "POST", "/containers/{id}/wait", wait_container)
     _add_route(app, "POST", "/containers/{id}/resize", resize_container)
