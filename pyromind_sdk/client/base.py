@@ -269,16 +269,13 @@ class PyroMindClient:
         self.timeout = timeout
 
         # Create session with retry strategy
-        self.session = requests.Session()
         retry_strategy = _RequestRetry(
             total=max_retries,
             backoff_factor=1,
             status_forcelist=RETRY_STATUS_CODES,
             allowed_methods=RETRY_ALLOWED_METHODS
         )
-        adapter = HTTPAdapter(max_retries=retry_strategy)
-        self.session.mount("http://", adapter)
-        self.session.mount("https://", adapter)
+        self.session = self._build_http_session(retry_strategy)
         
         self._tokens = (
             HttpTokenCache(self.base_url, api_key, cluster=self.cluster)
@@ -287,14 +284,23 @@ class PyroMindClient:
         )
 
         # Set default headers
-        self.session.headers.update({
+        default_headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
             SDK_VERSION_HEADER: get_sdk_version(),
             # Same reason as the async client: do not depend on brotli decoding.
             "Accept-Encoding": "gzip, deflate",
             "X-Cluster": self.cluster,
-        })
+        }
+        self.session.headers.update(default_headers)
+
+    @staticmethod
+    def _build_http_session(retry_strategy: Retry) -> requests.Session:
+        session = requests.Session()
+        adapter = HTTPAdapter(max_retries=retry_strategy)
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        return session
     
     def _extract_data(self, response: Dict[str, Any]) -> Any:
         """
@@ -363,7 +369,7 @@ class PyroMindClient:
         except Exception:
             return {"message": response.text}
         return data if isinstance(data, dict) else {}
-    
+
     def _truncate_error_message(self, error_data: Dict[str, Any], max_length: int = 500) -> Dict[str, Any]:
         """Truncate error message to avoid flooding logs"""
         if isinstance(error_data, dict) and isinstance(error_data.get("message"), str):
@@ -587,6 +593,7 @@ class PyroMindClient:
         endpoint: str,
         params: Optional[Dict[str, Any]] = None,
         json_data: Optional[Dict[str, Any]] = None,
+        retry: bool = True,
         **kwargs
     ) -> Dict[str, Any]:
         """入口：保证整次调用（含「服务端返回」那几行日志）都有 trace_id。
@@ -596,12 +603,12 @@ class PyroMindClient:
         """
         if current_trace_id():
             return self._request_inner(
-                method, endpoint, params=params, json_data=json_data, **kwargs
+                method, endpoint, params=params, json_data=json_data, retry=retry, **kwargs
             )
         token = set_trace_id(new_trace_id())
         try:
             return self._request_inner(
-                method, endpoint, params=params, json_data=json_data, **kwargs
+                method, endpoint, params=params, json_data=json_data, retry=retry, **kwargs
             )
         except Exception as exc:
             # 网关层的 5xx（如 istio "no healthy upstream"）**不带 x-trace-id**，
@@ -622,8 +629,8 @@ class PyroMindClient:
         endpoint: str,
         params: Optional[Dict[str, Any]] = None,
         json_data: Optional[Dict[str, Any]] = None,
-        *,
         retry: bool = True,
+        *,
         response_log_filter: Optional[Callable[[Any], Any]] = None,
         **kwargs
     ) -> Dict[str, Any]:
@@ -635,7 +642,8 @@ class PyroMindClient:
             endpoint: API endpoint (relative to base_url)
             params: Query parameters
             json_data: JSON request body
-            retry: Whether to allow transport-level replay.
+            retry: Whether transient transport failures may be retried. This
+                must be False for non-idempotent create-style operations.
             response_log_filter: Optional projection of the response for DEBUG logs.
             **kwargs: Additional arguments to pass to requests
             
@@ -648,7 +656,7 @@ class PyroMindClient:
         self._sync_api_base_url()
         url = self._build_url(endpoint)
         request_context = self._build_request_context(method, url)
-        
+
         # Log request (single line) —— params 里也可能带 access_key / api_key
         safe_json = redact(json_data) if json_data else None
         safe_params = redact(params) if params else None
@@ -735,9 +743,20 @@ class PyroMindClient:
         """Make a GET request"""
         return self._request("GET", endpoint, params=params, **kwargs)
     
-    def post(self, endpoint: str, json_data: Optional[Dict[str, Any]] = None, **kwargs) -> Dict[str, Any]:
-        """Make a POST request"""
-        return self._request("POST", endpoint, json_data=json_data, **kwargs)
+    def post(
+        self,
+        endpoint: str,
+        json_data: Optional[Dict[str, Any]] = None,
+        retry: bool = True,
+        **kwargs
+    ) -> Dict[str, Any]:
+        """Make a POST request.
+
+        Pass ``retry=False`` for non-idempotent create-style operations.
+        """
+        return self._request(
+            "POST", endpoint, json_data=json_data, retry=retry, **kwargs
+        )
     
     def put(self, endpoint: str, json_data: Optional[Dict[str, Any]] = None, **kwargs) -> Dict[str, Any]:
         """Make a PUT request"""
@@ -750,7 +769,7 @@ class PyroMindClient:
     def close(self):
         """Close the session"""
         self.session.close()
-    
+
     def __enter__(self):
         """Context manager entry"""
         return self
