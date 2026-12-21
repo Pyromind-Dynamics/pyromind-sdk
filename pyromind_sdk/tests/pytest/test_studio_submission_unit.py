@@ -192,6 +192,21 @@ def test_submit_dsl_rejects_unsupported_or_lossy_dsl_before_post(studio, source,
             "DUPLICATE_VARIABLE",
             [("first", "source", 1), ("second", "source", 3)],
         ),
+        (
+            'first = OutputNode(id="007")\n\nsecond = OutputNode(id=8)',
+            "DUPLICATE_OUTPUT_NODE",
+            [("7", "first", 1), ("8", "second", 3)],
+        ),
+        (
+            'first = OutputNode(disabled=True)\nsecond = OutputNode(endSlots=[])',
+            "DUPLICATE_OUTPUT_NODE",
+            [("1", "first", 1), ("2", "second", 2)],
+        ),
+        (
+            'a = InputNode(id="007")\nb = InputNode(id="extra", disabled=True)',
+            "DUPLICATE_INPUT_NODE",
+            [("7", "a", 1), ("extra", "b", 2)],
+        ),
     ],
 )
 def test_submit_dsl_reports_both_source_locations_for_conflicts(studio, source, code, locations):
@@ -481,6 +496,136 @@ def test_submit_dsl_treats_success_without_valid_task_id_as_unknown(studio, task
         _call(studio.submit_dsl, _DSL, name="train", out_id=_OUT_ID)
 
     assert caught.value.out_id == _OUT_ID
+
+
+def _output_request(name: str) -> TrainingTaskCreateRequest:
+    slots = [{"id": "e1", "name": name}]
+    return TrainingTaskCreateRequest(
+        name="train",
+        workflow={
+            "nodes": [
+                {"id": "1", "data": {"nodeType": "SleepNode"}},
+                {"id": "2", "data": {"nodeType": "OutputNode", "endSlots": slots}},
+            ],
+            "edges": [
+                {"source": "1", "sourceHandle": "source", "target": "2", "targetHandle": "e1"}
+            ],
+        },
+    )
+
+
+@pytest.mark.parametrize("method", ["create", "create_and_wait"])
+@pytest.mark.parametrize("case", ["missing", "no_edges", "duplicate", "conflict", "outgoing", "local", "top_level"])
+def test_create_rejects_invalid_output_connections_before_post(studio, method, case):
+    post = _stub_post(studio, error=AssertionError("unexpected submission"))
+    request = _output_request("result")
+    nodes, edges = request.workflow["nodes"], request.workflow["edges"]
+    if case == "missing":
+        edges.clear()
+    elif case == "no_edges":
+        del request.workflow["edges"]
+    elif case == "duplicate":
+        edges.append(edges[0].copy())
+    elif case == "conflict":
+        nodes[1]["data"]["endSlots"][0]["sourceHandle"] = "other"
+    elif case == "outgoing":
+        edges.append({"source": "2", "sourceHandle": "result", "target": "1", "targetHandle": "origin"})
+    elif case == "top_level":
+        nodes[0] = {"id": "1", "type": "InputNode", "data": {}}
+    else:
+        nodes[0]["data"]["nodeType"] = "InputNode"
+    with pytest.raises(ValueError, match="endSlots|OutputNode"):
+        _call(getattr(studio, method), request)
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize("binding", ["", ", e2=job.source", ", e1=job.wrong"])
+def test_submit_dsl_reports_output_binding_location_before_post(studio, binding):
+    post = _stub_post(studio, error=AssertionError("unexpected submission"))
+    slots = [{"id": "e1", "name": "result", "sourceHandle": "source"}]
+    code = f'job = SleepNode(id=1)\n\nout = OutputNode(id="end", endSlots={slots!r}{binding})'
+    with pytest.raises(DslSubmissionValidationError) as raised:
+        _call(studio.submit_dsl, code, name="train", out_id=_OUT_ID)
+    (issue,) = raised.value.report.errors
+    assert (issue.node_code, issue.dsl_line, issue.dsl_variable) == ("end", 3, "out")
+    assert (issue.issue_code, issue.field) == ("INVALID_OUTPUT_SLOT", "endSlots")
+    post.assert_not_called()
+
+
+def test_empty_output_is_still_submitted_without_edges(studio):
+    post = _stub_post(studio, body=_SUCCESS)
+    request = TrainingTaskCreateRequest(name="train", workflow={"nodes": [
+        {"id": "1", "data": {"nodeType": "OutputNode", "endSlots": []}},
+    ]})
+    assert _call(studio.create, request).task_id == "12345"
+    post.assert_called_once_with("/studio/tasks", json_data=request.model_dump())
+
+
+def test_create_accepts_64_character_output_name_after_trimming(studio):
+    post = _stub_post(studio, body=_SUCCESS)
+    request = _output_request(" " + "a" * 64 + " ")
+    assert _call(studio.create, request).task_id == "12345"
+    post.assert_called_once_with("/studio/tasks", json_data=request.model_dump())
+
+
+@pytest.mark.parametrize("method", ["create", "create_and_wait"])
+@pytest.mark.parametrize("name", ["a" * 65, "训练结果"])
+def test_create_rejects_invalid_output_names_before_post(studio, method, name):
+    post = _stub_post(studio, error=AssertionError("unexpected submission"))
+    with pytest.raises(ValueError, match=r"endSlots\[0\]\.name"):
+        _call(getattr(studio, method), _output_request(name))
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["create", "create_and_wait"])
+@pytest.mark.parametrize("kind", ["InputNode", "OutputNode"])
+def test_create_counts_disabled_canvas_nodes_before_post(studio, method, kind):
+    post = _stub_post(studio)
+    request = TrainingTaskCreateRequest(name="train", workflow={"nodes": [
+        {"id": "1", "data": {"nodeType": kind}},
+        {"id": "2", "data": {"nodeType": kind, "disabled": True}},
+    ]})
+    with pytest.raises(ValueError, match=f"only one {kind}"):
+        _call(getattr(studio, method), request)
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kind,field,code",
+    [
+        ("InputNode", "primitiveSlots", "INVALID_INPUT_SLOT"),
+        ("OutputNode", "endSlots", "INVALID_OUTPUT_SLOT"),
+    ],
+)
+@pytest.mark.parametrize("slot_id", ["e-1", "槽位_2"])
+def test_invalid_slot_id_blocks_xyflow_and_dsl_before_post(studio, kind, field, code, slot_id):
+    post = _stub_post(studio, error=AssertionError("unexpected submission"))
+    slots = [{"id": slot_id, "name": "model-path"}]
+    node = {"id": "2", "data": {"nodeType": kind, field: slots}}
+    request = TrainingTaskCreateRequest(name="train", workflow={"nodes": [node]})
+    for method in (studio.create, studio.create_and_wait):
+        with pytest.raises(ValueError, match=rf"{field}\[0\]\.id"):
+            _call(method, request)
+
+    source = f'job = SleepNode(id="1")\nn = {kind}(id="2", {field}={slots!r})'
+    with pytest.raises(DslSubmissionValidationError) as raised:
+        _call(studio.submit_dsl, source, name="train")
+    (issue,) = raised.value.report.errors
+    assert (issue.issue_code, issue.field, issue.dsl_line, issue.node_code) == (code, field, 2, "2")
+    assert f"{field}[0].id" in issue.error[0].message
+    post.assert_not_called()
+
+
+def test_submit_dsl_reports_overlong_output_before_post(studio):
+    post = _stub_post(studio)
+    slots = [{"id": "e1", "name": "a" * 65}]
+    source = f'job = SleepNode(id="1")\nout = OutputNode(id="2", endSlots={slots!r}, e1=job.source)'
+    with pytest.raises(DslSubmissionValidationError) as raised:
+        _call(studio.submit_dsl, source, name="train")
+    post.assert_not_called()
+    (issue,) = raised.value.report.errors
+    assert (issue.issue_code, issue.dsl_line) == ("INVALID_OUTPUT_SLOT", 2)
+    assert "64 characters" in issue.error[0].message
 
 
 def test_ordinary_create_retains_its_request_options(studio):

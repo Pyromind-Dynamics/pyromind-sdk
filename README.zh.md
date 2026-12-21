@@ -229,12 +229,17 @@ models = await client.get_models()
 | `export_node_outputs()` | 导出指定工作流节点的输出。 |
 | `wait_for_task_completion()` / `create_and_wait()` | 等待任务完成，或从创建后开始等待。 |
 
-`get_task()` 可读取集群返回的节点结果、`out_id` 和工作流元数据。查询单个节点时传入公开的 `node_code`。异步客户端使用相同方法，通过 `await` 调用。
+`get_task()` 和 `get_job()` 返回工作流输出、节点结果、`out_id` 和工作流元数据。异步客户端使用相同方法，通过 `await` 调用。
+
+工作流的 `OutputNode` 成功后，`task.outputs` 直接返回该节点已保存的输出参数列表，即使其他分支仍在运行或已失败。显式空数组保留为 `[]`。没有输出节点、节点未成功、没有保存输出参数或集群未返回该字段时，`task.outputs` 为 `None`。
 
 任务和节点详情使用与 Kafka 解码结果相同的字段。`input` 和 `outputs` 每项包含 `name`、`value` 和 `truncated`，`error` 数组每项包含 `message` 和 `truncated`。HTTP 接口直接返回 JSON。SDK 仍可读取旧响应中的错误对象和 `size_bytes`。使用 `model_dump(exclude_unset=True)` 可只导出接口实际返回的字段。
 
 ```python
 task = client.studio.get_task(task_id)
+for output in task.outputs or []:
+    print(output.name, output.value, output.truncated)
+
 result = client.studio.get_node(task_id, node_code="Raw/Code")
 for output in result.node.outputs or []:
     print(output.name, output.value)
@@ -260,6 +265,16 @@ create_request = TrainingTaskCreateRequest(
 )
 run_request = WorkflowRunRequest(workflow_name="train", execution_argos=[submission])
 ```
+
+每个工作流最多包含一个 `InputNode` 和一个 `OutputNode`。两者均可省略，已禁用的节点也计入各自的数量限制。输出参数名（`endSlots[].name`）去掉首尾空白后必须唯一，长度为 1–64 个字符，只允许英文字母、数字、下划线和中划线。
+
+提交工作流时，服务端会检查提交用户是否已在 Studio 节点库激活系统节点 `OutputNode`，即使该节点没有连线也需要激活。`InputNode` 和 `PrimitiveNode` 只提供本地值，无需激活。
+
+DSL 直接使用槽位 ID（`primitiveSlots[].id`、`endSlots[].id`）。ID 在节点内须唯一，且符合 ASCII 标识符规则 `^[A-Za-z_][A-Za-z0-9_]*$`。不能使用 Python 关键字以及 `id`、`disabled`、`primitiveSlots`、`endSlots`、`origin`、`__debug__`。将输出槽位 ID 从 `e-1` 改为 `e_1` 时，需同步修改对应的 `targetHandle` 或 DSL 参数。输入槽位则同步修改 `sourceHandle` 或 DSL 属性引用。输出参数名仍可使用 `model-path`。
+
+每个输出槽位必须恰好连接一个可执行上游节点，`OutputNode` 不能有出边。若槽位带有 `sourceNodeId` 或 `sourceHandle`，它们须与连线一致。没有槽位时允许空执行。DSL 导出和提交会同时规范化带前导零的节点 ID 和槽位来源 ID。
+
+同步和异步客户端都会在提交前检查节点数量、槽位 ID、输出参数名和输出连线。校验失败时，`create()` 抛出 `ValueError`，`submit_dsl()` 抛出 `DslSubmissionValidationError`。重复声明的错误码为 `DUPLICATE_INPUT_NODE` 或 `DUPLICATE_OUTPUT_NODE`，报告会标出前两个冲突节点的代码行。输入和输出槽位不合法的错误码分别为 `INVALID_INPUT_SLOT` 和 `INVALID_OUTPUT_SLOT`。
 
 将 Python DSL 源码直接传给 `submit_dsl()`，返回与 `create()` 相同的 `TrainingTaskCreateResponse`。异步客户端使用相同参数，通过 `await` 调用。源码位置仅保留在本次调用的内存中，供提交校验报告使用。
 
@@ -290,7 +305,9 @@ event = decode_workflow_event(record.value)
 
 函数解码 `gzip+base64` 结果字段。工作流和节点的 `error` 解压后是数组，每项包含 `message` 和 `truncated`。历史消息中的错误对象和使用 zlib 与 Base64 编码的 `data.error_msg` 仍可解码。Kafka 的 `input` 和 `outputs` 每项包含 `name`、`value` 和 `truncated`。历史 Kafka 消息带有 `size_bytes` 时，解码会保留该字段。
 
-解码保留 `null` 和 `"[Omit]"`。Kafka 省略整个 `input` 或 `outputs` 字段时，可用 `get_node()` 查询已保存的参数。入库时已裁剪的值仍显示为 `"[Omit]"`。压缩数据格式错误时抛出带字段路径的 `ValueError`。解压总量默认上限为 16 MiB，可通过 `max_decoded_bytes` 调整。
+工作流终态消息超过 512 KiB 时，平台先按压缩后的大小从大到小省略 `data.nodes[]` 中的 `input` 和 `outputs`。仍超限时才省略 `data.outputs`。解码保留 `null` 和 `"[Omit]"`。若 `data.outputs` 为 `"[Omit]"`，可用 `client.studio.get_task(task_id).outputs` 查询已保存的工作流输出。单个节点的参数可用 `get_node()` 查询。入库时已裁剪的值仍显示为 `"[Omit]"`。
+
+压缩数据格式错误时抛出带字段路径的 `ValueError`。解压总量默认上限为 16 MiB，可通过 `max_decoded_bytes` 调整。
 
 ### JupyterLab (`client.jupyter`)
 

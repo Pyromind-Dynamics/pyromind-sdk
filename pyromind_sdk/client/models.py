@@ -1070,6 +1070,9 @@ class TrainingTaskNodeParameter(BaseModel):
     size_bytes: Optional[int] = None
 
 
+_StudioResultParameters = Optional[List[TrainingTaskNodeParameter]]
+
+
 class TrainingTaskNodeResult(BaseModel):
     """Persisted node result shared by task detail and single-node queries."""
 
@@ -1077,8 +1080,8 @@ class TrainingTaskNodeResult(BaseModel):
     status: Optional[str] = None
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
-    input: Optional[List[TrainingTaskNodeParameter]] = None
-    outputs: Optional[List[TrainingTaskNodeParameter]] = None
+    input: _StudioResultParameters = None
+    outputs: _StudioResultParameters = None
     error: Optional[_TrainingTaskResultErrorValue] = None
     feature: Optional[Dict[str, Any]] = None
 
@@ -1295,6 +1298,7 @@ class TrainingTaskResponse(BaseModel):
     status: str  # Using task status from backend
     metrics: Optional[Dict[str, Any]] = None  # Training metrics
     nodes: Optional[List[TrainingTaskNodeInfo]] = None  # List of nodes in this task
+    outputs: _StudioResultParameters = None
     created_at: Optional[Union[str, datetime]] = None
     started_at: Optional[Union[str, datetime]] = None
     completed_at: Optional[Union[str, datetime]] = None

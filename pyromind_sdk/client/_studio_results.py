@@ -23,29 +23,29 @@ def build_task_lookup_params(
     return params
 
 
-def _mask_node_materials(node: Any) -> Any:
-    if not isinstance(node, dict):
-        return node
+def _mask_materials(result: Any) -> Any:
+    if not isinstance(result, dict):
+        return result
     return {
         key: MASK if key in ("input", "outputs") and value is not None else value
-        for key, value in node.items()
+        for key, value in result.items()
     }
 
 
 def studio_result_log_body(response: Any) -> Any:
-    """Copy the Studio result for logging and mask node material fields."""
+    """Mask workflow and node materials on a copy used only for logging."""
     if not isinstance(response, dict):
         return response
     data = response.get("data", response)
     if not isinstance(data, dict):
         return response
 
-    log_data = data.copy()
+    log_data = _mask_materials(data)
     if "node" in data:
-        log_data["node"] = _mask_node_materials(data["node"])
+        log_data["node"] = _mask_materials(data["node"])
     nodes = data.get("nodes")
     if isinstance(nodes, list):
-        log_data["nodes"] = [_mask_node_materials(node) for node in nodes]
+        log_data["nodes"] = [_mask_materials(node) for node in nodes]
     return log_data if data is response else {**response, "data": log_data}
 
 

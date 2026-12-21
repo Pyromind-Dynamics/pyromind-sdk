@@ -5,7 +5,10 @@ from pathlib import Path
 
 import pytest
 
-from pyromind_sdk.client._dsl_submission import prepare_dsl_submission
+from pyromind_sdk.client._dsl_submission import (
+    DslSubmissionValidationError,
+    prepare_dsl_submission,
+)
 from pyromind_sdk.client.workflow.dsl_converter import DslConverter
 
 HERE = Path(__file__).parent
@@ -72,6 +75,43 @@ def test_to_python_normalizes_leading_zero_node_ids():
     assert 'id="01"' not in result
 
 
+@pytest.mark.parametrize("source_id,expected", [("01", "1"), ("000", "0"), ("job-01", "job-01")])
+def test_dsl_roundtrip_keeps_output_slot_source_in_sync(source_id, expected):
+    slot = {"id": "e1", "name": "result", "sourceNodeId": source_id, "sourceHandle": "0"}
+    edge = {"source": source_id, "sourceHandle": 0, "target": "end", "targetHandle": "e1"}
+    workflow = {
+        "nodes": [
+            {"id": source_id, "data": {"nodeType": "Producer", "nodeDefinition": {"output_name": ["source"]}}},
+            {"id": "end", "data": {"nodeType": "OutputNode", "endSlots": [slot]}},
+        ],
+        "edges": [edge],
+    }
+    converter = DslConverter()
+    code = converter.to_python(workflow)
+    restored = converter.from_python(code)
+    assert restored["nodes"][0]["id"] == expected
+    assert restored["edges"] == [{**edge, "source": expected, "sourceHandle": "source"}]
+    assert restored["nodes"][1]["data"]["endSlots"] == [
+        {**slot, "sourceNodeId": expected, "sourceHandle": "source"}
+    ]
+    assert converter.from_python(converter.to_python(restored)) == restored
+    assert prepare_dsl_submission(code, "workflow", None).request.workflow["nodes"] == restored["nodes"]
+    assert slot["sourceNodeId"] == source_id and slot["sourceHandle"] == "0"
+    assert edge["source"] == source_id and edge["sourceHandle"] == 0
+
+
+def test_handwritten_dsl_preserves_raw_ids_until_submission():
+    code = (
+        'job = SleepNode(id="007")\n'
+        'out = OutputNode(id="end", endSlots=[{"id":"e1","name":"result","sourceNodeId":"007"}], e1=job.source)'
+    )
+    parsed = DslConverter().from_python(code)
+    submitted = prepare_dsl_submission(code, "workflow", None).request.workflow
+    for graph, expected in [(parsed, "007"), (submitted, "7")]:
+        assert graph["nodes"][0]["id"] == graph["edges"][0]["source"] == expected
+        assert graph["nodes"][1]["data"]["endSlots"][0]["sourceNodeId"] == expected
+
+
 def test_roundtrip_preserves_node_count():
     with open(TEST_DATA / "sample_workflow.json") as f:
         workflow = json.load(f)
@@ -131,10 +171,11 @@ def test_to_python_rejects_invalid_identifiers(node, field):
 
 
 @pytest.mark.parametrize("field", ["sourceHandle", "targetHandle"])
-def test_to_python_rejects_invalid_edge_handles(field):
+@pytest.mark.parametrize("handle", ["first\r\nsecond", ["invalid"]])
+def test_to_python_rejects_invalid_edge_handles(field, handle):
     nodes = [{"id": 1, "type": "Source"}, {"id": 2, "type": "Target"}]
     edge = {"source": 1, "target": 2, "sourceHandle": "out", "targetHandle": "item"}
-    edge[field] = "first\r\nsecond"
+    edge[field] = handle
     with pytest.raises(ValueError, match="Invalid Python DSL identifier for edge"):
         DslConverter().to_python({"nodes": nodes, "edges": [edge]})
 
@@ -316,3 +357,111 @@ train = ModelTrainSFTNode(
     assert submission.node_sources["train"] == ("train", 37)
     assert legacy["metadata"]["node_line_map"]["train"] == 37
     assert legacy["metadata"]["line_node_map"]["37"] == "train"
+
+
+@pytest.mark.parametrize("input_id,output_id", [("s_1", "e_1"), ("Slot_2", "Slot_2"), ("_x", "slot_e_1")])
+def test_output_slots_survive_xyflow_dsl_submission(input_id, output_id):
+    start = [
+        {"id": input_id, "name": "flag", "primitiveType": "BOOLEAN", "value": False},
+        {"id": "memo", "name": "备注", "primitiveType": "STRING", "value": "中文内容"},
+    ]
+    slots = [
+        {"id": output_id, "name": "result-v_2", "sourceNodeId": "2", "sourceHandle": "source"}
+    ]
+    workflow = {
+        "nodes": [
+            {"id": "1", "data": {"nodeType": "InputNode", "primitiveSlots": start}},
+            {
+                "id": "2",
+                "data": {"nodeType": "SleepNode", "config": {"origin": "stale"}},
+            },
+            {
+                "id": "3",
+                "data": {
+                    "nodeType": "OutputNode",
+                    "nodeDefinition": None,
+                    "endSlots": slots,
+                    "config": {output_id: "stale"},
+                    "disabled": True,
+                },
+            },
+        ],
+        "edges": [
+            {
+                "source": "1",
+                "sourceHandle": input_id,
+                "target": "2",
+                "targetHandle": "origin",
+            },
+            {
+                "source": "2",
+                "sourceHandle": "source",
+                "target": "3",
+                "targetHandle": output_id,
+            },
+        ],
+    }
+    code = DslConverter().to_python(workflow)
+    assert f".{input_id}" in code and f"{output_id}=" in code
+    assert "stale" not in code
+    assert "InputNode(" in code and "OutputNode(" in code
+    restored = prepare_dsl_submission(code, "workflow", None).request.workflow
+    assert restored["nodes"][0]["data"]["nodeType"] == "InputNode"
+    assert restored["nodes"][2]["data"]["nodeType"] == "OutputNode"
+    assert restored["nodes"][0]["data"]["primitiveSlots"] == start
+    assert restored["nodes"][2]["data"]["endSlots"] == slots
+    assert restored["nodes"][2]["data"]["disabled"] is True
+    assert restored["edges"] == workflow["edges"]
+
+
+@pytest.mark.parametrize("kind,field", [("InputNode", "primitiveSlots"), ("OutputNode", "endSlots")])
+@pytest.mark.parametrize(
+    "slot_id",
+    [
+        "e-1", "e.1", "class", "id", "disabled", "endSlots", "primitiveSlots", "origin",
+        "__debug__", "槽位", "s_中文", "é", "ｘ", "a\u200db", "7", "  x", "x\n", "", 7, None,
+    ],
+)
+def test_invalid_slot_id_rejected_in_both_dsl_directions(kind, field, slot_id):
+    slots = [{"id": slot_id, "name": "result"}]
+    data = {"nodeType": kind, field: slots, "disabled": True}
+    node = {"id": "1", "data": data}
+    converter = DslConverter()
+    error = rf"{field}\[0\]\.id"
+    with pytest.raises(ValueError, match=error):
+        converter.to_python({"nodes": [node], "edges": []})
+    with pytest.raises(ValueError, match=error):
+        converter.from_python(f"n = {kind}(id=1, {field}={slots!r}, disabled=True)")
+
+
+def test_top_level_canvas_type_validates_slot_ids_even_with_a_display_label():
+    data = {"label": "My results", "endSlots": [{"id": "id", "name": "result"}]}
+    node = {"id": "1", "type": "OutputNode", "data": data}
+    with pytest.raises(ValueError, match=r"endSlots\[0\]\.id"):
+        DslConverter().to_python({"nodes": [node], "edges": []})
+
+
+def test_output_slot_name_error_points_to_the_dsl_assignment():
+    code = (
+        'job = SleepNode(id="2")\n'
+        'out = OutputNode(id="3", endSlots=[{"id":"e1","name":"结果"}], e1=job.source)'
+    )
+    with pytest.raises(ValueError, match=r"endSlots\[0\].name"):
+        DslConverter().from_python(code)
+    with pytest.raises(DslSubmissionValidationError) as error:
+        prepare_dsl_submission(code, "workflow", "run-1")
+    issue = error.value.report.errors[0]
+    assert (issue.node_code, issue.dsl_variable, issue.dsl_line) == ("3", "out", 2)
+    assert (issue.field, issue.issue_code) == ("endSlots", "INVALID_OUTPUT_SLOT")
+
+
+@pytest.mark.parametrize("kind", ["InputNode", "OutputNode"])
+def test_dsl_rejects_duplicate_canvas_nodes_including_disabled_nodes(kind):
+    with pytest.raises(ValueError, match=f"only one {kind}"):
+        DslConverter().from_python(f"a = {kind}()\nb = {kind}(disabled=True)")
+
+
+def test_empty_output_dsl_roundtrip():
+    converter = DslConverter()
+    workflow = converter.from_python("result = OutputNode(id=3, endSlots=[])")
+    assert converter.from_python(converter.to_python(workflow)) == workflow
