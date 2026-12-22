@@ -185,6 +185,17 @@ def test_restart_pauses_then_resumes():
     client.resume.assert_called_once_with("sb-0123456789ab")
 
 
+def test_restart_resumes_from_remembered_snapshot_tag():
+    adapter, client = _adapter_with_fake_client()
+    adapter.snapshot_tag = "cp-1"
+    client.resume.return_value = MagicMock()
+
+    asyncio.run(adapter.restart())
+
+    client.pause.assert_called_once_with("sb-0123456789ab")
+    client.resume.assert_called_once_with("sb-0123456789ab", snapshot_tag="cp-1")
+
+
 def test_resume_binds_response():
     adapter, client = _adapter_with_fake_client()
     response = MagicMock()
@@ -1100,6 +1111,7 @@ def test_inspect_standard_mode_is_default(
     assert result["Id"] == "local-container-id"
     assert result["Name"] == "/demo"
     assert result["Config"]["Labels"]["docker-rt.sandbox-id"] == "sb-different"
+    assert result["Config"]["Labels"]["sandbox-type"] == "custom"
     assert "id" not in result.keys()
     assert "name" not in result.keys()
 

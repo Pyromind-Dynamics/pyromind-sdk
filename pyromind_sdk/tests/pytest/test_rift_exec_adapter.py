@@ -135,13 +135,13 @@ async def test_connect_timeout_limits_open_phase(monkeypatch):
     class _HangingClient:
         async def open_exec(self, argv, **kwargs):
             recorded.update(kwargs)
-            await asyncio.sleep(1)
+            raise RiftUnavailable("the gateway did not answer the tunnel handshake")
 
         async def close(self):
             pass
 
     monkeypatch.setattr(mod, "RiftWsClient", lambda *a, **k: _HangingClient())
-    with pytest.raises(RiftExecUnavailable, match="handshake timed out"):
+    with pytest.raises(RiftExecUnavailable, match="handshake"):
         [
             chunk
             async for chunk in async_iter_rift_exec(

@@ -41,6 +41,7 @@ from ..rift.exec_stream import (
     RiftExecAuthRejected,
     RiftExecUnavailable,
     async_iter_rift_exec,
+    describe_rift_target_failure,
 )
 
 _DEFAULT_CREATE_TIMEOUT_S = 300
@@ -117,8 +118,11 @@ class AsyncSandboxClient(PyroMindAsyncClient):
             if detail is None:
                 detail = await self.get_sandbox(sandbox_id)
                 self._rift_detail_cache[sandbox_id] = detail
-        except Exception as exc:  # noqa: BLE001 - 回退 middleware 即可
-            return None, f"credential_lookup_failed: {type(exc).__name__}"
+        except Exception as exc:  # noqa: BLE001 - 交回上层统一报错
+            return (
+                None,
+                f"credential_lookup_failed: {type(exc).__name__}: {exc}",
+            )
         if getattr(detail, "rift_enabled", None) is False:
             return None, "legacy_sandbox"
         password = str(getattr(detail, "rift_password", "") or "").strip()
@@ -548,6 +552,8 @@ class AsyncSandboxClient(PyroMindAsyncClient):
             )
         else:
             response = await self.post(f"/sandboxes/{sandbox_id}/resume")
+        # resume 会轮换 per-sandbox 密码：作废缓存，避免下一次 exec 用到旧密码。
+        self._rift_detail_cache.pop(sandbox_id, None)
         data = self._extract_data(response)
 
         if isinstance(data, dict):
@@ -582,6 +588,9 @@ class AsyncSandboxClient(PyroMindAsyncClient):
             json_data=payload,
             retry=False,
         )
+        if resume_after:
+            # 服务端会 suspend→resume 轮换 per-sandbox 密码；先作废缓存兜底。
+            self._rift_detail_cache.pop(sandbox_id, None)
         data = self._extract_data(response)
         if isinstance(data, dict):
             data = self._convert_sandbox_data(data, sandbox_id)
@@ -780,27 +789,40 @@ class AsyncSandboxClient(PyroMindAsyncClient):
         if isinstance(command, str):
             command = command.strip()
         cwd = cwd.strip() if cwd else ""
-        target, reason = await self._rift_exec_target(
-            sandbox_id, await self.fetch_rift_gateway()
-        )
-        if target is None:
-            raise RiftExecUnavailable(reason)
-        cfg, password = target
-        try:
-            async for chunk in async_iter_rift_exec(
-                cfg=cfg,
-                credential=password,
-                sandbox_id=sandbox_id,
-                command=command,
-                cwd=cwd,
-                connect_timeout=timeout,
-                tty=tty,
-            ):
-                yield chunk
-        except RiftExecAuthRejected:
-            # 凭据可能被 resume/edit 轮换：清缓存，由调用方决定是否重试。
-            self._rift_detail_cache.pop(sandbox_id, None)
-            raise
+        for attempt in range(2):
+            yielded = False
+            try:
+                try:
+                    gateway = await self.fetch_rift_gateway()
+                except RuntimeError as exc:
+                    raise RiftExecUnavailable(str(exc)) from exc
+                target, reason = await self._rift_exec_target(
+                    sandbox_id, gateway
+                )
+                if target is None:
+                    raise RiftExecUnavailable(
+                        describe_rift_target_failure(reason)
+                    )
+                cfg, password = target
+                async for chunk in async_iter_rift_exec(
+                    cfg=cfg,
+                    credential=password,
+                    sandbox_id=sandbox_id,
+                    command=command,
+                    cwd=cwd,
+                    connect_timeout=timeout,
+                    tty=tty,
+                ):
+                    yielded = True
+                    yield chunk
+                return
+            except RiftExecAuthRejected:
+                # 凭据可能被 resume/快照轮换：清缓存、重取凭据后重试一次
+                # （鉴权在建连阶段失败，命令尚未执行，重试安全）。
+                self._rift_detail_cache.pop(sandbox_id, None)
+                if attempt == 0 and not yielded:
+                    continue
+                raise
 
     # ===================== File Operations (custom sandbox) =====================
 

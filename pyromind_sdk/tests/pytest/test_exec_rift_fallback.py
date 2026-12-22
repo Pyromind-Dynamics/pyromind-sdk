@@ -214,3 +214,65 @@ async def test_async_auth_rejected_raises_and_cache_cleared(monkeypatch):
             )
         ]
     assert "sb-0123456789ab" not in client._rift_detail_cache
+
+
+def test_auth_rejected_retries_once_with_fresh_credentials(monkeypatch):
+    calls = {"rift": 0, "detail": 0}
+
+    def rift(**kwargs):
+        calls["rift"] += 1
+        if calls["rift"] == 1:
+            raise RiftExecAuthRejected("rotated")
+        yield from _chunks()
+
+    def get_sandbox(sandbox_id):
+        calls["detail"] += 1
+        return SimpleNamespace(
+            id=sandbox_id,
+            rift_enabled=True,
+            rift_password=f"pw-{calls['detail']}",
+        )
+
+    monkeypatch.setattr(sync_mod, "iter_rift_exec", rift)
+    chunks = _collect(_sync_client(get_sandbox=get_sandbox))
+
+    assert [c.type for c in chunks] == ["stdout", "exit"]
+    assert calls == {"rift": 2, "detail": 2}
+
+
+@pytest.mark.asyncio
+async def test_async_auth_rejected_retries_once(monkeypatch):
+    calls = {"rift": 0}
+
+    async def rift(**kwargs):
+        calls["rift"] += 1
+        if calls["rift"] == 1:
+            raise RiftExecAuthRejected("rotated")
+        for chunk in _chunks():
+            yield chunk
+
+    monkeypatch.setattr(async_mod, "async_iter_rift_exec", rift)
+    chunks = [
+        chunk
+        async for chunk in _async_client().exec_command_stream(
+            "sb-0123456789ab", "echo hi"
+        )
+    ]
+
+    assert [c.type for c in chunks] == ["stdout", "exit"]
+    assert calls["rift"] == 2
+
+
+def test_missing_rift_gateway_is_reported_as_exec_unavailable(monkeypatch):
+    def boom():
+        raise RuntimeError("the platform returned no rift_gateway for this cluster")
+
+    def rift(**kwargs):
+        raise AssertionError("no gateway must not call rift")
+        yield  # pragma: no cover
+
+    client = _sync_client()
+    client.fetch_rift_gateway = boom
+    monkeypatch.setattr(sync_mod, "iter_rift_exec", rift)
+    with pytest.raises(RiftExecUnavailable, match="no rift_gateway"):
+        _collect(client)

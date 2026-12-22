@@ -397,7 +397,7 @@ async def start_kube_environment(
         "entrypoint=%s "
         "env=%d memory=%s(req %s) cpu=%s(req %s) gpu=%s/card:%s "
         "bind=%s mount=%s tmpfs=%s ports=%s exposed=%s publish_all=%s "
-        "pull_secrets=%s timeout=%s",
+        "pull_secrets=%s timeout=%s sandbox_type=%s snapshot_tag=%s",
         image,
         container_name or hostname or "-",
         namespace,
@@ -418,6 +418,8 @@ async def start_kube_environment(
         bool(publish_all_ports),
         list(image_pull_secrets or []) or "-",
         pod_timeout,
+        sandbox_type or "-",
+        snapshot_tag or "-",
     )
     return await PyromindSDK.create(
         image=image,

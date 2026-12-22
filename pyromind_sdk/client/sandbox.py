@@ -35,6 +35,7 @@ from ..rift.config import load_rift_config
 from ..rift.exec_stream import (
     RiftExecAuthRejected,
     RiftExecUnavailable,
+    describe_rift_target_failure,
     iter_rift_exec,
 )
 
@@ -87,8 +88,8 @@ class SandboxClient(PyroMindClient):
     ) -> tuple[Optional[tuple[Any, str]], str]:
         """解析 rift 执行目标；返回 ``((cfg, password), "")`` 或 ``(None, reason)``。
 
-        任何拿不到凭据/网关的情况都不报错：exec 默认走 rift，但老沙箱与
-        未配置网关的集群按 legacy 静默回退 middleware。
+        任何拿不到凭据/网关的情况都不报错，由调用方统一转成
+        :class:`RiftExecUnavailable`。
         """
         if not rift_gateway:
             return None, "gateway_not_configured"
@@ -97,8 +98,11 @@ class SandboxClient(PyroMindClient):
             if detail is None:
                 detail = self.get_sandbox(sandbox_id)
                 self._rift_detail_cache[sandbox_id] = detail
-        except Exception as exc:  # noqa: BLE001 - 回退 middleware 即可
-            return None, f"credential_lookup_failed: {type(exc).__name__}"
+        except Exception as exc:  # noqa: BLE001 - 交回上层统一报错
+            return (
+                None,
+                f"credential_lookup_failed: {type(exc).__name__}: {exc}",
+            )
         if getattr(detail, "rift_enabled", None) is False:
             return None, "legacy_sandbox"
         password = str(getattr(detail, "rift_password", "") or "").strip()
@@ -489,6 +493,8 @@ class SandboxClient(PyroMindClient):
             )
         else:
             response = self.post(f"/sandboxes/{sandbox_id}/resume")
+        # resume 会轮换 per-sandbox 密码：作废缓存，避免下一次 exec 用到旧密码。
+        self._rift_detail_cache.pop(sandbox_id, None)
         # API returns {success: True, data: {...}} format
         data = self._extract_data(response)
         
@@ -528,6 +534,9 @@ class SandboxClient(PyroMindClient):
             json_data=payload,
             retry=False,
         )
+        if resume_after:
+            # 服务端会 suspend→resume 轮换 per-sandbox 密码；先作废缓存兜底。
+            self._rift_detail_cache.pop(sandbox_id, None)
         data = self._extract_data(response)
         if isinstance(data, dict):
             data = self._convert_sandbox_data(data, sandbox_id)
@@ -671,26 +680,38 @@ class SandboxClient(PyroMindClient):
         if isinstance(command, str):
             command = command.strip()
         cwd = cwd.strip() if cwd else ""
-        target, reason = self._rift_exec_target(
-            sandbox_id, self.fetch_rift_gateway()
-        )
-        if target is None:
-            raise RiftExecUnavailable(reason)
-        cfg, password = target
-        try:
-            yield from iter_rift_exec(
-                cfg=cfg,
-                credential=password,
-                sandbox_id=sandbox_id,
-                command=command,
-                cwd=cwd,
-                connect_timeout=timeout,
-                tty=tty,
-            )
-        except RiftExecAuthRejected:
-            # 凭据可能被 resume/edit 轮换：清缓存，由调用方决定是否重试。
-            self._rift_detail_cache.pop(sandbox_id, None)
-            raise
+        for attempt in range(2):
+            yielded = False
+            try:
+                try:
+                    gateway = self.fetch_rift_gateway()
+                except RuntimeError as exc:
+                    raise RiftExecUnavailable(str(exc)) from exc
+                target, reason = self._rift_exec_target(sandbox_id, gateway)
+                if target is None:
+                    raise RiftExecUnavailable(
+                        describe_rift_target_failure(reason)
+                    )
+                cfg, password = target
+                for chunk in iter_rift_exec(
+                    cfg=cfg,
+                    credential=password,
+                    sandbox_id=sandbox_id,
+                    command=command,
+                    cwd=cwd,
+                    connect_timeout=timeout,
+                    tty=tty,
+                ):
+                    yielded = True
+                    yield chunk
+                return
+            except RiftExecAuthRejected:
+                # 凭据可能被 resume/快照轮换：清缓存、重取凭据后重试一次
+                # （鉴权在建连阶段失败，命令尚未执行，重试安全）。
+                self._rift_detail_cache.pop(sandbox_id, None)
+                if attempt == 0 and not yielded:
+                    continue
+                raise
 
     # ===================== File Operations (custom sandbox) =====================
 

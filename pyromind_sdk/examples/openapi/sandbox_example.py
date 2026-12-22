@@ -580,7 +580,7 @@ def exec_command_example(
     sandbox_id: str,
     command: Union[str, List[str]] = "ls -la",
     cwd: str = "",
-    timeout: int = 30,
+    timeout: float = 30,
 ):
     """Example: Execute a shell command in a CUSTOM sandbox.
 

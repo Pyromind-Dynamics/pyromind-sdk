@@ -1817,6 +1817,8 @@ def _to_inspect(c: Any, *, pod_ip: str | None = None) -> dict[str, Any]:
     published = getattr(c, "published_ports", None) or {}
     labels = dict(getattr(c, "labels", None) or {})
     labels.setdefault("com.docker-rt.pod", c.pod_name or "")
+    # 与 docker ps 的 Labels 口径一致：未显式打 label 的容器也带上解析出的类型。
+    labels[SANDBOX_TYPE_LABEL] = _container_type(c)
     if sandbox_id:
         labels.setdefault("docker-rt.sandbox-id", sandbox_id)
     hostname = resolve_service_name(labels=labels, container_name=c.name)
@@ -2126,7 +2128,11 @@ async def create_container(request: web.Request) -> web.Response:
         pod_timeout = str(cmd[1])
 
     try:
-        sandbox_type = resolve_docker_rt_sandbox_type(labels)
+        try:
+            sandbox_type = resolve_docker_rt_sandbox_type(labels)
+        except ValueError:
+            # 未知取值（可能是用户自打的同名 label）按 custom 处理，不让创建失败。
+            sandbox_type = "custom"
         if sandbox_type == "agent" and (port_bindings or publish_all_ports):
             raise ValueError(
                 "agent sandboxes do not support port publishing "
@@ -2447,6 +2453,10 @@ async def _start_record(
                 400,
                 "docker start --checkpoint is only supported for agent sandboxes",
             )
+        effective_checkpoint = checkpoint
+        if effective_checkpoint is None and _is_agent_record(record):
+            # 停机式 checkpoint 记录在 record 上：普通 docker start 也优先从它恢复。
+            effective_checkpoint = getattr(record, "snapshot_tag", None)
         if record.state == ContainerState.RUNNING:
             if checkpoint is not None:
                 return _err(409, f"Container {record.name} is already running")
@@ -2461,7 +2471,7 @@ async def _start_record(
                     return rift_error
             return _empty(304)
         if (
-            checkpoint is not None
+            effective_checkpoint is not None
             and record.kube_env is None
             and record.sandbox_id
             and record.state in {ContainerState.EXITED, ContainerState.DEAD}
@@ -2473,13 +2483,14 @@ async def _start_record(
                 name=record.name,
                 image=record.image,
                 sandbox_type=_record_sandbox_type(record),
+                snapshot_tag=effective_checkpoint,
                 client=get_sandbox_client(),
             )
         if record.kube_env is not None and hasattr(record.kube_env, "resume"):
             try:
-                if checkpoint is not None:
+                if effective_checkpoint is not None:
                     await call_environment_method(
-                        record.kube_env, "resume", snapshot_tag=checkpoint
+                        record.kube_env, "resume", snapshot_tag=effective_checkpoint
                     )
                 else:
                     await call_environment_method(record.kube_env, "resume")
@@ -2494,6 +2505,8 @@ async def _start_record(
             record.started_at = time.time()
             record.pod_name = getattr(record.kube_env, "sandbox_id", None)
             record.sandbox_id = getattr(record.kube_env, "sandbox_id", None)
+            if effective_checkpoint is not None:
+                record.snapshot_tag = effective_checkpoint
             record.sandbox_status = getattr(
                 record.kube_env, "sandbox_status", "Running"
             )
@@ -2571,6 +2584,13 @@ async def _start_record(
             labels=getattr(record, "labels", None) or {},
             container_name=record.name,
         )
+        # 快照启动不注入占位命令：只传用户显式给的 Cmd（空则不传），
+        # 否则会被适配层当作与 snapshot_tag 冲突而拒绝。
+        start_command = (
+            list(getattr(record, "cmd", None) or []) or None
+            if effective_checkpoint is not None
+            else _sandbox_command(record)
+        )
         try:
             kube_env = await call_maybe_async(
                 start_kube_environment,
@@ -2594,7 +2614,7 @@ async def _start_record(
                 # 立即退出、被 STS 反复拉起（可写层重置 → docker cp 的文件消失）。
                 # 用长驻占位保住容器语义；要跑命令用 docker exec（前台 run 结束会
                 # 停沙箱，见 attach_container）。
-                command=_sandbox_command(record),
+                command=start_command,
                 entrypoint=getattr(record, "entrypoint", None),
                 tty=bool(getattr(record, "tty", False)),
                 stdin=bool(
@@ -2611,7 +2631,7 @@ async def _start_record(
                 gpu=getattr(record, "gpu", None),
                 gpu_card=getattr(record, "gpu_card", None),
                 sandbox_type=_record_sandbox_type(record),
-                snapshot_tag=checkpoint,
+                snapshot_tag=effective_checkpoint,
             )
         except Exception as exc:
             record.error = format_exception_message(exc)
@@ -2631,6 +2651,8 @@ async def _start_record(
         record.pod_name = kube_env.pod_name
         record.started_at = time.time()
         record.error = None
+        if effective_checkpoint is not None:
+            record.snapshot_tag = effective_checkpoint
         if getattr(kube_env, "is_terminal", False):
             record.exit_code = int(getattr(kube_env, "exit_code", 0) or 0)
             record.finished_at = time.time()
@@ -2838,8 +2860,8 @@ def _spawn_pod_watch(app: web.Application, cid: str) -> None:
 
 
 def _parse_checkpoint_exit(body: dict[str, Any]) -> bool:
-    """Parse Docker's CheckpointCreate ``Exit`` flag (default: exit/stop)."""
-    raw = body.get("Exit", body.get("exit", True))
+    """Parse Docker's CheckpointCreate ``Exit`` flag (default: keep running)."""
+    raw = body.get("Exit", body.get("exit", False))
     if isinstance(raw, bool):
         return raw
     if isinstance(raw, (int, float)):
@@ -2891,7 +2913,9 @@ async def _wait_checkpoint_transition(
         if resume_after:
             if phase == "Running":
                 return "running"
-            if phase in {"Failed", "Succeeded", "NotFound"}:
+            # 快照会先 suspend 沙箱：Succeeded 是 paused/stopped 中间态，
+            # 属于「还在进行中」，要继续等 resume 完成。
+            if phase in {"Failed", "NotFound"}:
                 return "failed"
         else:
             if phase in {"Succeeded", "NotFound"}:
@@ -2953,62 +2977,68 @@ async def create_container_checkpoint(request: web.Request) -> web.Response:
         sandbox_id, _ = _sandbox_identity(record)
         if not sandbox_id:
             return _err(500, "sandbox id is missing for this container")
-        client = _checkpoint_client(record)
-        try:
-            await client.create_snapshot(
-                sandbox_id,
-                tag_name=checkpoint_id,
-                resume_after=resume_after,
-            )
-        except Exception as exc:  # noqa: BLE001
-            record.error = format_exception_message(exc)
-            logger.error(
-                "checkpoint create failed id=%s name=%s: %s",
-                cid[:12],
-                checkpoint_id,
-                record.error,
-            )
-            return _err(500, format_exception_message(exc))
-
-        outcome = await _wait_checkpoint_transition(
-            record, resume_after=resume_after
+    # 网络调用与轮询放到锁外：慢快照不能把同容器的 docker stop/start 一起挂住。
+    client = _checkpoint_client(record)
+    try:
+        await client.create_snapshot(
+            sandbox_id,
+            tag_name=checkpoint_id,
+            resume_after=resume_after,
         )
-        if outcome == "failed" or outcome == "timeout":
-            record.error = (
-                f"snapshot {checkpoint_id!r} "
-                f"{'did not resume' if resume_after else 'did not stop'} "
-                f"({outcome})"
-            )
-            logger.error(
-                "checkpoint transition failed id=%s name=%s outcome=%s",
-                cid[:12],
-                checkpoint_id,
-                outcome,
-            )
-            return _err(500, record.error)
+    except Exception as exc:  # noqa: BLE001
+        record.error = format_exception_message(exc)
+        logger.error(
+            "checkpoint create failed id=%s name=%s: %s",
+            cid[:12],
+            checkpoint_id,
+            record.error,
+        )
+        return _err(500, format_exception_message(exc))
 
-        if resume_after:
-            rift_error = await _ensure_rift_for_record(record)
-            if rift_error is not None:
-                return rift_error
+    outcome = await _wait_checkpoint_transition(
+        record, resume_after=resume_after
+    )
+    if outcome == "failed" or outcome == "timeout":
+        record.error = (
+            f"snapshot {checkpoint_id!r} "
+            f"{'did not resume' if resume_after else 'did not stop'} "
+            f"({outcome})"
+        )
+        logger.error(
+            "checkpoint transition failed id=%s name=%s outcome=%s",
+            cid[:12],
+            checkpoint_id,
+            outcome,
+        )
+        return _err(500, record.error)
+
+    if resume_after:
+        rift_error = await _ensure_rift_for_record(record)
+        if rift_error is not None:
+            return rift_error
+        async with record.lock:
             record.sandbox_status = "Running"
             record.error = None
+            record.snapshot_tag = checkpoint_id
             await store.set_state(record, ContainerState.RUNNING)
-            return _json({"Id": checkpoint_id}, status=201)
+        return _json({"Id": checkpoint_id}, status=201)
 
-        # Exit=true: sandbox stopped after checkpoint; close data plane locally.
-        await _stop_port_forward(record)
-        env = getattr(record, "kube_env", None)
-        close_rift = getattr(env, "_close_rift", None)
-        if callable(close_rift):
-            try:
-                await call_environment_method(env, "_close_rift")
-            except Exception:  # noqa: BLE001 - best effort
-                logger.debug("close rift failed id=%s", cid[:12], exc_info=True)
+    # Exit=true: sandbox stopped after checkpoint; close data plane locally.
+    await _stop_port_forward(record)
+    env = getattr(record, "kube_env", None)
+    close_rift = getattr(env, "_close_rift", None)
+    if callable(close_rift):
+        try:
+            await call_environment_method(env, "_close_rift")
+        except Exception:  # noqa: BLE001 - best effort
+            logger.debug("close rift failed id=%s", cid[:12], exc_info=True)
+    async with record.lock:
         record.sandbox_status = "Stopped"
         record.finished_at = time.time()
         record.exit_code = 0
         record.error = None
+        # 记住刚创建的 checkpoint：之后普通 docker start 优先从它恢复。
+        record.snapshot_tag = checkpoint_id
         await store.set_state(record, ContainerState.EXITED)
 
     await _release_service(record, request.app)
@@ -3028,9 +3058,12 @@ async def list_container_checkpoints(request: web.Request) -> web.Response:
             400,
             "docker checkpoint is only supported for agent sandboxes",
         )
+    sandbox_id, _ = _sandbox_identity(record)
+    if not sandbox_id:
+        return _err(500, "sandbox id is missing for this container")
     client = _checkpoint_client(record)
     try:
-        snapshots = await client.list_snapshots()
+        snapshots = await client.list_snapshots(sandbox_id)
     except Exception as exc:  # noqa: BLE001
         logger.error(
             "checkpoint list failed id=%s: %s",

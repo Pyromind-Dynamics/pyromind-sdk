@@ -32,6 +32,7 @@ def test_sandbox_status_has_suspended():
 
 def test_sync_create_snapshot_returns_suspended():
     client = SandboxClient.__new__(SandboxClient)
+    client._rift_detail_cache = {}
 
     def fake_post(endpoint, **kwargs):
         assert endpoint == "/sandboxes/sb-1/snapshots"
@@ -81,6 +82,7 @@ def test_sync_list_and_get_snapshots():
 @pytest.mark.asyncio
 async def test_async_snapshot_methods():
     client = AsyncSandboxClient.__new__(AsyncSandboxClient)
+    client._rift_detail_cache = {}
 
     async def fake_post(endpoint, **kwargs):
         assert endpoint == "/sandboxes/sb-1/snapshots"
@@ -173,6 +175,7 @@ def test_sync_create_snapshot_sends_tag_scope_and_resume_after():
 
 def test_sync_resume_with_snapshot_tag_and_user_scope_list_and_delete():
     client = SandboxClient.__new__(SandboxClient)
+    client._rift_detail_cache = {"sb-1": object()}
     calls = []
 
     def fake_post(endpoint, **kwargs):
@@ -200,6 +203,7 @@ def test_sync_resume_with_snapshot_tag_and_user_scope_list_and_delete():
 
     resumed = client.resume("sb-1", snapshot_tag="cp-1")
     assert resumed.status == "Pending"
+    assert "sb-1" not in client._rift_detail_cache
     assert calls[0][0] == "POST"
     assert calls[0][1] == "/sandboxes/sb-1/resume"
     assert calls[0][2]["json_data"] == {"snapshot_tag": "cp-1"}
@@ -215,6 +219,7 @@ def test_sync_resume_with_snapshot_tag_and_user_scope_list_and_delete():
 @pytest.mark.asyncio
 async def test_async_snapshot_payload_resume_and_delete():
     client = AsyncSandboxClient.__new__(AsyncSandboxClient)
+    client._rift_detail_cache = {}
     calls = []
 
     async def fake_post(endpoint, **kwargs):

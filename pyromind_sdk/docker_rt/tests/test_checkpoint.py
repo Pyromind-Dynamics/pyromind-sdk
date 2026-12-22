@@ -193,7 +193,7 @@ async def test_checkpoint_list_and_delete(aiohttp_client, monkeypatch):
     listed = await client.get(f"/containers/{cid}/checkpoints")
     assert listed.status == 200
     assert await listed.json() == [{"Name": "cp-1"}, {"Name": "cp-2"}]
-    env._client.list_snapshots.assert_awaited_once_with()
+    env._client.list_snapshots.assert_awaited_once_with("sb-agent-list")
 
     deleted = await client.delete(f"/containers/{cid}/checkpoints/cp-1")
     assert deleted.status == 204
@@ -332,13 +332,23 @@ def test_adapter_create_snapshot_start_and_type_resolution():
             image="ubuntu:22.04",
         )
     )
+    with pytest.raises(ValueError, match="-v/--volume"):
+        asyncio.run(
+            PyromindSDK.create(
+                image="ubuntu:22.04",
+                name="from-snap",
+                sandbox_type="agent",
+                snapshot_tag="cp-1",
+                binds=["/workspace:/data"],
+                client=fake_client,
+            )
+        )
     adapter = asyncio.run(
         PyromindSDK.create(
             image="ubuntu:22.04",
             name="from-snap",
             sandbox_type="agent",
             snapshot_tag="cp-1",
-            binds=["/workspace:/data"],
             client=fake_client,
         )
     )
@@ -378,3 +388,89 @@ def test_adapter_resume_passes_snapshot_tag():
     asyncio.run(adapter.resume(snapshot_tag="cp-1"))
 
     fake_client.resume.assert_awaited_once_with("sb-1", snapshot_tag="cp-1")
+
+
+@pytest.mark.asyncio
+async def test_wait_transition_treats_succeeded_as_intermediate_when_resuming():
+    from .. import aio_server as mod
+
+    phases = iter(["Succeeded", "Running"])
+
+    def refresh_phase(*, force=False):
+        return next(phases)
+
+    record = SimpleNamespace(
+        kube_env=SimpleNamespace(refresh_phase=refresh_phase),
+        ready_timeout=5,
+    )
+    assert await mod._wait_checkpoint_transition(record, resume_after=True) == "running"
+
+
+def test_parse_checkpoint_exit_defaults_to_keep_running():
+    from ..aio_server import _parse_checkpoint_exit
+
+    assert _parse_checkpoint_exit({}) is False
+    assert _parse_checkpoint_exit({"Exit": True}) is True
+
+
+@pytest.mark.asyncio
+async def test_exit_checkpoint_is_remembered_for_plain_start(
+    aiohttp_client, monkeypatch
+):
+    from .. import aio_server as mod
+    from ..backend.store import ContainerState
+
+    app = mod.create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    env = _agent_env(pod_name="sb-agent-remember")
+
+    async def stop_after_snapshot(sandbox_id, **kwargs):
+        env._phase = "Succeeded"
+        env.sandbox_status = "Stopped"
+        return SimpleNamespace(status="Stopped")
+
+    env._client.create_snapshot.side_effect = stop_after_snapshot
+    cid = await _create_and_start_agent(
+        client, monkeypatch, name="agent-remember", env=env
+    )
+
+    resp = await client.post(
+        f"/containers/{cid}/checkpoints",
+        json={"CheckpointID": "cp-1", "Exit": True},
+    )
+    assert resp.status == 201, await resp.text()
+    record = app["store"].get(cid)
+    assert record.state == ContainerState.EXITED
+    assert record.snapshot_tag == "cp-1"
+
+    started = await client.post(f"/containers/{cid}/start")
+    assert started.status == 204, await started.text()
+    assert env.snapshot_tag == "cp-1"
+
+
+@pytest.mark.asyncio
+async def test_unknown_sandbox_type_label_falls_back_to_custom(
+    aiohttp_client, monkeypatch
+):
+    from .. import aio_server as mod
+
+    app = mod.create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    env = FakeKubeEnv(pod_name="sb-weird")
+    monkeypatch.setattr(mod, "start_kube_environment", lambda **kw: env)
+
+    created = await client.post(
+        "/containers/create?name=weird-type",
+        json={
+            "Image": "ubuntu:22.04",
+            "Cmd": ["sleep", "2h"],
+            "Labels": {"sandbox-type": "whatever"},
+        },
+    )
+    assert created.status == 201, await created.text()
+    cid = (await created.json())["Id"]
+    started = await client.post(f"/containers/{cid}/start")
+    assert started.status == 204, await started.text()
+    items = await (await client.get("/containers/json")).json()
+    item = next(i for i in items if i["Id"] == cid)
+    assert item["Labels"]["sandbox-type"] == "custom"

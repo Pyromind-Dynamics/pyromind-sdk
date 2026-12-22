@@ -224,21 +224,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 if [[ "${{args[0]:-}}" == "checkpoint" ]]; then
-  ckpt_sub=""
-  for arg in "${{args[@]:1}}"; do
-    case "$arg" in
-      -h|--help)
-        exec "$REAL_DOCKER" "${{args[@]}}"
-        ;;
-      -*)
-        continue
-        ;;
-      *)
-        ckpt_sub="$arg"
-        break
-        ;;
-    esac
-  done
+  # 只把 args[1] 当子命令：带取值的 flag（如 --checkpoint-dir /path）不能把取值
+  # 误当成子命令；args[1] 以 - 开头说明参数形态交给真实 CLI/daemon 校验。
+  ckpt_sub="${{args[1]:-}}"
+  if [[ "$ckpt_sub" == -* ]]; then
+    exec "$REAL_DOCKER" "${{args[@]}}"
+  fi
   case "$ckpt_sub" in
     create|ls|rm)
       ;;

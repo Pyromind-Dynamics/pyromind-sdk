@@ -904,3 +904,15 @@ def test_wrapper_allows_only_supported_checkpoint_subcommands(
     assert res.returncode == 1
     assert "requires one of: create, ls, rm" in res.stderr
     assert not log.exists()
+
+    # 选项带独立取值（不是子命令）：原样交给真实 docker CLI。
+    res = run(
+        "checkpoint",
+        "--checkpoint-dir",
+        "/var/lib/docker/checkpoints",
+        "create",
+        "c",
+        "cp-1",
+    )
+    assert res.returncode == 0, res.stderr
+    assert log.exists()

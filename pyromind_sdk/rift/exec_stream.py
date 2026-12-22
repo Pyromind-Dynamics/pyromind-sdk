@@ -40,6 +40,27 @@ _OPEN_TIMEOUT_S = 15.0
 
 _SYNC_QUEUE_SIZE = 64
 
+#: _rift_exec_target 的内部 reason 标记 → 可读说明。
+_RIFT_TARGET_REASON_TEXT = {
+    "gateway_not_configured": "rift-gateway is not configured for this cluster",
+    "legacy_sandbox": "this is a legacy sandbox without rift enabled",
+    "no_rift_credential": "this sandbox has no rift credential",
+}
+
+
+def describe_rift_target_failure(reason: str) -> str:
+    """把 _rift_exec_target 的内部 reason 翻译成可读的失败消息。"""
+    text = str(reason or "").strip()
+    detail = _RIFT_TARGET_REASON_TEXT.get(text)
+    if detail:
+        return f"cannot route this exec through rift-gateway: {detail} ({text})"
+    if text.startswith("credential_lookup_failed"):
+        return (
+            "cannot route this exec through rift-gateway: "
+            f"failed to look up the sandbox rift credential ({text})"
+        )
+    return f"cannot route this exec through rift-gateway: {text or 'unknown reason'}"
+
 
 class RiftExecUnavailable(RuntimeError):
     """exec 请求尚未发出就失败；调用方可以安全回退 middleware。"""
@@ -86,15 +107,12 @@ async def async_iter_rift_exec(
     client = RiftWsClient(cfg, credential, sandbox_id)
     try:
         try:
-            session = await asyncio.wait_for(
-                client.open_exec(
-                    argv,
-                    cwd=cwd or "",
-                    tty=bool(tty),
-                    stdin=False,
-                    handshake_timeout=open_timeout,
-                ),
-                timeout=open_timeout,
+            session = await client.open_exec(
+                argv,
+                cwd=cwd or "",
+                tty=bool(tty),
+                stdin=False,
+                handshake_timeout=open_timeout,
             )
         except asyncio.TimeoutError as exc:
             raise RiftExecUnavailable("rift gateway handshake timed out") from exc

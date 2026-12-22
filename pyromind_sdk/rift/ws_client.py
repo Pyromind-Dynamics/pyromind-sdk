@@ -37,6 +37,8 @@ _STREAM_CHUNK = 256 * 1024
 
 #: CF/higress 会按空闲回收长连接：每 20s 补一个控制帧（与 console 同口径）。
 _KEEPALIVE_S = 20.0
+#: 连续这么多次 ping 没收到任何回帧，判定链路半死并主动关闭连接。
+_MAX_MISSED_PONGS = 2
 #: 握手 + 首帧应答的上限；网关侧 wsAuthTimeout 是 5s。
 _HANDSHAKE_TIMEOUT_S = 10.0
 
@@ -124,6 +126,8 @@ class RiftWsExecSession:
         self._keepalive: Optional[asyncio.Task[Any]] = None
         self._owned_session = owned_session
         self._closed = False
+        self._pong_event = asyncio.Event()
+        self._keepalive_error: Optional[BaseException] = None
 
     async def write_stdin(self, data: bytes) -> None:
         if data:
@@ -150,9 +154,35 @@ class RiftWsExecSession:
             self._closed = True
 
     async def _keepalive_loop(self) -> None:
+        misses = 0
         while not self._closed:
             await asyncio.sleep(self._keepalive_s)
+            if self._closed:
+                return
+            self._pong_event.clear()
             await self.ping()
+            if self._closed:
+                return
+            try:
+                await asyncio.wait_for(
+                    self._pong_event.wait(), timeout=self._keepalive_s
+                )
+                misses = 0
+            except asyncio.TimeoutError:
+                misses += 1
+                if misses < _MAX_MISSED_PONGS:
+                    continue
+                # 连续多次 ping 无任何回帧：链路已半死，主动关闭让 frames() 立刻
+                # 报错，调用方不会永久阻塞在等待输出上。
+                self._keepalive_error = RiftUnavailable(
+                    "rift ws tunnel stopped answering keepalive pings"
+                )
+                self._closed = True
+                try:
+                    await self._ws.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                return
 
     def _start_keepalive(self) -> None:
         if self._keepalive_s > 0 and self._keepalive is None:
@@ -163,6 +193,8 @@ class RiftWsExecSession:
         self._start_keepalive()
         try:
             async for msg in self._ws:
+                # 任何回帧都说明链路还活着（尤其包括 ping 的 pong）。
+                self._pong_event.set()
                 if msg.type == aiohttp.WSMsgType.BINARY:
                     data = bytes(msg.data)
                     if not data:
@@ -204,6 +236,8 @@ class RiftWsExecSession:
             # aiohttp 的 async for 遇到 CLOSE/CLOSING/CLOSED 直接
             # StopAsyncIteration，循环体看不到关闭帧；走到这里说明没收到
             # exit 帧，用 close_code 兜底，别让 exec 静默“成功”。
+            if self._keepalive_error is not None:
+                raise self._keepalive_error
             raise _close_error(
                 int(getattr(self._ws, "close_code", 0) or 0),
                 getattr(self._ws, "close_reason", ""),

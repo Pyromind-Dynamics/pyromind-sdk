@@ -19,8 +19,9 @@ from pyromind_sdk.rift.config import RiftConfig, load_rift_config
 from pyromind_sdk.rift.errors import (
     RiftMisconfigured,
     RiftUnauthenticated,
+    RiftUnavailable,
 )
-from pyromind_sdk.rift.ws_client import RiftWsClient
+from pyromind_sdk.rift.ws_client import RiftWsClient, RiftWsExecSession
 
 _PASSWORD = "pw-1"
 
@@ -268,6 +269,37 @@ def test_a_reconnect_does_not_cut_a_live_exec_session() -> None:
                     exit_code = frame.exit.code
             assert stdout == b"out:hi"
             assert exit_code == 7
+
+    asyncio.run(main())
+
+
+class _SilentWs:
+    def __init__(self) -> None:
+        self._closed = asyncio.Event()
+        self.sent: list[str] = []
+
+    async def send_str(self, data: str) -> None:
+        self.sent.append(data)
+
+    async def close(self) -> None:
+        self._closed.set()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        await self._closed.wait()
+        raise StopAsyncIteration
+
+
+def test_exec_session_keepalive_fails_when_pings_go_unanswered() -> None:
+    async def main() -> None:
+        ws = _SilentWs()
+        session = RiftWsExecSession(ws, keepalive_s=0.01)
+        with pytest.raises(RiftUnavailable, match="keepalive"):
+            async for _frame in session.frames():
+                pass
+        assert ws.sent, "keepalive must have sent pings"
 
     asyncio.run(main())
 

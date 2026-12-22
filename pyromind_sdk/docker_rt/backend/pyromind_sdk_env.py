@@ -413,6 +413,7 @@ class PyromindSDK:
         name: str | None = None,
         image: str | None = None,
         sandbox_type: Any = None,
+        snapshot_tag: str | None = None,
         resources: ResourceConfig | None = None,
         status: str | None = None,
         configuration: Any | None = None,
@@ -436,6 +437,7 @@ class PyromindSDK:
         obj.name = name
         obj.image = image or ""
         obj.sandbox_type = normalize_sandbox_type(sandbox_type, default="custom")
+        obj.snapshot_tag = snapshot_tag
         obj.namespace = None
         obj.env = {}
         obj.working_dir = "/"
@@ -629,6 +631,22 @@ class PyromindSDK:
             raise ValueError("image is required for agent sandboxes")
         if sandbox_type is SandboxType.AGENT and snapshot_tag:
             # 快照启动：Agent 模板/配置以 tag 为准，不能与 command/env/mount 混用。
+            rejected = [
+                flag
+                for flag, value in (
+                    ("-e/--env", env),
+                    ("command", command),
+                    ("--entrypoint", entrypoint),
+                    ("-v/--volume", binds or mounts),
+                    ("-p/--publish", port_bindings or exposed_ports or publish_all_ports),
+                )
+                if value
+            ]
+            if rejected:
+                raise ValueError(
+                    "agent snapshot start cannot be combined with "
+                    + ", ".join(rejected)
+                )
             request = SandboxRequest(
                 sandbox_type=sandbox_type,
                 start_type=SandboxStartType.SNAPSHOT,
@@ -1420,6 +1438,9 @@ class PyromindSDK:
         # let _start_record re-fetch credentials via connect_rift.
         await self._close_rift()
         self.rift_ready = False
+        if snapshot_tag is None:
+            # 从快照创建的实例默认沿用创建时的 tag，避免 docker restart 回落模板 golden。
+            snapshot_tag = getattr(self, "snapshot_tag", None)
         if snapshot_tag is not None:
             response = await self._client.resume(
                 self.sandbox_id, snapshot_tag=snapshot_tag
