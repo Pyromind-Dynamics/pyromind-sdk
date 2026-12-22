@@ -466,7 +466,7 @@ async def exec_swebench_command_example(
     sandbox_id: str,
     command: Union[str, List[str]] = "uname -a",
     cwd: str = "",
-    timeout: int = 30,
+    timeout: float = 30,
 ):
     """Example: Execute a shell command in a SWE-bench sandbox (async).
 
@@ -475,7 +475,7 @@ async def exec_swebench_command_example(
         command: Shell command to execute.  Either a ``str``
             (e.g. ``"uname -a"``) or a ``List[str]`` argv array.
         cwd: Working directory inside the container.
-        timeout: Execution timeout in seconds (max 600).
+        timeout: Connection/handshake timeout in seconds; the command itself has no timeout.
     """
     client = PyroMindAsyncAPIClient()
 

@@ -267,14 +267,24 @@ class RiftWsClient:
         return f"{_ws_host(self.cfg)}{path}?sandbox_id={self.sandbox_id}"
 
     async def _open_ws(
-        self, path: str, *, dedicated: bool = False
+        self,
+        path: str,
+        *,
+        dedicated: bool = False,
+        handshake_timeout: Optional[float] = None,
     ) -> tuple[aiohttp.ClientWebSocketResponse, Optional[aiohttp.ClientSession]]:
         """拨一条 WS，返回 ``(ws, 需要调用方关闭的 session)``。
 
         ``dedicated=True`` 给 exec/cp 这种长连接单独开一个 ClientSession：
         健康检查重连会关掉共享 session，若 exec 也挂在上面，一次 ping 抖动就会
         把用户正在用的终端掐断（2026-11-23 实测到的 exec -it 退出异常）。
+        ``handshake_timeout`` 覆盖建连与首帧应答的等待上限。
         """
+        timeout = (
+            _HANDSHAKE_TIMEOUT_S
+            if handshake_timeout is None
+            else float(handshake_timeout)
+        )
         session = self._new_session() if dedicated else await self._http()
         owned = session if dedicated else None
         try:
@@ -287,7 +297,7 @@ class RiftWsClient:
                         ssl=self._ssl,
                         headers=_trace_headers(),
                     ),
-                    timeout=_HANDSHAKE_TIMEOUT_S,
+                    timeout=timeout,
                 )
             except aiohttp.WSServerHandshakeError as exc:
                 if exc.status == 404:
@@ -313,7 +323,7 @@ class RiftWsClient:
             )
             try:
                 first = await asyncio.wait_for(
-                    ws.receive(), timeout=_HANDSHAKE_TIMEOUT_S
+                    ws.receive(), timeout=timeout
                 )
             except asyncio.TimeoutError as exc:
                 await ws.close()
@@ -425,8 +435,13 @@ class RiftWsClient:
         rows: int = 0,
         cols: int = 0,
         stdin: bool = True,
+        handshake_timeout: Optional[float] = None,
     ) -> RiftWsExecSession:
-        ws, owned = await self._open_ws("/v1/exec", dedicated=True)
+        ws, owned = await self._open_ws(
+            "/v1/exec",
+            dedicated=True,
+            handshake_timeout=handshake_timeout,
+        )
         try:
             await ws.send_str(
                 json.dumps(

@@ -44,6 +44,11 @@ from pyromind_sdk.client.models import (
 )
 from .archive import validate_tar_file, validate_tar_members
 from pyromind_sdk.common.utils import api_base_url_for_cluster
+from pyromind_sdk.exec_stream import (
+    async_fetch_exec_stream_token,
+    build_exec_stream_websocket_url,
+    iter_exec_stream_async,
+)
 from ...log_redaction import redact_text
 from .portforward import parse_publish_spec
 from ...rift.config import load_rift_config
@@ -846,15 +851,44 @@ class PyromindSDK:
         cwd: str,
         timeout: int | None,
     ) -> AsyncIterator[SandboxExecStreamChunk]:
-        """middleware exec-stream 通道（docker-rt 已知 rift 不可达时的回退）。"""
-        async for chunk in self._client.exec_command_stream(
-            self.sandbox_id,
-            argv,
+        """middleware exec-stream 通道（docker-rt 已知 rift 不可达时的回退）。
+
+        直接调用 middleware exec-stream 传输，不经过 SandboxClient.exec_command_stream
+        （后者已只允许 rift）。
+        """
+        exchange_base = getattr(self._client, "exchange_base_url", None)
+        if not isinstance(exchange_base, str) or not exchange_base:
+            exchange_base = self._client.base_url
+
+        async def _exchange() -> tuple[str, str]:
+            token, api_base_url, _ = await async_fetch_exec_stream_token(
+                exchange_base,
+                self.sandbox_id,
+                self._client.api_key,
+                self._client.cluster,
+            )
+            return token, api_base_url
+
+        token, api_base_url = await _exchange()
+        url = build_exec_stream_websocket_url(api_base_url, self.sandbox_id)
+
+        async def _refresh_token() -> str:
+            refreshed, _, _ = await async_fetch_exec_stream_token(
+                exchange_base,
+                self.sandbox_id,
+                self._client.api_key,
+                self._client.cluster,
+            )
+            return refreshed
+
+        async for chunk in iter_exec_stream_async(
+            url=url,
+            token=token,
+            command=argv,
             cwd=cwd or self.working_dir,
             timeout=timeout,
             tty=tty,
-            # 明确告诉客户端不要再尝试 rift：这一跳本来就是回退。
-            use_rift=False,
+            refresh_token=_refresh_token,
         ):
             yield chunk
 

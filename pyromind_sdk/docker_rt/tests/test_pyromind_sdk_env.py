@@ -1519,7 +1519,7 @@ def test_assembly_transport_failure_retries_once(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_legacy_sandbox_exec_stream_uses_middleware_ws():
+async def test_legacy_sandbox_exec_stream_uses_middleware_ws(monkeypatch):
     """老沙箱（rift_enabled=False）exec 回退 middleware exec-stream WS。"""
     from types import SimpleNamespace
 
@@ -1528,45 +1528,49 @@ async def test_legacy_sandbox_exec_stream_uses_middleware_ws():
     adapter.rift_ready = False
     seen = {}
 
-    async def fake_stream(
-        sandbox_id, command, cwd="", timeout=None, tty=False, **kwargs
-    ):
+    async def fake_fetch(base_url, sandbox_id, api_key, cluster):
+        seen["sandbox_id"] = sandbox_id
+        seen["base_url"] = base_url
+        return "tok", "https://pre-api.pyromind.ai/api/v1", ""
+
+    async def fake_iter(**kwargs):
         seen.update(
-            sandbox_id=sandbox_id,
-            command=command,
-            cwd=cwd,
-            tty=tty,
-            use_rift=kwargs.get("use_rift"),
+            command=kwargs.get("command"),
+            cwd=kwargs.get("cwd"),
+            tty=kwargs.get("tty"),
         )
         yield SimpleNamespace(type="stdout", data=b"ok\n")
         yield SimpleNamespace(type="exit", data="", returncode=0)
 
-    client.exec_command_stream = fake_stream
+    monkeypatch.setattr(env_mod, "async_fetch_exec_stream_token", fake_fetch)
+    monkeypatch.setattr(env_mod, "iter_exec_stream_async", fake_iter)
 
     chunks = [c async for c in adapter.iter_exec_stream(["echo", "hi"], cwd="/w")]
     assert [c.type for c in chunks] == ["stdout", "exit"]
     assert seen["sandbox_id"] == "sb-0123456789ab"
+    assert seen["base_url"] == "https://pre-api.pyromind.ai/api/v1"
     assert seen["command"] == ["echo", "hi"]
     assert seen["cwd"] == "/w"
-    assert seen["use_rift"] is False
 
 
 @pytest.mark.asyncio
-async def test_legacy_sandbox_execute_collects_platform_output():
+async def test_legacy_sandbox_execute_collects_platform_output(monkeypatch):
     from types import SimpleNamespace
 
     adapter, client = _adapter_with_fake_client()
     adapter.rift_enabled = False
     adapter.rift_ready = False
 
-    async def fake_stream(
-        sandbox_id, command, cwd="", timeout=None, tty=False, **kwargs
-    ):
+    async def fake_fetch(base_url, sandbox_id, api_key, cluster):
+        return "tok", "https://pre-api.pyromind.ai/api/v1", ""
+
+    async def fake_iter(**kwargs):
         yield SimpleNamespace(type="stdout", data=b"hi\n")
         yield SimpleNamespace(type="stderr", data=b"warn\n")
         yield SimpleNamespace(type="exit", data="", returncode=3)
 
-    client.exec_command_stream = fake_stream
+    monkeypatch.setattr(env_mod, "async_fetch_exec_stream_token", fake_fetch)
+    monkeypatch.setattr(env_mod, "iter_exec_stream_async", fake_iter)
 
     result = await adapter.execute({"command": "echo hi"})
     assert result["returncode"] == 3
@@ -1786,30 +1790,34 @@ async def test_legacy_put_archive_rejects_escaping_members():
 
 
 @pytest.mark.asyncio
-async def test_rift_not_ready_exec_falls_back_to_middleware(caplog):
+async def test_rift_not_ready_exec_falls_back_to_middleware(caplog, monkeypatch):
     """rift 未就绪：exec 静默回退 middleware，只留一行 WARNING。"""
     adapter, client = _adapter_with_fake_client()
     adapter.rift_enabled = True
     adapter.rift_ready = False
     calls = []
 
-    async def fake_stream(sandbox_id, command, cwd="", timeout=None, tty=False, **kw):
-        calls.append(kw.get("use_rift"))
+    async def fake_fetch(base_url, sandbox_id, api_key, cluster):
+        return "tok", "https://pre-api.pyromind.ai/api/v1", ""
+
+    async def fake_iter(**kwargs):
+        calls.append(True)
         yield SimpleNamespace(type="stdout", data=b"ok\n")
         yield SimpleNamespace(type="exit", data="", returncode=0)
 
-    client.exec_command_stream = fake_stream
+    monkeypatch.setattr(env_mod, "async_fetch_exec_stream_token", fake_fetch)
+    monkeypatch.setattr(env_mod, "iter_exec_stream_async", fake_iter)
 
     with caplog.at_level(logging.WARNING, logger="docker_rt.test"):
         chunks = [c async for c in adapter.iter_exec_stream(["echo", "hi"])]
 
     assert [c.type for c in chunks] == ["stdout", "exit"]
-    assert calls == [False]
+    assert calls == [True]
     assert any("rift_not_ready" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.asyncio
-async def test_rift_open_failure_falls_back_to_middleware(caplog):
+async def test_rift_open_failure_falls_back_to_middleware(caplog, monkeypatch):
     """open 阶段失败（命令一定没跑）时回退 middleware，并记录原因。"""
     from pyromind_sdk.rift.errors import RiftUnavailable
 
@@ -1821,11 +1829,15 @@ async def test_rift_open_failure_falls_back_to_middleware(caplog):
     )
     seen = {"middleware": 0}
 
-    async def fake_stream(sandbox_id, command, cwd="", timeout=None, tty=False, **kw):
+    async def fake_fetch(base_url, sandbox_id, api_key, cluster):
+        return "tok", "https://pre-api.pyromind.ai/api/v1", ""
+
+    async def fake_iter(**kwargs):
         seen["middleware"] += 1
         yield SimpleNamespace(type="exit", data="", returncode=0)
 
-    client.exec_command_stream = fake_stream
+    monkeypatch.setattr(env_mod, "async_fetch_exec_stream_token", fake_fetch)
+    monkeypatch.setattr(env_mod, "iter_exec_stream_async", fake_iter)
 
     with caplog.at_level(logging.WARNING, logger="docker_rt.test"):
         chunks = [c async for c in adapter.iter_exec_stream(["echo", "hi"])]
@@ -1836,7 +1848,7 @@ async def test_rift_open_failure_falls_back_to_middleware(caplog):
 
 
 @pytest.mark.asyncio
-async def test_rift_stream_failure_after_open_does_not_fall_back():
+async def test_rift_stream_failure_after_open_does_not_fall_back(monkeypatch):
     """open 之后断流只报错：命令可能已经跑过，绝不回退重跑。"""
     from pyromind_sdk.rift.errors import RiftUnavailable
 
@@ -1856,11 +1868,15 @@ async def test_rift_stream_failure_after_open_does_not_fall_back():
         open_exec=AsyncMock(return_value=_Session())
     )
 
-    async def fake_stream(*args, **kwargs):
+    async def fake_fetch(*args, **kwargs):
+        raise AssertionError("started exec must never be re-run on middleware")
+
+    async def fake_iter(*args, **kwargs):
         raise AssertionError("started exec must never be re-run on middleware")
         yield  # pragma: no cover
 
-    client.exec_command_stream = fake_stream
+    monkeypatch.setattr(env_mod, "async_fetch_exec_stream_token", fake_fetch)
+    monkeypatch.setattr(env_mod, "iter_exec_stream_async", fake_iter)
 
     with pytest.raises(RiftUnavailable):
         async for _chunk in adapter.iter_exec_stream(["echo", "hi"]):

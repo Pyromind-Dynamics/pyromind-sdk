@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
@@ -125,3 +126,61 @@ async def test_missing_exit_frame_is_an_error(monkeypatch):
     client = _Client(frames=[rift_pb2.ExecFrame(stdout=b"partial")])
     with pytest.raises(SandboxExecStreamError):
         await _run(monkeypatch, client)()
+
+
+@pytest.mark.asyncio
+async def test_connect_timeout_limits_open_phase(monkeypatch):
+    recorded = {}
+
+    class _HangingClient:
+        async def open_exec(self, argv, **kwargs):
+            recorded.update(kwargs)
+            await asyncio.sleep(1)
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(mod, "RiftWsClient", lambda *a, **k: _HangingClient())
+    with pytest.raises(RiftExecUnavailable, match="handshake timed out"):
+        [
+            chunk
+            async for chunk in async_iter_rift_exec(
+                cfg=load_rift_config("gw.example:443"),
+                credential="pw",
+                sandbox_id="sb-0123456789ab",
+                command="echo hi",
+                connect_timeout=0.05,
+            )
+        ]
+    assert recorded["handshake_timeout"] == 0.05
+
+
+@pytest.mark.asyncio
+async def test_connect_timeout_does_not_limit_command_runtime(monkeypatch):
+    class _SlowSession:
+        async def frames(self):
+            await asyncio.sleep(0.15)
+            yield rift_pb2.ExecFrame(exit=rift_pb2.ExecExit(code=0))
+
+        async def cancel(self):
+            pass
+
+    class _FastOpenClient:
+        async def open_exec(self, argv, **kwargs):
+            return _SlowSession()
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(mod, "RiftWsClient", lambda *a, **k: _FastOpenClient())
+    chunks = [
+        chunk
+        async for chunk in async_iter_rift_exec(
+            cfg=load_rift_config("gw.example:443"),
+            credential="pw",
+            sandbox_id="sb-0123456789ab",
+            command="echo hi",
+            connect_timeout=0.03,
+        )
+    ]
+    assert [c.type for c in chunks] == ["exit"]

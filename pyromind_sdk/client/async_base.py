@@ -60,7 +60,7 @@ ERROR_MESSAGE_MAX_LENGTH = 500
 
 # Default log format and level
 DEFAULT_LOG_FORMAT = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-DEFAULT_LOG_LEVEL = "ERROR"
+DEFAULT_LOG_LEVEL = "WARNING"
 
 # Configure logger (always enabled)
 #

@@ -8,7 +8,6 @@ import os
 import time
 from urllib.parse import quote
 import traceback
-import logging
 from typing import (
     Any,
     Dict,
@@ -29,14 +28,8 @@ from .models import (
     ListQuery,
     parse_pagination,
     InternalIPResponse,
-    SandboxExecRequest,
     SandboxExecResponse,
     SandboxExecStreamChunk,
-)
-from ..exec_stream import (
-    build_exec_stream_websocket_url,
-    fetch_exec_stream_token,
-    iter_exec_stream,
 )
 from ..rift.config import load_rift_config
 from ..rift.exec_stream import (
@@ -45,9 +38,6 @@ from ..rift.exec_stream import (
     iter_rift_exec,
 )
 
-logger = logging.getLogger("pyromind_sdk.client.exec")
-
-_DEFAULT_EXEC_TIMEOUT_S = 600
 # Server-side cap of GET /sandboxes/internal_ips (see list_aux's[:200] rule).
 _INTERNAL_IPS_BATCH_SIZE = 200
 
@@ -585,7 +575,7 @@ class SandboxClient(PyroMindClient):
         sandbox_id: str,
         command: Union[str, List[str]],
         cwd: str = "",
-        timeout: Optional[int] = None,
+        timeout: Optional[float] = None,
     ) -> SandboxExecResponse:
         """
         Execute a shell command in a sandbox.
@@ -599,12 +589,16 @@ class SandboxClient(PyroMindClient):
                 (e.g. ``"uname -a"``, run via ``/bin/sh -c``) or a
                 ``List[str]`` argv array (e.g. ``["ls", "-la", "/workspace"]``).
             cwd: Working directory for command execution (default: "")
-            timeout: Execution timeout in seconds, max 600 (default: 600)
+            timeout: Connection/handshake timeout in seconds. The command
+                itself has no execution timeout.
 
         Returns:
             SandboxExecResponse with output, returncode, and exception_info
 
         Raises:
+            RiftExecUnavailable: When rift-gateway is unreachable or the sandbox
+                cannot be routed; no middleware fallback is attempted.
+            RiftExecAuthRejected: When the sandbox credential is rejected.
             SandboxExecStreamError: When the command could not run to
                 completion — the stream was rejected or closed before the
                 server reported an exit (e.g. the sandbox belongs to another
@@ -614,26 +608,16 @@ class SandboxClient(PyroMindClient):
         """
         if isinstance(command, str):
             command = command.strip()
-        request = SandboxExecRequest(
-            command=command,
-            cwd=cwd.strip() if cwd else "",
-            timeout=timeout,
-        )
+        cwd = cwd.strip() if cwd else ""
         stdout_chunks: List[str] = []
         stderr_chunks: List[str] = []
         returncode = -1
-        channel = "middleware"
-        fallback_reason = ""
-        effective_timeout = (
-            request.timeout
-            if request.timeout is not None
-            else _DEFAULT_EXEC_TIMEOUT_S
-        )
+        channel = "rift"
         for chunk in self.exec_command_stream(
             sandbox_id=sandbox_id,
-            command=request.command,
-            cwd=request.cwd,
-            timeout=effective_timeout,
+            command=command,
+            cwd=cwd,
+            timeout=timeout,
         ):
             text = _decode_exec_stream_data(chunk.data)
             if chunk.type == "stdout":
@@ -646,8 +630,7 @@ class SandboxClient(PyroMindClient):
                     if chunk.returncode is not None
                     else -1
                 )
-                channel = chunk.channel or "middleware"
-                fallback_reason = chunk.fallback_reason or ""
+                channel = chunk.channel or "rift"
 
         return SandboxExecResponse(
             output="".join(stdout_chunks),
@@ -655,7 +638,6 @@ class SandboxClient(PyroMindClient):
             returncode=returncode,
             exception_info="",
             channel=channel,
-            fallback_reason=fallback_reason,
         )
 
     def exec_command_stream(
@@ -663,17 +645,12 @@ class SandboxClient(PyroMindClient):
         sandbox_id: str,
         command: Union[str, List[str]],
         cwd: str = "",
-        timeout: Optional[int] = None,
+        timeout: Optional[float] = None,
         tty: bool = False,
-        *,
-        use_rift: bool = True,
     ) -> Iterator[SandboxExecStreamChunk]:
-        """Execute a command and yield stdout/stderr chunks as they arrive.
+        """Execute a command over rift-gateway and yield stdout/stderr chunks.
 
-        默认走 rift-gateway（per-sandbox 密码 WS 隧道）；exec 请求发出前的任何
-        失败（网关未配置、老沙箱无凭据、传输不可达、密码被拒）都静默回退
-        middleware exec-stream，并打一行脱敏 WARNING。已经发出请求后再断流
-        只报错，绝不回退（避免命令双跑）。
+        只走 rift-gateway；建连或执行异常直接抛出，不再回退 middleware。
 
         Unlike :meth:`exec_command`, this method does not wait for the command
         to finish before returning output. The final yielded chunk has
@@ -684,8 +661,8 @@ class SandboxClient(PyroMindClient):
             sandbox_id: ID of the sandbox
             command: Shell command string or argv list
             cwd: Working directory inside the container
-            timeout: Optional server-side timeout in seconds. ``None`` means
-                unlimited (the WebSocket itself has no total timeout).
+            timeout: Connection/handshake timeout in seconds (``None`` uses
+                the SDK default). Command execution itself has no timeout.
             tty: Allocate a pseudo-terminal for the command.
 
         Yields:
@@ -694,64 +671,26 @@ class SandboxClient(PyroMindClient):
         if isinstance(command, str):
             command = command.strip()
         cwd = cwd.strip() if cwd else ""
-        token, api_base_url, rift_gateway = fetch_exec_stream_token(
-            self.exchange_base_url, sandbox_id, self.api_key, self.cluster
+        target, reason = self._rift_exec_target(
+            sandbox_id, self.fetch_rift_gateway()
         )
-
-        target, fallback_reason = (
-            self._rift_exec_target(sandbox_id, rift_gateway)
-            if use_rift
-            else (None, "")
-        )
-        while target is not None:
-            cfg, password = target
-            try:
-                yield from iter_rift_exec(
-                    cfg=cfg,
-                    credential=password,
-                    sandbox_id=sandbox_id,
-                    command=command,
-                    cwd=cwd,
-                    timeout=timeout,
-                    tty=tty,
-                )
-                return
-            except RiftExecAuthRejected as exc:
-                # 密码可能被 resume/edit 轮换：作废缓存重取一次。
-                fallback_reason = exc.reason
-                self._rift_detail_cache.pop(sandbox_id, None)
-                target, _reason = self._rift_exec_target(
-                    sandbox_id, rift_gateway
-                )
-                if target is not None and target[1] == password:
-                    target = None
-            except RiftExecUnavailable as exc:
-                fallback_reason = exc.reason
-                target = None
-
-        # 静默回退：不往输出里塞提示，只留一行 WARNING 与结构化字段。
-        if use_rift:
-            logger.warning(
-                "sandbox exec fallback: sandbox=%s reason=%s",
-                sandbox_id,
-                fallback_reason or "unknown",
+        if target is None:
+            raise RiftExecUnavailable(reason)
+        cfg, password = target
+        try:
+            yield from iter_rift_exec(
+                cfg=cfg,
+                credential=password,
+                sandbox_id=sandbox_id,
+                command=command,
+                cwd=cwd,
+                connect_timeout=timeout,
+                tty=tty,
             )
-        url = build_exec_stream_websocket_url(api_base_url, sandbox_id)
-        for chunk in iter_exec_stream(
-            url=url,
-            token=token,
-            command=command,
-            cwd=cwd,
-            timeout=timeout,
-            tty=tty,
-            refresh_token=lambda: fetch_exec_stream_token(
-                self.exchange_base_url, sandbox_id, self.api_key, self.cluster
-            )[0],
-        ):
-            update = {"channel": "middleware"}
-            if chunk.type == "exit":
-                update["fallback_reason"] = fallback_reason
-            yield chunk.model_copy(update=update)
+        except RiftExecAuthRejected:
+            # 凭据可能被 resume/edit 轮换：清缓存，由调用方决定是否重试。
+            self._rift_detail_cache.pop(sandbox_id, None)
+            raise
 
     # ===================== File Operations (custom sandbox) =====================
 

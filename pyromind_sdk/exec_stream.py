@@ -59,6 +59,7 @@ class SandboxExecStreamAuthExpired(SandboxExecStreamError):
     """
 
 
+
 def build_exec_stream_websocket_url(api_base_url: str, sandbox_id: str) -> str:
     """Build the cluster-direct exec-stream WebSocket URL.
 
@@ -195,6 +196,7 @@ async def _iter_exec_stream_events(
     command: Union[str, list],
     cwd: str = "",
     timeout: Optional[int] = None,
+    connect_timeout: Optional[float] = None,
     tty: bool = False,
     stop_event: Optional[threading.Event] = None,
     ping_interval_s: float = 10.0,
@@ -210,19 +212,27 @@ async def _iter_exec_stream_events(
     if timeout is not None:
         request["timeout"] = timeout
 
-    timeout_config = aiohttp.ClientTimeout(total=None, sock_connect=30)
+    connect_limit = 15.0 if connect_timeout is None else float(connect_timeout)
+    timeout_config = aiohttp.ClientTimeout(total=None, sock_connect=connect_limit)
     async with aiohttp.ClientSession(timeout=timeout_config) as session:
         try:
             # trace 头一并带上：服务端（中间件）会沿用它，
             # 这条连接就能和发起它的 docker 命令/请求对上。
             # 凭据是首帧的短时票据，URL 和握手指针里都没有任何长期 key。
-            ws = await session.ws_connect(
-                url,
-                heartbeat=30,
-                headers={TRACE_ID_HEADER: ensure_trace_id()},
+            ws = await asyncio.wait_for(
+                session.ws_connect(
+                    url,
+                    heartbeat=30,
+                    headers={TRACE_ID_HEADER: ensure_trace_id()},
+                ),
+                timeout=connect_limit,
             )
             await ws.send_str(ws_auth_frame(token))
             logger.debug("[ws] exec-stream connected %s", redact_text(url))
+        except asyncio.TimeoutError as exc:
+            raise SandboxExecStreamError(
+                f"exec stream connection timed out after {connect_limit:g}s"
+            ) from exc
         except aiohttp.WSServerHandshakeError as exc:
             if exc.status == 401:
                 raise SandboxExecStreamAuthExpired(
@@ -422,6 +432,7 @@ def iter_exec_stream(
     command: Union[str, list],
     cwd: str = "",
     timeout: Optional[int] = None,
+    connect_timeout: Optional[float] = None,
     tty: bool = False,
     stop_event: Optional[threading.Event] = None,
     refresh_token: Optional[Callable[[], str]] = None,
@@ -459,6 +470,7 @@ def iter_exec_stream(
                         command=command,
                         cwd=cwd,
                         timeout=timeout,
+                        connect_timeout=connect_timeout,
                         tty=tty,
                         stop_event=stop_event,
                     ):
@@ -504,6 +516,7 @@ async def iter_exec_stream_async(
     command: Union[str, list],
     cwd: str = "",
     timeout: Optional[int] = None,
+    connect_timeout: Optional[float] = None,
     tty: bool = False,
     stop_event: Optional[threading.Event] = None,
     stdin_close: Optional[threading.Event] = None,
@@ -523,6 +536,7 @@ async def iter_exec_stream_async(
                 command=command,
                 cwd=cwd,
                 timeout=timeout,
+                connect_timeout=connect_timeout,
                 tty=tty,
                 stop_event=stop_event,
                 stdin_close=stdin_close,

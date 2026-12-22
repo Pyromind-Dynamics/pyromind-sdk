@@ -7,7 +7,6 @@ This module provides an async client for managing sandboxes via the PyroMind API
 import asyncio
 import os
 from urllib.parse import quote
-import logging
 from contextlib import asynccontextmanager
 from typing import (
     AsyncIterator,
@@ -34,14 +33,8 @@ from .models import (
     ActionResponse,
     BatchActionRequest,
     VNCResponse,
-    SandboxExecRequest,
     SandboxExecResponse,
     SandboxExecStreamChunk,
-)
-from ..exec_stream import (
-    async_fetch_exec_stream_token,
-    build_exec_stream_websocket_url,
-    iter_exec_stream_async,
 )
 from ..rift.config import load_rift_config
 from ..rift.exec_stream import (
@@ -50,9 +43,6 @@ from ..rift.exec_stream import (
     async_iter_rift_exec,
 )
 
-logger = logging.getLogger("pyromind_sdk.client.exec")
-
-_DEFAULT_EXEC_TIMEOUT_S = 600
 _DEFAULT_CREATE_TIMEOUT_S = 300
 _DEFAULT_CREATE_CONCURRENCY_LIMIT = 128
 # Server-side cap of GET /sandboxes/internal_ips (see list_aux's[:200] rule).
@@ -712,7 +702,7 @@ class AsyncSandboxClient(PyroMindAsyncClient):
         sandbox_id: str,
         command: Union[str, List[str]],
         cwd: str = "",
-        timeout: Optional[int] = None,
+        timeout: Optional[float] = None,
     ) -> SandboxExecResponse:
         """
         Execute a shell command in a sandbox (async).
@@ -723,12 +713,16 @@ class AsyncSandboxClient(PyroMindAsyncClient):
                 (e.g. ``"uname -a"``, run via ``/bin/sh -c``) or a
                 ``List[str]`` argv array (e.g. ``["ls", "-la", "/workspace"]``).
             cwd: Working directory for command execution (default: "")
-            timeout: Execution timeout in seconds, max 600 (default: 600)
+            timeout: Connection/handshake timeout in seconds. The command
+                itself has no execution timeout.
 
         Returns:
             SandboxExecResponse with output, stderr, returncode, and exception_info
 
         Raises:
+            RiftExecUnavailable: When rift-gateway is unreachable or the sandbox
+                cannot be routed; no middleware fallback is attempted.
+            RiftExecAuthRejected: When the sandbox credential is rejected.
             SandboxExecStreamError: When the command could not run to
                 completion — the stream was rejected or closed before the
                 server reported an exit (e.g. the sandbox belongs to another
@@ -738,26 +732,16 @@ class AsyncSandboxClient(PyroMindAsyncClient):
         """
         if isinstance(command, str):
             command = command.strip()
-        request = SandboxExecRequest(
-            command=command,
-            cwd=cwd.strip() if cwd else "",
-            timeout=timeout,
-        )
+        cwd = cwd.strip() if cwd else ""
         stdout_chunks: List[str] = []
         stderr_chunks: List[str] = []
         returncode = -1
-        channel = "middleware"
-        fallback_reason = ""
-        effective_timeout = (
-            request.timeout
-            if request.timeout is not None
-            else _DEFAULT_EXEC_TIMEOUT_S
-        )
+        channel = "rift"
         async for chunk in self.exec_command_stream(
             sandbox_id=sandbox_id,
-            command=request.command,
-            cwd=request.cwd,
-            timeout=effective_timeout,
+            command=command,
+            cwd=cwd,
+            timeout=timeout,
         ):
             text = _decode_exec_stream_data(chunk.data)
             if chunk.type == "stdout":
@@ -770,8 +754,7 @@ class AsyncSandboxClient(PyroMindAsyncClient):
                     if chunk.returncode is not None
                     else -1
                 )
-                channel = chunk.channel or "middleware"
-                fallback_reason = chunk.fallback_reason or ""
+                channel = chunk.channel or "rift"
 
         return SandboxExecResponse(
             output="".join(stdout_chunks),
@@ -779,7 +762,6 @@ class AsyncSandboxClient(PyroMindAsyncClient):
             returncode=returncode,
             exception_info="",
             channel=channel,
-            fallback_reason=fallback_reason,
         )
 
     async def exec_command_stream(
@@ -787,83 +769,38 @@ class AsyncSandboxClient(PyroMindAsyncClient):
         sandbox_id: str,
         command: Union[str, List[str]],
         cwd: str = "",
-        timeout: Optional[int] = None,
+        timeout: Optional[float] = None,
         tty: bool = False,
-        *,
-        use_rift: bool = True,
     ) -> AsyncIterator[SandboxExecStreamChunk]:
-        """Execute a command and yield raw stdout/stderr byte chunks as they arrive.
+        """Execute a command over rift-gateway and yield stdout/stderr chunks.
 
-        默认走 rift-gateway；exec 请求发出前的任何失败都静默回退 middleware
-        exec-stream 并打一行脱敏 WARNING。请求发出后再断流只报错，不回退。
+        只走 rift-gateway；建连或执行异常直接抛出，不再回退 middleware。
+        ``timeout`` 仅作为建连/握手超时，命令执行阶段不设超时。
         """
         if isinstance(command, str):
             command = command.strip()
         cwd = cwd.strip() if cwd else ""
-        token, api_base_url, rift_gateway = await async_fetch_exec_stream_token(
-            self.exchange_base_url, sandbox_id, self.api_key, self.cluster
+        target, reason = await self._rift_exec_target(
+            sandbox_id, await self.fetch_rift_gateway()
         )
-
-        target, fallback_reason = (
-            await self._rift_exec_target(sandbox_id, rift_gateway)
-            if use_rift
-            else (None, "")
-        )
-        while target is not None:
-            cfg, password = target
-            try:
-                async for chunk in async_iter_rift_exec(
-                    cfg=cfg,
-                    credential=password,
-                    sandbox_id=sandbox_id,
-                    command=command,
-                    cwd=cwd,
-                    timeout=timeout,
-                    tty=tty,
-                ):
-                    yield chunk
-                return
-            except RiftExecAuthRejected as exc:
-                # 密码可能被 resume/edit 轮换：作废缓存重取一次。
-                fallback_reason = exc.reason
-                self._rift_detail_cache.pop(sandbox_id, None)
-                target, _reason = await self._rift_exec_target(
-                    sandbox_id, rift_gateway
-                )
-                if target is not None and target[1] == password:
-                    target = None
-            except RiftExecUnavailable as exc:
-                fallback_reason = exc.reason
-                target = None
-
-        # 静默回退：不往输出里塞提示，只留一行 WARNING 与结构化字段。
-        if use_rift:
-            logger.warning(
-                "sandbox exec fallback: sandbox=%s reason=%s",
-                sandbox_id,
-                fallback_reason or "unknown",
-            )
-        url = build_exec_stream_websocket_url(api_base_url, sandbox_id)
-
-        async def _refresh_token() -> str:
-            refreshed, _, _ = await async_fetch_exec_stream_token(
-                self.exchange_base_url, sandbox_id, self.api_key, self.cluster
-            )
-            return refreshed
-
-        async for chunk in iter_exec_stream_async(
-            url=url,
-            token=token,
-            command=command,
-            cwd=cwd,
-            timeout=timeout,
-            tty=tty,
-            refresh_token=_refresh_token,
-        ):
-            update = {"channel": "middleware"}
-            if chunk.type == "exit":
-                update["fallback_reason"] = fallback_reason
-            yield chunk.model_copy(update=update)
+        if target is None:
+            raise RiftExecUnavailable(reason)
+        cfg, password = target
+        try:
+            async for chunk in async_iter_rift_exec(
+                cfg=cfg,
+                credential=password,
+                sandbox_id=sandbox_id,
+                command=command,
+                cwd=cwd,
+                connect_timeout=timeout,
+                tty=tty,
+            ):
+                yield chunk
+        except RiftExecAuthRejected:
+            # 凭据可能被 resume/edit 轮换：清缓存，由调用方决定是否重试。
+            self._rift_detail_cache.pop(sandbox_id, None)
+            raise
 
     # ===================== File Operations (custom sandbox) =====================
 
