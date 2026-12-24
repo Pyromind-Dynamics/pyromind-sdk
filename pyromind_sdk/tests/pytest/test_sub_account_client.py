@@ -1,11 +1,11 @@
 """子账号 SDK client（Task 21 / 设计 §8.5、§5.7）。
 
-**两个 client 的 `base_url` 归属不同，这是必须分成两个类的原因**：
+**两个 client 都留在 Portal（`KEEP_PORTAL_BASE = True`）**：
 
 | client | `KEEP_PORTAL_BASE` | 地址 | 为什么 |
 |---|---|---|---|
 | `SubAccountClient` | `True` | Portal | 账号 CRUD 由 Portal 本地处理 |
-| `SubAccountAssignmentClient` | `False` | 集群直连 | 分配关系属于某个集群的实例 |
+| `SubAccountAssignmentClient` | `True` | Portal | 分配接口由 Portal 用 Bearer 鉴权后转发到 `cluster_code` 指定的集群 |
 
 不按方法临时改 `base_url`：`_sync_api_base_url` 是实例级状态，逐方法切换
 会让缓存与并发互相踩踏。
@@ -205,6 +205,23 @@ class TestAssignmentClientPaths:
             "resource_ids": ["jp-546a87d74559"],
         }
 
+    def test_assign_accepts_single_instance_code_string(self):
+        """单个字符串不得被逐字符拆成 `['j', 'p', ...]`。"""
+        client = _assignment_client()
+        client.post = MagicMock(return_value={"success": True, "data": {}})
+        try:
+            client.assign(
+                sub_id=42,
+                cluster_code="us-west-2",
+                resource_ids="jp-546a87d74559",
+            )
+        finally:
+            client.close()
+        assert client.post.call_args.kwargs["json_data"] == {
+            "cluster_code": "us-west-2",
+            "resource_ids": ["jp-546a87d74559"],
+        }
+
     def test_revoke_posts_with_body(self):
         """`revoke` 用 **POST**（与 Portal 的批量语义一致），不是 DELETE。
 
@@ -221,6 +238,22 @@ class TestAssignmentClientPaths:
         assert client.post.call_args.kwargs["json_data"] == {
             "cluster_code": "us-west-2",
             "resource_ids": ["3"],
+        }
+
+    def test_revoke_accepts_single_instance_code_string(self):
+        client = _assignment_client()
+        client.post = MagicMock(return_value={"success": True, "data": {}})
+        try:
+            client.revoke(
+                sub_id=42,
+                cluster_code="us-west-2",
+                resource_ids="jp-546a87d74559",
+            )
+        finally:
+            client.close()
+        assert client.post.call_args.kwargs["json_data"] == {
+            "cluster_code": "us-west-2",
+            "resource_ids": ["jp-546a87d74559"],
         }
 
     def test_body_includes_cluster_code(self):

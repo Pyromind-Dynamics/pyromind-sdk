@@ -171,8 +171,8 @@ class PyroMindAPIClient:
             timeout=timeout,
             max_retries=max_retries
         )
-        # 子账号：**两个类，地址归属不同**。`sub_account` 留在 Portal，
-        # `sub_account_assignments` 换到集群直连（见各自类上的 KEEP_PORTAL_BASE）。
+        # 子账号：**两个类都留在 Portal**（`KEEP_PORTAL_BASE = True`）。
+        # 分配接口由 Portal 用 Bearer 鉴权后转发到 `cluster_code` 指定的集群。
         self.sub_account = SubAccountClient(
             api_key=api_key,
             base_url=base_url,

@@ -46,9 +46,18 @@
 > `cluster=` 决定）。改走 Portal 后它恢复实际作用。
 """
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Sequence, Union
 
 from .base import PyroMindClient
+
+
+def _normalize_resource_ids(
+    resource_ids: Sequence[Union[str, int]],
+) -> List[str]:
+    """把单个字符串或序列统一成字符串列表，避免被逐字符拆开。"""
+    if isinstance(resource_ids, str):
+        resource_ids = [resource_ids]
+    return [str(rid) for rid in resource_ids]
 
 
 class SubAccountAssignmentClient(PyroMindClient):
@@ -63,7 +72,7 @@ class SubAccountAssignmentClient(PyroMindClient):
     KEEP_PORTAL_BASE = True
 
     def list_assignments(self, sub_id: int) -> Dict[str, Any]:
-        """列出该子账号在某集群的全部已分配资源。
+        """列出该子账号在各集群的已分配资源（由 Portal 聚合）。
 
         返回 `{"assignments": [...], "total_clusters": n, "reported_clusters": m}`。
 
@@ -74,18 +83,19 @@ class SubAccountAssignmentClient(PyroMindClient):
         return self._extract_data(response)
 
     def assign(self, sub_id: int, cluster_code: str,
-               resource_ids: List[str]) -> Dict[str, Any]:
+               resource_ids: Sequence[Union[str, int]]) -> Dict[str, Any]:
         """批量分配。**一次请求带多个标识**，部分失败逐条返回。
 
         Args:
             sub_id: 子账号 id。
             cluster_code: **要分配到的集群**（形如 `us-west-2`），
                 由 Portal 用它决定转发目标。
-            resource_ids: 要分配的资源标识列表，上限 50。
+            resource_ids: 要分配的资源标识列表（可传单个字符串，或
+                `str` / `int` 序列），上限 50。
 
                 **推荐传 `instance_code`**（`jp-546a87d74559`）——页面上
-                呈现的就是它。也接受 `t_instance.id`（如 `"3450"`），
-                集群侧会归一成 id 入库。
+                呈现的就是它。也接受 `t_instance.id`（如 `3450` /
+                `"3450"`），集群侧会归一成 id 入库。
 
         Returns:
             `{"results": [...]}`，每条含 `ok` / `resource_id` /
@@ -105,13 +115,13 @@ class SubAccountAssignmentClient(PyroMindClient):
             f"/account/sub_accounts/{sub_id}/assignments",
             json_data={
                 "cluster_code": cluster_code,
-                "resource_ids": [str(rid) for rid in resource_ids],
+                "resource_ids": _normalize_resource_ids(resource_ids),
             },
         )
         return self._extract_data(response)
 
     def revoke(self, sub_id: int, cluster_code: str,
-               resource_ids: List[str]) -> Dict[str, Any]:
+               resource_ids: Sequence[Union[str, int]]) -> Dict[str, Any]:
         """批量撤销。**用 POST 不用 DELETE**：批量入参要放 body。
 
         **撤销是回收类动作**：`disabled` 的子账号也允许被撤销（设计 §6.4.1.3），
@@ -120,14 +130,15 @@ class SubAccountAssignmentClient(PyroMindClient):
         Args:
             sub_id: 子账号 id。
             cluster_code: 要撤销的集群，同 `assign`。
-            resource_ids: 要撤销的资源标识列表。**与 `assign` 同一口径**：
+            resource_ids: 要撤销的资源标识列表（可传单个字符串，或
+                `str` / `int` 序列）。**与 `assign` 同一口径**：
                 推荐传 `instance_code`，集群侧会先归一成 id 再查分配行。
         """
         response = self.post(
             f"/account/sub_accounts/{sub_id}/assignments/revoke",
             json_data={
                 "cluster_code": cluster_code,
-                "resource_ids": [str(rid) for rid in resource_ids],
+                "resource_ids": _normalize_resource_ids(resource_ids),
             },
         )
         return self._extract_data(response)
