@@ -207,8 +207,8 @@ class TestResetAccessKey:
 
 
 class TestSshKeyClient:
-    def test_add_ssh_key_omits_title_when_none(self):
-        """`title=None` 时省略该键，避免后端非 Optional 字段触发 422。"""
+    def test_add_ssh_key_defaults_title_when_none(self):
+        """`title=None` 时用公钥类型兜底，服务端要求必填非空 title。"""
         client = _portal_client()
         client.post = MagicMock(return_value={"success": True, "data": {}})
         try:
@@ -218,6 +218,7 @@ class TestSshKeyClient:
         assert client.post.call_args.args[0] == "/account/sub_accounts/42/ssh_keys"
         assert client.post.call_args.kwargs["json_data"] == {
             "ssh_public_key": "ssh-ed25519 AAAA",
+            "title": "ssh-ed25519",
         }
         assert client.post.call_args.kwargs["retry"] is False
 

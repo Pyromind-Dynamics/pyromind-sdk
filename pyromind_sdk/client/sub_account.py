@@ -168,15 +168,22 @@ class SubAccountClient(PyroMindClient):
     ) -> Dict[str, Any]:
         """代管添加公钥。**不接受 `parent_user_id`**——它由登录态决定。
 
+        服务端要求 `title` 必填且非空；`title=None` 时用公钥类型（如
+        `ssh-ed25519`）作为默认标签，保持调用方无需强制传标题。
+
         添加公钥不是幂等操作，关闭传输层 POST 重放（`retry=False`），
         避免同一次提交被重放成多枚公钥。
         """
-        payload: Dict[str, Any] = {"ssh_public_key": ssh_public_key}
-        if title is not None:
-            payload["title"] = title
+        resolved_title = title
+        if resolved_title is None:
+            parts = ssh_public_key.split() if isinstance(ssh_public_key, str) else []
+            resolved_title = parts[0] if parts else "SSH Key"
         response = self.post(
             f"/account/sub_accounts/{sub_id}/ssh_keys",
-            json_data=payload,
+            json_data={
+                "ssh_public_key": ssh_public_key,
+                "title": resolved_title,
+            },
             retry=False,
         )
         return self._extract_data(response)
