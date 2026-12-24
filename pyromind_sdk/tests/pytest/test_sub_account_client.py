@@ -136,6 +136,35 @@ class TestResetAccessKey:
         assert not client.delete.called
 
 
+class TestSshKeyClient:
+    def test_add_ssh_key_omits_title_when_none(self):
+        """`title=None` 时省略该键，避免后端非 Optional 字段触发 422。"""
+        client = _portal_client()
+        client.post = MagicMock(return_value={"success": True, "data": {}})
+        try:
+            client.add_ssh_key(sub_id=42, ssh_public_key="ssh-ed25519 AAAA")
+        finally:
+            client.close()
+        assert client.post.call_args.args[0] == "/account/sub_accounts/42/ssh_keys"
+        assert client.post.call_args.kwargs["json_data"] == {
+            "ssh_public_key": "ssh-ed25519 AAAA",
+        }
+
+    def test_add_ssh_key_includes_title_when_set(self):
+        client = _portal_client()
+        client.post = MagicMock(return_value={"success": True, "data": {}})
+        try:
+            client.add_ssh_key(
+                sub_id=42, ssh_public_key="ssh-ed25519 AAAA", title="laptop",
+            )
+        finally:
+            client.close()
+        assert client.post.call_args.kwargs["json_data"] == {
+            "ssh_public_key": "ssh-ed25519 AAAA",
+            "title": "laptop",
+        }
+
+
 class TestAssignmentClientPaths:
     """分配走 **Portal**（2026-12-16），路径用 Portal 的形状。
 
@@ -222,6 +251,26 @@ class TestAssignmentClientPaths:
             "resource_ids": ["jp-546a87d74559"],
         }
 
+    def test_assign_accepts_single_int(self):
+        """单个整数 `t_instance.id` 也必须按单元素列表发送。"""
+        client = _assignment_client()
+        client.post = MagicMock(return_value={"success": True, "data": {}})
+        try:
+            client.assign(sub_id=42, cluster_code="us-west-2", resource_ids=3450)
+        finally:
+            client.close()
+        assert client.post.call_args.kwargs["json_data"] == {
+            "cluster_code": "us-west-2",
+            "resource_ids": ["3450"],
+        }
+
+    def test_assign_rejects_bool_and_bytes(self):
+        client = _assignment_client()
+        for bad in (True, b"3450"):
+            with pytest.raises(TypeError):
+                client.assign(sub_id=42, cluster_code="us-west-2", resource_ids=bad)
+        client.close()
+
     def test_revoke_posts_with_body(self):
         """`revoke` 用 **POST**（与 Portal 的批量语义一致），不是 DELETE。
 
@@ -254,6 +303,18 @@ class TestAssignmentClientPaths:
         assert client.post.call_args.kwargs["json_data"] == {
             "cluster_code": "us-west-2",
             "resource_ids": ["jp-546a87d74559"],
+        }
+
+    def test_revoke_accepts_single_int(self):
+        client = _assignment_client()
+        client.post = MagicMock(return_value={"success": True, "data": {}})
+        try:
+            client.revoke(sub_id=42, cluster_code="us-west-2", resource_ids=3450)
+        finally:
+            client.close()
+        assert client.post.call_args.kwargs["json_data"] == {
+            "cluster_code": "us-west-2",
+            "resource_ids": ["3450"],
         }
 
     def test_body_includes_cluster_code(self):

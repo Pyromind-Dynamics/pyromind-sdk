@@ -123,9 +123,12 @@ class SubAccountClient(PyroMindClient):
         title: Optional[str] = None,
     ) -> Dict[str, Any]:
         """代管添加公钥。**不接受 `parent_user_id`**——它由登录态决定。"""
+        payload: Dict[str, Any] = {"ssh_public_key": ssh_public_key}
+        if title is not None:
+            payload["title"] = title
         response = self.post(
             f"/account/sub_accounts/{sub_id}/ssh_keys",
-            json_data={"ssh_public_key": ssh_public_key, "title": title},
+            json_data=payload,
         )
         return self._extract_data(response)
 
