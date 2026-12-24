@@ -7,9 +7,28 @@
 `DEFAULT_API_BASE_URL` 已含 `/api/v1`，集合根就是 `/account`。
 """
 
+import hashlib
 from typing import Any, Dict, Optional
 
 from .base import PyroMindClient
+
+
+def _assert_password_sha256_matches(
+    password_sha256: str,
+    password_plain: str,
+    field_name: str,
+) -> None:
+    """本地校验摘要，避免调用方算错后到服务端才收到无上下文的 400。"""
+    expected = hashlib.sha256(password_plain.encode("utf-8")).hexdigest()
+    provided = (
+        password_sha256.strip().lower()
+        if isinstance(password_sha256, str)
+        else ""
+    )
+    if provided != expected:
+        raise ValueError(
+            f"{field_name} does not match sha256(password_plain)"
+        )
 
 
 class SubAccountClient(PyroMindClient):
@@ -33,8 +52,12 @@ class SubAccountClient(PyroMindClient):
     ) -> Dict[str, Any]:
         """创建子账号。**发到集合根 `/account`，没有 `sub_accounts` 段。**
 
-        `password_sha256` 与 `password_plain` 必须成对：服务端重算摘要比对。
+        `password_sha256` 必须等于 `sha256(password_plain)`；SDK 在发送前本地
+        校验，不匹配抛 `ValueError`，避免到服务端才收到难以定位的 400。
         """
+        _assert_password_sha256_matches(
+            password_sha256, password_plain, "password_sha256"
+        )
         response = self.post("/account", json_data={
             "email": email,
             "display_name": display_name,
@@ -72,7 +95,14 @@ class SubAccountClient(PyroMindClient):
         new_password_sha256: str,
         password_plain: str,
     ) -> Dict[str, Any]:
-        """重置密码。`disabled` 下会被拒（扩张类写操作，设计 §6.4.1.3）。"""
+        """重置密码。`disabled` 下会被拒（扩张类写操作，设计 §6.4.1.3）。
+
+        `new_password_sha256` 必须等于 `sha256(password_plain)`；SDK 在发送前
+        本地校验，不匹配抛 `ValueError`。
+        """
+        _assert_password_sha256_matches(
+            new_password_sha256, password_plain, "new_password_sha256"
+        )
         response = self.post(
             f"/account/sub_accounts/{sub_id}/reset_password",
             json_data={
@@ -156,10 +186,17 @@ class SubAccountClient(PyroMindClient):
         return self._extract_data(response)
 
     def delete_sub_account(self, sub_id: int, delete_files: bool = False) -> Dict[str, Any]:
-        """发起回收。**`delete_files` 默认 `false`**——数据保留，可找回。"""
+        """发起回收。**`delete_files` 默认 `false`**——数据保留，可找回。
+
+        `delete_files` 是不可逆删除开关，必须严格传 `bool`；字符串 `"false"`、
+        数字或任意真值都会在本地抛 `TypeError`，避免被隐式真值转换放大成
+        删除数据。
+        """
+        if not isinstance(delete_files, bool):
+            raise TypeError("delete_files must be a bool")
         response = self.delete(
             f"/account/sub_accounts/{sub_id}",
-            params={"delete_files": str(bool(delete_files)).lower()},
+            params={"delete_files": "true" if delete_files else "false"},
         )
         return self._extract_data(response)
 

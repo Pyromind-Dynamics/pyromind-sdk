@@ -39,22 +39,38 @@
 
 ## `cluster_code`
 
-**决定 Portal 把请求转发到哪个集群**。它是必须的——同一个子账号在不同
-集群各有一份分配，不传就无法定位。
+**决定 Portal 把请求转发到哪个集群**，是方法级路由依据。构造时的 `cluster=`
+只影响 `X-Cluster` 头与换票鉴权（以及默认门户环境选择），**不决定本方法的目标
+集群**；二者不一致时以 `cluster_code` 为准。
 
 > 2026-12-11 至 2026-12-16 期间这个形参「不参与路由」（目标集群由构造时的
 > `cluster=` 决定）。改走 Portal 后它恢复实际作用。
 """
 
+from collections.abc import Mapping as MappingABC
+from collections.abc import Sequence as SequenceABC
 from typing import Any, Dict, List, Sequence, Union
 
 from .base import PyroMindClient
+
+_MAX_BULK_SIZE = 50
+
+
+def _require_cluster_code(cluster_code: str) -> str:
+    """方法级 `cluster_code` 非空校验；空值本地抛 ValueError。"""
+    if not isinstance(cluster_code, str) or not cluster_code.strip():
+        raise ValueError("cluster_code must not be blank")
+    return cluster_code.strip()
 
 
 def _normalize_resource_ids(
     resource_ids: Union[str, int, Sequence[Union[str, int]]],
 ) -> List[str]:
-    """把单个 str/int 或序列统一成字符串列表，避免被逐字符/逐字节拆开。"""
+    """把单个 str/int 或 Sequence 统一成字符串列表，避免被逐字符/逐字节拆开。
+
+    空列表或超过 50 条在本地抛 `ValueError`；dict、float、None、bool、bytes
+    等非法类型在本地抛 `TypeError`，不把错误拖到服务端。
+    """
     if isinstance(resource_ids, bool) or isinstance(
         resource_ids, (bytes, bytearray)
     ):
@@ -62,9 +78,26 @@ def _normalize_resource_ids(
             "resource_ids must be str, int, or a sequence of str/int"
         )
     if isinstance(resource_ids, (str, int)):
-        resource_ids = [resource_ids]
+        items = [resource_ids]
+    elif isinstance(resource_ids, MappingABC):
+        raise TypeError(
+            "resource_ids must be str, int, or a sequence of str/int"
+        )
+    elif isinstance(resource_ids, SequenceABC):
+        items = list(resource_ids)
+    else:
+        raise TypeError(
+            "resource_ids must be str, int, or a sequence of str/int"
+        )
+    if not items:
+        raise ValueError("resource_ids must not be empty")
+    if len(items) > _MAX_BULK_SIZE:
+        raise ValueError(
+            f"resource_ids must contain at most {_MAX_BULK_SIZE} items"
+        )
+
     normalized: List[str] = []
-    for rid in resource_ids:
+    for rid in items:
         if isinstance(rid, bool) or not isinstance(rid, (str, int)):
             raise TypeError(
                 "resource_ids must be str, int, or a sequence of str/int"
@@ -101,10 +134,12 @@ class SubAccountAssignmentClient(PyroMindClient):
 
         Args:
             sub_id: 子账号 id。
-            cluster_code: **要分配到的集群**（形如 `us-west-2`），
-                由 Portal 用它决定转发目标。
+            cluster_code: **要分配到的集群**（形如 `us-west-2`），唯一路由依据，
+                由 Portal 用它决定转发目标；不能为空，空值本地抛 `ValueError`。
+                构造参数 `cluster=` 只影响鉴权/`X-Cluster` 头，不决定目标集群。
             resource_ids: 要分配的资源标识列表（可传单个字符串或整数，或
-                `str` / `int` 序列），上限 50。
+                `str` / `int` 序列），最多 50 条；空列表或超限本地抛
+                `ValueError`，非法类型本地抛 `TypeError`。
 
                 **推荐传 `instance_code`**（`jp-546a87d74559`）——页面上
                 呈现的就是它。也接受 `t_instance.id`（如 `3450` /
@@ -124,6 +159,7 @@ class SubAccountAssignmentClient(PyroMindClient):
                 `RESOURCE_ID_AMBIGUOUS`（`instance_code` 命中多行，属脏数据）、
                 `SUB_ACCOUNT_FEATURE_NOT_ENABLED`（功能未开通，409）。
         """
+        cluster_code = _require_cluster_code(cluster_code)
         response = self.post(
             f"/account/sub_accounts/{sub_id}/assignments",
             json_data={
@@ -142,11 +178,15 @@ class SubAccountAssignmentClient(PyroMindClient):
 
         Args:
             sub_id: 子账号 id。
-            cluster_code: 要撤销的集群，同 `assign`。
+            cluster_code: 要撤销的集群，唯一路由依据，同 `assign`；
+                不能为空，空值本地抛 `ValueError`。构造参数 `cluster=` 只影响
+                鉴权/`X-Cluster` 头，不决定目标集群。
             resource_ids: 要撤销的资源标识列表（可传单个字符串或整数，或
-                `str` / `int` 序列）。**与 `assign` 同一口径**：
+                `str` / `int` 序列），最多 50 条；空列表或超限本地抛
+                `ValueError`，非法类型本地抛 `TypeError`。**与 `assign` 同一口径**：
                 推荐传 `instance_code`，集群侧会先归一成 id 再查分配行。
         """
+        cluster_code = _require_cluster_code(cluster_code)
         response = self.post(
             f"/account/sub_accounts/{sub_id}/assignments/revoke",
             json_data={

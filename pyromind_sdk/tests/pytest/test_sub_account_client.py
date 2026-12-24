@@ -15,6 +15,7 @@
 """
 
 from unittest.mock import MagicMock
+import hashlib
 
 import pytest
 
@@ -22,6 +23,10 @@ from pyromind_sdk.client.sub_account import SubAccountClient
 from pyromind_sdk.client.sub_account_assignment import SubAccountAssignmentClient
 
 PORTAL = "https://api-portal.pyromind.ai/api/v1"
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _portal_client() -> SubAccountClient:
@@ -88,7 +93,7 @@ class TestAccountClientPaths:
         try:
             client.create_sub_account(
                 email="a@x.com", display_name="A", ssh_username="alice",
-                password_sha256="0" * 64, password_plain="p",
+                password_sha256=_sha256("p"), password_plain="p",
             )
         finally:
             client.close()
@@ -97,6 +102,54 @@ class TestAccountClientPaths:
     def test_detail_path_includes_sub_accounts_segment(self):
         path = self._calls("get_sub_account", sub_id=42)
         assert path == "/account/sub_accounts/42"
+
+
+class TestPasswordHashValidation:
+    def test_create_rejects_mismatched_sha256_without_sending_request(self):
+        client = _portal_client()
+        client.post = MagicMock()
+        try:
+            with pytest.raises(ValueError, match="password_sha256 does not match"):
+                client.create_sub_account(
+                    email="a@x.com", display_name="A", ssh_username="alice",
+                    password_sha256="0" * 64, password_plain="p",
+                )
+            assert not client.post.called
+        finally:
+            client.close()
+
+    def test_reset_password_rejects_mismatched_sha256_without_sending_request(self):
+        client = _portal_client()
+        client.post = MagicMock()
+        try:
+            with pytest.raises(
+                ValueError, match="new_password_sha256 does not match"
+            ):
+                client.reset_password(
+                    sub_id=42,
+                    new_password_sha256="0" * 64,
+                    password_plain="new-password",
+                )
+            assert not client.post.called
+        finally:
+            client.close()
+
+    def test_reset_password_sends_matching_values(self):
+        client = _portal_client()
+        client.post = MagicMock(return_value={"success": True, "data": {}})
+        try:
+            client.reset_password(
+                sub_id=42,
+                new_password_sha256=_sha256("new-password").upper(),
+                password_plain="new-password",
+            )
+        finally:
+            client.close()
+        assert client.post.call_args.args[0] == "/account/sub_accounts/42/reset_password"
+        assert client.post.call_args.kwargs["json_data"] == {
+            "new_password_sha256": _sha256("new-password").upper(),
+            "password_plain": "new-password",
+        }
 
 
 class TestResetAccessKey:
@@ -163,6 +216,38 @@ class TestSshKeyClient:
             "ssh_public_key": "ssh-ed25519 AAAA",
             "title": "laptop",
         }
+
+
+class TestDeleteSubAccount:
+    def test_defaults_to_false_and_preserves_data(self):
+        client = _portal_client()
+        client.delete = MagicMock(return_value={"success": True, "data": {}})
+        try:
+            client.delete_sub_account(sub_id=42)
+        finally:
+            client.close()
+        assert client.delete.call_args.args[0] == "/account/sub_accounts/42"
+        assert client.delete.call_args.kwargs["params"] == {"delete_files": "false"}
+
+    def test_true_is_serialized_as_true(self):
+        client = _portal_client()
+        client.delete = MagicMock(return_value={"success": True, "data": {}})
+        try:
+            client.delete_sub_account(sub_id=42, delete_files=True)
+        finally:
+            client.close()
+        assert client.delete.call_args.kwargs["params"] == {"delete_files": "true"}
+
+    @pytest.mark.parametrize("bad", ["false", 0, 1, None, [], object()])
+    def test_rejects_non_bool_values_without_sending_request(self, bad):
+        client = _portal_client()
+        client.delete = MagicMock()
+        try:
+            with pytest.raises(TypeError, match="delete_files must be a bool"):
+                client.delete_sub_account(sub_id=42, delete_files=bad)
+            assert not client.delete.called
+        finally:
+            client.close()
 
 
 class TestAssignmentClientPaths:
@@ -264,12 +349,73 @@ class TestAssignmentClientPaths:
             "resource_ids": ["3450"],
         }
 
+    @pytest.mark.parametrize("bad", ["", "   ", None])
+    def test_assign_rejects_blank_cluster_code(self, bad):
+        client = _assignment_client()
+        client.post = MagicMock()
+        try:
+            with pytest.raises(ValueError, match="cluster_code must not be blank"):
+                client.assign(sub_id=42, cluster_code=bad, resource_ids=[1])
+            assert not client.post.called
+        finally:
+            client.close()
+
+    @pytest.mark.parametrize("bad", ["", "   ", None])
+    def test_revoke_rejects_blank_cluster_code(self, bad):
+        client = _assignment_client()
+        client.post = MagicMock()
+        try:
+            with pytest.raises(ValueError, match="cluster_code must not be blank"):
+                client.revoke(sub_id=42, cluster_code=bad, resource_ids=[1])
+            assert not client.post.called
+        finally:
+            client.close()
+
     def test_assign_rejects_bool_and_bytes(self):
         client = _assignment_client()
-        for bad in (True, b"3450"):
-            with pytest.raises(TypeError):
-                client.assign(sub_id=42, cluster_code="us-west-2", resource_ids=bad)
-        client.close()
+        try:
+            for bad in (True, b"3450"):
+                with pytest.raises(TypeError):
+                    client.assign(sub_id=42, cluster_code="us-west-2", resource_ids=bad)
+        finally:
+            client.close()
+
+    def test_assign_rejects_non_sequence_types(self):
+        client = _assignment_client()
+        try:
+            for bad in ({"instance_code": "x"}, 3.14, None):
+                with pytest.raises(TypeError):
+                    client.assign(sub_id=42, cluster_code="us-west-2", resource_ids=bad)
+        finally:
+            client.close()
+
+    def test_assign_rejects_empty_and_oversized_resource_ids(self):
+        client = _assignment_client()
+        try:
+            with pytest.raises(ValueError):
+                client.assign(sub_id=42, cluster_code="us-west-2", resource_ids=[])
+            with pytest.raises(ValueError):
+                client.assign(
+                    sub_id=42,
+                    cluster_code="us-west-2",
+                    resource_ids=list(range(51)),
+                )
+        finally:
+            client.close()
+
+    def test_revoke_rejects_empty_and_oversized_resource_ids(self):
+        client = _assignment_client()
+        try:
+            with pytest.raises(ValueError):
+                client.revoke(sub_id=42, cluster_code="us-west-2", resource_ids=[])
+            with pytest.raises(ValueError):
+                client.revoke(
+                    sub_id=42,
+                    cluster_code="us-west-2",
+                    resource_ids=list(range(51)),
+                )
+        finally:
+            client.close()
 
     def test_revoke_posts_with_body(self):
         """`revoke` 用 **POST**（与 Portal 的批量语义一致），不是 DELETE。
