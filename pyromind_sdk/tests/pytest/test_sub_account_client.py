@@ -140,7 +140,7 @@ class TestPasswordHashValidation:
         try:
             client.reset_password(
                 sub_id=42,
-                new_password_sha256=_sha256("new-password").upper(),
+                new_password_sha256="  " + _sha256("new-password").upper() + "  ",
                 password_plain="new-password",
             )
         finally:
@@ -150,6 +150,21 @@ class TestPasswordHashValidation:
             "new_password_sha256": _sha256("new-password").upper(),
             "password_plain": "new-password",
         }
+
+    def test_create_trims_matching_sha256_before_send(self):
+        client = _portal_client()
+        client.post = MagicMock(return_value={"success": True, "data": {"id": 1}})
+        try:
+            client.create_sub_account(
+                email="a@x.com",
+                display_name="A",
+                ssh_username="alice",
+                password_sha256="  " + _sha256("p") + "\n",
+                password_plain="p",
+            )
+        finally:
+            client.close()
+        assert client.post.call_args.kwargs["json_data"]["password_sha256"] == _sha256("p")
 
 
 class TestResetAccessKey:

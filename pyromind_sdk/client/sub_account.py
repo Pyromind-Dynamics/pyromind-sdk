@@ -17,18 +17,23 @@ def _assert_password_sha256_matches(
     password_sha256: str,
     password_plain: str,
     field_name: str,
-) -> None:
-    """本地校验摘要，避免调用方算错后到服务端才收到无上下文的 400。"""
+) -> str:
+    """本地校验摘要并返回去除首尾空白的值，供发送前统一归一化。
+
+    比较时不区分十六进制大小写；返回值保留原大小写，但去掉首尾空白，
+    避免校验通过后仍把带空白的摘要发给服务端。
+    """
     expected = hashlib.sha256(password_plain.encode("utf-8")).hexdigest()
-    provided = (
-        password_sha256.strip().lower()
+    normalized = (
+        password_sha256.strip()
         if isinstance(password_sha256, str)
         else ""
     )
-    if provided != expected:
+    if normalized.lower() != expected:
         raise ValueError(
             f"{field_name} does not match sha256(password_plain)"
         )
+    return normalized
 
 
 class SubAccountClient(PyroMindClient):
@@ -55,7 +60,7 @@ class SubAccountClient(PyroMindClient):
         `password_sha256` 必须等于 `sha256(password_plain)`；SDK 在发送前本地
         校验，不匹配抛 `ValueError`，避免到服务端才收到难以定位的 400。
         """
-        _assert_password_sha256_matches(
+        password_sha256 = _assert_password_sha256_matches(
             password_sha256, password_plain, "password_sha256"
         )
         response = self.post("/account", json_data={
@@ -100,7 +105,7 @@ class SubAccountClient(PyroMindClient):
         `new_password_sha256` 必须等于 `sha256(password_plain)`；SDK 在发送前
         本地校验，不匹配抛 `ValueError`。
         """
-        _assert_password_sha256_matches(
+        new_password_sha256 = _assert_password_sha256_matches(
             new_password_sha256, password_plain, "new_password_sha256"
         )
         response = self.post(
