@@ -59,6 +59,9 @@ class SubAccountClient(PyroMindClient):
 
         `password_sha256` 必须等于 `sha256(password_plain)`；SDK 在发送前本地
         校验，不匹配抛 `ValueError`，避免到服务端才收到难以定位的 400。
+
+        创建是非幂等写操作，关闭传输层 POST 重放（`retry=False`），避免网关
+        在服务端已创建后返回 5xx/超时导致重复提交及明文密码被重发。
         """
         password_sha256 = _assert_password_sha256_matches(
             password_sha256, password_plain, "password_sha256"
@@ -69,7 +72,7 @@ class SubAccountClient(PyroMindClient):
             "ssh_username": ssh_username,
             "password_sha256": password_sha256,
             "password_plain": password_plain,
-        })
+        }, retry=False)
         return self._extract_data(response)
 
     def list_sub_accounts(self, page: int = 1, page_size: int = 20) -> Dict[str, Any]:
@@ -139,8 +142,14 @@ class SubAccountClient(PyroMindClient):
         Note:
             旧 key 在同步到达各集群后失效，**不是「下一次请求立即失效」**
             （设计 §6.3.5）。
+
+            这是非幂等写操作：每次调用都会签发新 key，因此关闭传输层 POST 重放
+            （`retry=False`）。超时后是否重试由调用方显式决定。
         """
-        response = self.post(f"/account/sub_accounts/{sub_id}/reset_access_key")
+        response = self.post(
+            f"/account/sub_accounts/{sub_id}/reset_access_key",
+            retry=False,
+        )
         return self._extract_data(response)
 
     # ------------------------------------------------------------------
@@ -157,13 +166,18 @@ class SubAccountClient(PyroMindClient):
         ssh_public_key: str,
         title: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """代管添加公钥。**不接受 `parent_user_id`**——它由登录态决定。"""
+        """代管添加公钥。**不接受 `parent_user_id`**——它由登录态决定。
+
+        添加公钥不是幂等操作，关闭传输层 POST 重放（`retry=False`），
+        避免同一次提交被重放成多枚公钥。
+        """
         payload: Dict[str, Any] = {"ssh_public_key": ssh_public_key}
         if title is not None:
             payload["title"] = title
         response = self.post(
             f"/account/sub_accounts/{sub_id}/ssh_keys",
             json_data=payload,
+            retry=False,
         )
         return self._extract_data(response)
 
@@ -196,12 +210,16 @@ class SubAccountClient(PyroMindClient):
         `delete_files` 是不可逆删除开关，必须严格传 `bool`；字符串 `"false"`、
         数字或任意真值都会在本地抛 `TypeError`，避免被隐式真值转换放大成
         删除数据。
+
+        回收是不可逆写操作，关闭传输层 DELETE 重放（`retry=False`），
+        避免首次已生效但响应丢失时被重放成状态冲突。
         """
         if not isinstance(delete_files, bool):
             raise TypeError("delete_files must be a bool")
         response = self.delete(
             f"/account/sub_accounts/{sub_id}",
             params={"delete_files": "true" if delete_files else "false"},
+            retry=False,
         )
         return self._extract_data(response)
 

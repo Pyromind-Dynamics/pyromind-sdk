@@ -98,6 +98,7 @@ class TestAccountClientPaths:
         finally:
             client.close()
         assert client.post.call_args.args[0] == "/account"
+        assert client.post.call_args.kwargs["retry"] is False
 
     def test_detail_path_includes_sub_accounts_segment(self):
         path = self._calls("get_sub_account", sub_id=42)
@@ -190,6 +191,7 @@ class TestResetAccessKey:
         )
         # 新 key 只在本次响应里出现，必须原样交给调用方，不能被包装吞掉
         assert out == {"accessKey": "NEWKEY"}
+        assert client.post.call_args.kwargs["retry"] is False
 
     def test_uses_post_not_delete(self):
         """换凭据不是删除资源：动词写错会打到 `DELETE /sub_accounts/{id}`。"""
@@ -217,6 +219,7 @@ class TestSshKeyClient:
         assert client.post.call_args.kwargs["json_data"] == {
             "ssh_public_key": "ssh-ed25519 AAAA",
         }
+        assert client.post.call_args.kwargs["retry"] is False
 
     def test_add_ssh_key_includes_title_when_set(self):
         client = _portal_client()
@@ -243,6 +246,7 @@ class TestDeleteSubAccount:
             client.close()
         assert client.delete.call_args.args[0] == "/account/sub_accounts/42"
         assert client.delete.call_args.kwargs["params"] == {"delete_files": "false"}
+        assert client.delete.call_args.kwargs["retry"] is False
 
     def test_true_is_serialized_as_true(self):
         client = _portal_client()
@@ -252,6 +256,7 @@ class TestDeleteSubAccount:
         finally:
             client.close()
         assert client.delete.call_args.kwargs["params"] == {"delete_files": "true"}
+        assert client.delete.call_args.kwargs["retry"] is False
 
     @pytest.mark.parametrize("bad", ["false", 0, 1, None, [], object()])
     def test_rejects_non_bool_values_without_sending_request(self, bad):
