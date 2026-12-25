@@ -373,6 +373,29 @@ Both clients expose this service as `client.storage`.
 | `add_key()` / `list_keys()` | Add and list SSH public keys. |
 | `get_user_clusters()` | List the cluster codes enabled for the signed-in account. |
 
+### Sub accounts (`client.sub_account`)
+
+| Method | Purpose |
+| --- | --- |
+| `create_sub_account()` / `list_sub_accounts()` | Create and list sub accounts owned by the signed-in main account. |
+| `get_sub_account()` / `list_assignable_types()` | Get one sub account and list resource types that can be assigned. |
+| `reset_password()` / `read_initial_password()` | Reset a sub account password and read the initial password before its first change. |
+| `reset_access_key()` | Rotate a sub account Access Key; the new value is returned once. |
+| `list_ssh_keys()` / `add_ssh_key()` / `delete_ssh_key()` | Manage SSH public keys on behalf of a sub account. |
+| `disable_sub_account()` / `enable_sub_account()` | Freeze or restore a sub account. |
+| `delete_sub_account()` / `get_revocation()` | Start asynchronous reclamation and poll its progress. |
+
+Only the synchronous top-level client exposes `client.sub_account`.
+
+### Sub account assignments (`client.sub_account_assignments`)
+
+| Method | Purpose |
+| --- | --- |
+| `list_assignments()` | List every resource assigned to a sub account across clusters. |
+| `assign()` / `revoke()` | Grant or revoke a sub account's access to resources in one cluster. `resource_ids` accepts instance codes or numeric instance IDs and is normalized server-side. |
+
+Both assignment methods are sent through Portal; partial failures are reported per item in `results`.
+
 ### Storage API (`client.storage_api`)
 
 | Method | Purpose |

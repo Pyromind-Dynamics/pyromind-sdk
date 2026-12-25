@@ -373,6 +373,29 @@ event = decode_workflow_event(record.value)
 | `add_key()` / `list_keys()` | 添加和列出 SSH 公钥。 |
 | `get_user_clusters()` | 列出当前账户已开通的集群编码。 |
 
+### 子账号 (`client.sub_account`)
+
+| 方法 | 用途 |
+| --- | --- |
+| `create_sub_account()` / `list_sub_accounts()` | 创建子账号，列出当前主账号名下的子账号。 |
+| `get_sub_account()` / `list_assignable_types()` | 查询单个子账号详情，列出可分配的资源类型。 |
+| `reset_password()` / `read_initial_password()` | 重置子账号密码；首次改密前可回看初始密码。 |
+| `reset_access_key()` | 轮换子账号的 Access Key，新值仅在本次响应返回一次。 |
+| `list_ssh_keys()` / `add_ssh_key()` / `delete_ssh_key()` | 代管子账号的 SSH 公钥。 |
+| `disable_sub_account()` / `enable_sub_account()` | 停用或启用子账号。 |
+| `delete_sub_account()` / `get_revocation()` | 发起异步回收，并轮询回收进度。 |
+
+`client.sub_account` 仅在同步顶层客户端中提供。
+
+### 子账号资源分配 (`client.sub_account_assignments`)
+
+| 方法 | 用途 |
+| --- | --- |
+| `list_assignments()` | 列出某子账号在各集群的全部分配。 |
+| `assign()` / `revoke()` | 授予或撤销子账号对某集群资源的访问权限。`resource_ids` 支持实例代码或数字实例 ID，服务端会统一归一。 |
+
+分配与撤销均经 Portal 转发；部分失败时按条返回在 `results` 中。
+
 ### 存储 API (`client.storage_api`)
 
 | 方法 | 用途 |
