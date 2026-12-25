@@ -43,5 +43,7 @@ build/
 /skills-lock.json
 /script/sec.txt
 
-**/AGENTS.md
-**/CLAUDE.md
+# 根目录的本地 agent 指令不纳入版本管理；子目录若需提交协作文档请用具体路径，
+# 不要用 **/ 通配静默忽略整棵仓库。
+/AGENTS.md
+/CLAUDE.md
