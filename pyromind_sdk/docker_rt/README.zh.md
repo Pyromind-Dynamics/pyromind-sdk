@@ -35,7 +35,7 @@ docker-rt 的目标是让为 Docker 编写的工具无需改动即可运行。�
 | 类别 | 命令 | 说明 |
 | --- | --- | --- |
 | 系统信息 | `version`、`info`、`ps`、`inspect` | `inspect` 默认返回 Docker 结构；`DOCKER_RT_INSPECT_MODE=sandbox` 可改为沙箱原始结构。 |
-| 生命周期 | `run`、`create`、`start`、`stop`、`kill`、`restart`、`rm`、`rename`、`wait` | `run -d` 在 Sandbox 运行后返回；前台模式连接终端（见下条 attach 语义）。 |
+| 生命周期 | `run`、`create`、`start`、`stop`、`kill`、`restart`、`rm`、`rename`、`wait` | `run -d` 在 Sandbox 运行后返回；前台模式连接终端（见下条 attach 语义）。`restart` 只保证重建请求已提交，不等待 Sandbox 就绪——需等 `docker ps` 显示 `Up` 后再 `docker exec`。 |
 | Exec 与 attach | `exec`、`exec -i`、`exec -it`、`attach`、终端尺寸调整 | `exec` 走命令流并返回退出码；`-it` 走终端通道。 |
 
 > **前台 run / attach 语义**：`docker run`（前台）在 attach 会话结束时按 Docker 语义收尾——退出码回给 CLI、**沙箱被停掉**（可 `docker start` 恢复），`--rm` 会删除容器。`docker attach` / `docker start -a` 连的是已在运行的容器，断开**不会**结束它。`docker run IMG` 未给命令时，容器主进程用 `sleep infinity` 占位（同 `-d` 留在后台，跑命令用 `docker exec`）。前台 run 带命令时 PID1 同样用占位，命令只由 attach 会话里的 exec 执行一次，避免短命命令把 Pod 拖进重启/失败。真正的 PID1 stdio attach 需要 rift 协议新增能力，暂未提供。
@@ -100,7 +100,7 @@ PyroMind 后端（默认后端）没有 Kubernetes API 端口转发端点，因�
 - 按类型过滤容器：`docker ps --filter label=sandbox-type=agent`（也支持 `custom` / `osworld`）。
 - 非 agent 容器调用 `docker checkpoint *` 或 `docker start --checkpoint` 会返回 400；agent 容器创建时带 `-p`/`--publish`/`--publish-all` 也返回 400。
 - `docker checkpoint create [--leave-running] CONTAINER NAME` 创建快照：默认（`Exit=true`）创建后停止容器（本地置 `EXITED`）；带 `--leave-running`（`Exit=false`）创建后自动恢复并复检 rift 通道。
-- `docker checkpoint ls CONTAINER` 列出当前用户全部快照（可跨容器恢复，可用 `| grep` 过滤）。
+- `docker checkpoint ls CONTAINER` **不支持按容器过滤**：实际列出当前用户全部快照（可跨容器恢复，可用 `| grep` 过滤）。`CONTAINER` 参数只是 Docker CLI 语法必填，语义上仅提供全量列表。
 - `docker start --checkpoint NAME CONTAINER` 从指定快照启动：未启动（CREATED）的容器用快照创建沙箱；已停止（EXITED）的容器从快照恢复；容器已在运行时返回 409。若 CREATED 容器创建时带了 `-e`/`-v`/`--entrypoint`/Cmd/端口发布，启动返回 400（快照启动以 tag 内模板为准）。
 - `docker checkpoint rm CONTAINER NAME` 删除快照（OSS 快照与卷快照）。
 - 快照相关操作要求 daemon 声明 `Docker-Experimental: true`（`/_ping` 与 `/version` 已开启）。

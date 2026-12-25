@@ -206,7 +206,7 @@ The following tables are a complete index of the public service methods. Request
 | `list()` / `list_page()` | List sandboxes, optionally with pagination and filters. |
 | `create()` / `create_and_wait()` | Create a sandbox, optionally waiting for a target state. |
 | `get_sandbox()` | Get a sandbox by ID. |
-| `get_internal_ip()` / `get_internal_ips()` | Get one or more cluster-internal IP addresses. |
+| `get_internal_ip()` / `get_internal_ips()` | Get one or more cluster-internal IP addresses. Agent sandboxes have no Pod IP: `get_internal_ip()` raises `SANDBOX_IP_NOT_FOUND` and `get_internal_ips()` omits them. |
 | `wait_for_sandbox_status()` | Wait until a sandbox reaches a target status. |
 | `update()` / `pause()` / `resume()` / `delete()` | Change configuration or manage lifecycle. `resume()` accepts an optional `snapshot_tag` for agent sandboxes. |
 | `create_snapshot()` / `list_snapshots()` / `delete_snapshot()` / `get_snapshot()` | Agent only: trigger a snapshot (`tag_name`, `scope`, `resume_after`), list user or per-sandbox tags, delete a tag, or get one tag. |

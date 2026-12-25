@@ -339,6 +339,9 @@ class AsyncSandboxClient(PyroMindAsyncClient):
         """
         Get the internal Pod IP of a sandbox (async).
 
+        Agent sandboxes have no Pod IP; the server answers
+        ``SANDBOX_IP_NOT_FOUND``.
+
         Args:
             sandbox_id: ID of the sandbox to inspect
 
@@ -359,7 +362,8 @@ class AsyncSandboxClient(PyroMindAsyncClient):
 
         One request per 200 sandboxes instead of one request per sandbox. Only
         sandboxes the caller owns and that are currently running are returned,
-        so a missing key means "not yours", "not running" or "no IP yet".
+        so a missing key means "not yours", "not running", "no IP yet", or an
+        agent sandbox (agent type has no Pod IP).
 
         Args:
             sandbox_ids: sandbox IDs to look up

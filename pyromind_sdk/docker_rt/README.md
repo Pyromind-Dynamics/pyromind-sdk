@@ -35,7 +35,7 @@ docker-rt exists so that tools written for Docker keep working unchanged. The on
 | Area | Commands | Notes |
 | --- | --- | --- |
 | System | `version`, `info`, `ps`, `inspect` | `inspect` returns the Docker shape by default; `DOCKER_RT_INSPECT_MODE=sandbox` returns the raw sandbox object. |
-| Lifecycle | `run`, `create`, `start`, `stop`, `kill`, `restart`, `rm`, `rename`, `wait` | `run -d` returns once the sandbox is running; foreground mode attaches a terminal (see the attach note below). |
+| Lifecycle | `run`, `create`, `start`, `stop`, `kill`, `restart`, `rm`, `rename`, `wait` | `run -d` returns once the sandbox is running; foreground mode attaches a terminal (see the attach note below). `restart` returns after recreating the workload, not after readiness — wait for `docker ps` to show `Up` before `docker exec`. |
 | Exec and attach | `exec`, `exec -i`, `exec -it`, `attach`, terminal resize | `exec` uses the command stream and reports an exit code; `-it` uses the terminal channel. |
 
 > **Foreground run / attach semantics**: a foreground `docker run` finishes like Docker when the attach session ends — the exit code is returned to the CLI and the **sandbox is stopped** (resumable with `docker start`); `--rm` removes the container. `docker attach` / `docker start -a` target an already-running container and disconnecting does not stop it. `docker run IMG` without a command keeps the container alive with a `sleep infinity` placeholder (like `-d`; run commands via `docker exec`). A foreground run with a command keeps the same placeholder as PID 1 and runs the command once through the attach session's exec, so a short-lived command cannot crash-loop the Pod. True PID1 stdio attach needs a new capability in the rift protocol and is not provided yet.
@@ -100,7 +100,7 @@ Also unavailable: UDP publishing, privileged execution, Docker detach-key handli
 - Filter containers by type with `docker ps --filter label=sandbox-type=agent` (`custom` / `osworld` also work).
 - Non-agent containers calling `docker checkpoint *` or `docker start --checkpoint` return 400; agent containers created with `-p` / `--publish` / `--publish-all` return 400.
 - `docker checkpoint create [--leave-running] CONTAINER NAME` creates a snapshot: by default (`Exit=true`) the container is stopped locally (`EXITED`) afterwards; with `--leave-running` (`Exit=false`) it resumes and re-verifies the rift channel.
-- `docker checkpoint ls CONTAINER` lists all snapshots of the current user (recoverable across containers; pipe through `grep` to filter).
+- `docker checkpoint ls CONTAINER` does **not** filter by container: it lists all snapshots of the current user (recoverable across containers; pipe through `grep` to filter). Per-container listing is not supported; the CONTAINER argument is required by the Docker CLI syntax but only all-user listing semantics are provided.
 - `docker start --checkpoint NAME CONTAINER` boots from a snapshot: a CREATED container is created with `snapshot_tag`, an EXITED container resumes from it, and a RUNNING container returns 409. A CREATED container with create-time `-e` / `-v` / `--entrypoint` / Cmd / port publishing returns 400, because snapshot boot uses the template stored in the tag.
 - `docker checkpoint rm CONTAINER NAME` deletes the snapshot (OSS + volume snapshot).
 - Snapshot operations require the daemon to advertise `Docker-Experimental: true` (`/_ping` and `/version` do).

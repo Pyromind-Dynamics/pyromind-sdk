@@ -206,7 +206,7 @@ models = await client.get_models()
 | `list()` / `list_page()` | 列出沙箱，支持筛选和分页。 |
 | `create()` / `create_and_wait()` | 创建沙箱，并可等待其到达目标状态。 |
 | `get_sandbox()` | 按 ID 获取沙箱详情。 |
-| `get_internal_ip()` / `get_internal_ips()` | 获取一个或多个集群内网 IP。 |
+| `get_internal_ip()` / `get_internal_ips()` | 获取一个或多个集群内网 IP。Agent 类型沙箱没有 Pod IP：`get_internal_ip()` 返回 `SANDBOX_IP_NOT_FOUND`，`get_internal_ips()` 会省略该项。 |
 | `wait_for_sandbox_status()` | 等待沙箱到达指定状态。 |
 | `update()` / `pause()` / `resume()` / `delete()` | 更新配置或管理沙箱生命周期；`resume()` 对 agent 沙箱支持可选 `snapshot_tag`。 |
 | `create_snapshot()` / `list_snapshots()` / `delete_snapshot()` / `get_snapshot()` | 仅 agent：打快照（支持 `tag_name`、`scope`、`resume_after`）、列出用户/单沙箱快照 tag、删除 tag、查询单个 tag。 |
