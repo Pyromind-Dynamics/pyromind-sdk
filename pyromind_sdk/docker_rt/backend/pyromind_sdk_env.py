@@ -38,11 +38,17 @@ from pyromind_sdk.client.models import (
     ResourceConfig,
     SandboxExecStreamChunk,
     SandboxRequest,
+    SandboxStartType,
     SandboxType,
     VolumeMount,
 )
 from .archive import validate_tar_file, validate_tar_members
 from pyromind_sdk.common.utils import api_base_url_for_cluster
+from pyromind_sdk.exec_stream import (
+    async_fetch_exec_stream_token,
+    build_exec_stream_websocket_url,
+    iter_exec_stream_async,
+)
 from ...log_redaction import redact_text
 from .portforward import parse_publish_spec
 from ...rift.config import load_rift_config
@@ -71,7 +77,7 @@ _cleanup_locks_guard = threading.Lock()
 _SDK_API_ERRORS = (PyroMindAPIError, PyroMindAsyncAPIError)
 
 DEFAULT_CPU = "1"
-DEFAULT_MEMORY = "2Gi"
+DEFAULT_MEMORY = "8Gi"
 _CLEANUP_RUNNING_STATUS = "running"
 _CLEANUP_RETRY_ATTEMPTS = 60
 _CLEANUP_DELETE_RETRY_DELAY_S = 1.0
@@ -359,6 +365,31 @@ class _OneShotWs:
         self._started = True
 
 
+SANDBOX_TYPE_LABEL = "sandbox-type"
+
+
+def normalize_sandbox_type(value: Any, *, default: str = "custom") -> str:
+    """Normalize a sandbox type token.
+
+    Accepts ``agent``, ``custom`` and ``osworld``. Empty values fall back to
+    ``default``.
+    """
+    raw = getattr(value, "value", value)
+    token = str(raw or "").strip().lower()
+    if not token:
+        return default
+    if token in {"agent", "custom", "osworld"}:
+        return token
+    raise ValueError(
+        f"unsupported sandbox type {raw!r}; expected agent, custom or osworld"
+    )
+
+
+def resolve_docker_rt_sandbox_type(labels: dict[str, Any] | None = None) -> str:
+    """Resolve docker-rt sandbox type from the container label (default custom)."""
+    return normalize_sandbox_type((labels or {}).get(SANDBOX_TYPE_LABEL))
+
+
 class PyromindSDK:
     """Docker-rt environment adapter backed by the PyroMind sandbox OpenAPI."""
 
@@ -382,6 +413,7 @@ class PyromindSDK:
         name: str | None = None,
         image: str | None = None,
         sandbox_type: Any = None,
+        snapshot_tag: str | None = None,
         resources: ResourceConfig | None = None,
         status: str | None = None,
         configuration: Any | None = None,
@@ -404,9 +436,8 @@ class PyromindSDK:
         obj.pod_name = sandbox_id
         obj.name = name
         obj.image = image or ""
-        obj.sandbox_type = (
-            getattr(sandbox_type, "value", sandbox_type) or ""
-        )
+        obj.sandbox_type = normalize_sandbox_type(sandbox_type, default="custom")
+        obj.snapshot_tag = snapshot_tag
         obj.namespace = None
         obj.env = {}
         obj.working_dir = "/"
@@ -460,6 +491,8 @@ class PyromindSDK:
         gpu_card: str | None = None,
         ready_timeout: int = 600,
         ready_check_interval: int = 3,
+        sandbox_type: Any = None,
+        snapshot_tag: str | None = None,
         logger: logging.Logger | None = None,
         client: AsyncSandboxClient | None = None,
         **kwargs: Any,
@@ -468,6 +501,8 @@ class PyromindSDK:
         self.image = image
         self.name = name
         self.namespace = namespace
+        self.sandbox_type = normalize_sandbox_type(sandbox_type)
+        self.snapshot_tag = snapshot_tag
         self.env = dict(env or {})
         self.working_dir = working_dir
         self.command = list(command or [])
@@ -531,8 +566,17 @@ class PyromindSDK:
             gpu_card=kwargs.get("gpu_card"),
             command=obj.command,
             entrypoint=obj.entrypoint,
+            snapshot_tag=kwargs.get("snapshot_tag"),
         )
         return obj
+
+    def _sandbox_type_enum(self) -> SandboxType:
+        token = normalize_sandbox_type(getattr(self, "sandbox_type", None))
+        if token == "agent":
+            return SandboxType.AGENT
+        if token == "osworld":
+            return SandboxType.OSWORLD
+        return SandboxType.CUSTOM
 
     # ---- construction helpers -------------------------------------------
 
@@ -580,31 +624,88 @@ class PyromindSDK:
         env: dict[str, str] | None = None,
         command: list[str] | None = None,
         entrypoint: list[str] | None = None,
+        snapshot_tag: str | None = None,
     ) -> None:
-        request = SandboxRequest(
-            sandbox_type=SandboxType.CUSTOM,
-            name=name,
-            image=image,
-            resources=ResourceConfig(
-                cpu=cpu_limit or DEFAULT_CPU,
-                memory=memory_limit or DEFAULT_MEMORY,
-                gpu=gpu,
-                gpu_card=gpu_card,
-            ),
-            volume_mounts=self._to_volume_mounts(binds, mounts),
-            port_mappings=self._to_port_mappings(
-                port_bindings,
-                exposed_ports,
-                publish_all_ports,
-            ),
-            # `docker run -e`：容器环境变量。以前这里没有这个字段 ⇒ docker-rt 的
-            # `docker inspect` 里有 Config.Env、容器里却读不到（`<unset>`）。
-            env=dict(env) if env else None,
-            # `docker run IMG cmd` / `--entrypoint`：平台用它们和镜像 config
-            # 解析出最终 argv，交给 rift-client --supervise 当 PID1 执行。
-            command=list(command) if command else None,
-            entrypoint=list(entrypoint) if entrypoint is not None else None,
-        )
+        sandbox_type = self._sandbox_type_enum()
+        snapshot_tag = str(snapshot_tag or "").strip() or None
+        if sandbox_type is SandboxType.AGENT and not snapshot_tag and not image:
+            raise ValueError("image is required for agent sandboxes")
+        if sandbox_type is not SandboxType.AGENT and snapshot_tag:
+            raise ValueError(
+                "snapshot_tag is only supported for agent sandboxes"
+            )
+        if sandbox_type is SandboxType.AGENT and not snapshot_tag and (
+            port_bindings or exposed_ports or publish_all_ports
+        ):
+            raise ValueError(
+                "agent sandboxes do not support port publishing "
+                "(-p / --publish / --publish-all)"
+            )
+        if sandbox_type is SandboxType.AGENT and snapshot_tag:
+            # 快照启动：Agent 模板/配置以 tag 为准，不能与 command/env/mount 混用。
+            rejected = [
+                flag
+                for flag, value in (
+                    ("-e/--env", env),
+                    ("command", command),
+                    ("--entrypoint", entrypoint),
+                    ("-v/--volume", binds or mounts),
+                    ("-p/--publish", port_bindings or exposed_ports or publish_all_ports),
+                )
+                if value
+            ]
+            if rejected:
+                raise ValueError(
+                    "agent snapshot start cannot be combined with "
+                    + ", ".join(rejected)
+                )
+            request = SandboxRequest(
+                sandbox_type=sandbox_type,
+                start_type=SandboxStartType.SNAPSHOT,
+                snapshot_tag=snapshot_tag,
+                name=name,
+                image=image or None,
+                resources=ResourceConfig(
+                    cpu=cpu_limit or DEFAULT_CPU,
+                    memory=memory_limit or DEFAULT_MEMORY,
+                    gpu=gpu,
+                    gpu_card=gpu_card,
+                ),
+            )
+        else:
+            request = SandboxRequest(
+                sandbox_type=sandbox_type,
+                start_type=(
+                    SandboxStartType.IMAGE
+                    if sandbox_type is SandboxType.AGENT
+                    else None
+                ),
+                name=name,
+                image=image or None,
+                resources=ResourceConfig(
+                    cpu=cpu_limit or DEFAULT_CPU,
+                    memory=memory_limit or DEFAULT_MEMORY,
+                    gpu=gpu,
+                    gpu_card=gpu_card,
+                ),
+                volume_mounts=self._to_volume_mounts(binds, mounts),
+                port_mappings=(
+                    None
+                    if sandbox_type is SandboxType.AGENT
+                    else self._to_port_mappings(
+                        port_bindings,
+                        exposed_ports,
+                        publish_all_ports,
+                    )
+                ),
+                # `docker run -e`：容器环境变量。以前这里没有这个字段 ⇒ docker-rt 的
+                # `docker inspect` 里有 Config.Env、容器里却读不到（`<unset>`）。
+                env=dict(env) if env else None,
+                # `docker run IMG cmd` / `--entrypoint`：平台用它们和镜像 config
+                # 解析出最终 argv，交给 rift-client --supervise 当 PID1 执行。
+                command=list(command) if command else None,
+                entrypoint=list(entrypoint) if entrypoint is not None else None,
+            )
         try:
             response = await self._client.create(request)
         except _SDK_API_ERRORS as exc:
@@ -780,17 +881,54 @@ class PyromindSDK:
         cwd: str,
         timeout: int | None,
     ) -> AsyncIterator[SandboxExecStreamChunk]:
-        """middleware exec-stream 通道（docker-rt 已知 rift 不可达时的回退）。"""
-        async for chunk in self._client.exec_command_stream(
-            self.sandbox_id,
-            argv,
+        """middleware exec-stream 通道（docker-rt 已知 rift 不可达时的回退）。
+
+        直接调用 middleware exec-stream 传输，不经过 SandboxClient.exec_command_stream
+        （后者已只允许 rift）。
+        """
+        exchange_base = getattr(self._client, "exchange_base_url", None)
+        if not isinstance(exchange_base, str) or not exchange_base:
+            exchange_base = self._client.base_url
+
+        async def _exchange() -> tuple[str, str]:
+            token, api_base_url, _ = await async_fetch_exec_stream_token(
+                exchange_base,
+                self.sandbox_id,
+                self._client.api_key,
+                self._client.cluster,
+            )
+            return token, api_base_url
+
+        token, api_base_url = await _exchange()
+        url = build_exec_stream_websocket_url(api_base_url, self.sandbox_id)
+
+        async def _refresh_token() -> str:
+            refreshed, _, _ = await async_fetch_exec_stream_token(
+                exchange_base,
+                self.sandbox_id,
+                self._client.api_key,
+                self._client.cluster,
+            )
+            return refreshed
+
+        async for chunk in iter_exec_stream_async(
+            url=url,
+            token=token,
+            command=argv,
             cwd=cwd or self.working_dir,
             timeout=timeout,
             tty=tty,
-            # 明确告诉客户端不要再尝试 rift：这一跳本来就是回退。
-            use_rift=False,
+            refresh_token=_refresh_token,
         ):
-            yield chunk
+            if getattr(chunk, "type", None) == "exit":
+                yield SandboxExecStreamChunk(
+                    type="exit",
+                    data=getattr(chunk, "data", ""),
+                    returncode=getattr(chunk, "returncode", None),
+                    channel="middleware",
+                )
+            else:
+                yield chunk
 
     async def ping_rift_version(self) -> str | None:
         """Build string reported by the injected rift-client (None when down).
@@ -1082,7 +1220,7 @@ class PyromindSDK:
             return "Running"
         if status == "notfound":
             return "NotFound"
-        if status in {"stopped", "paused"}:
+        if status in {"stopped", "paused", "suspended"}:
             self._terminal_phase = "Succeeded"
             return "Succeeded"
         if status in {"failed", "error"}:
@@ -1311,7 +1449,7 @@ class PyromindSDK:
         await self._client.pause(self.sandbox_id)
         self.sandbox_status = "Stopped"
 
-    async def resume(self) -> None:
+    async def resume(self, snapshot_tag: str | None = None) -> None:
         if not self.sandbox_id:
             raise RuntimeError("sandbox is not started")
         # resume creates a brand-new Pod: the platform injects rift-client as
@@ -1320,9 +1458,56 @@ class PyromindSDK:
         # let _start_record re-fetch credentials via connect_rift.
         await self._close_rift()
         self.rift_ready = False
-        response = await self._client.resume(self.sandbox_id)
+        if snapshot_tag is None:
+            # 从快照创建的实例默认沿用创建时的 tag，避免 docker restart 回落模板 golden。
+            snapshot_tag = getattr(self, "snapshot_tag", None)
+        if snapshot_tag is not None:
+            response = await self._client.resume(
+                self.sandbox_id, snapshot_tag=snapshot_tag
+            )
+        else:
+            response = await self._client.resume(self.sandbox_id)
         self._bind_response(response)
         self._terminal_phase = None
+
+    async def create_snapshot(
+        self,
+        tag_name: str,
+        *,
+        resume_after: bool = True,
+    ):
+        """Create a snapshot for this agent sandbox."""
+        if not self.sandbox_id:
+            raise RuntimeError("sandbox is not started")
+        response = await self._client.create_snapshot(
+            self.sandbox_id,
+            tag_name=tag_name,
+            resume_after=resume_after,
+        )
+        status = getattr(response, "status", None)
+        if status:
+            self.sandbox_status = str(status)
+        resolved_tag = str(
+            getattr(response, "tag_name", None)
+            or getattr(response, "tag", None)
+            or tag_name
+            or ""
+        ).strip()
+        if resolved_tag:
+            self.snapshot_tag = resolved_tag
+        return response
+
+    async def list_snapshots(self, *, sandbox_id: str | None = None):
+        return await self._client.list_snapshots(sandbox_id or self.sandbox_id)
+
+    async def delete_snapshot(self, tag_name: str) -> bool:
+        name = str(tag_name or "").strip()
+        if not name:
+            raise ValueError("tag_name is required")
+        deleted = await self._client.delete_snapshot(name)
+        if deleted and getattr(self, "snapshot_tag", None) == name:
+            self.snapshot_tag = None
+        return deleted
 
     async def archive_path_stat(self, path: str) -> dict[str, Any] | None:
         """Docker-style path stat for k8s-middleware via shell exec."""
@@ -1723,7 +1908,7 @@ class PyromindSDK:
             raise RuntimeError("sandbox is not started")
         sandbox = await self._client.get_sandbox(self.sandbox_id)
         return SandboxRequest(
-            sandbox_type=SandboxType.CUSTOM,
+            sandbox_type=self._sandbox_type_enum(),
             name=sandbox.name or self.name,
             image=sandbox.image or self.image,
             resources=sandbox.resources or self._resources,

@@ -11,23 +11,10 @@ import pytest
 
 def _clear(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in (
-        "DOCKER_RT_BUILD_REGISTRY",
         "DOCKER_RT_REGISTRY_CLUSTER",
         "DOCKER_RT_CLUSTER",
         "PYROMIND_CLUSTER",
         "DOCKER_RT_KUBE_CONTEXT",
-        "DOCKER_RT_REGISTRY_NAMESPACE",
-        "DOCKER_RT_REGISTRY_USERNAME",
-        "DOCKER_RT_REGISTRY_PASSWORD",
-        "DOCKER_RT_REGISTRY_DOCKERCONFIG",
-        "DOCKER_RT_ACR_ACCESS_KEY_ID",
-        "DOCKER_RT_ACR_ACCESS_KEY_SECRET",
-        "DOCKER_RT_ACR_INSTANCE_ID",
-        "DOCKER_RT_ACR_REGION_ID",
-        "DOCKER_RT_ACR_AUTO_CREATE_REPO",
-        "DOCKER_RT_ACR_REPO_PUBLIC",
-        "ALIBABA_CLOUD_ACCESS_KEY_ID",
-        "ALIBABA_CLOUD_ACCESS_KEY_SECRET",
         "DOCKER_RT_BUILD_REGISTRY_INSECURE",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -36,15 +23,6 @@ def _clear(monkeypatch: pytest.MonkeyPatch) -> None:
 # --------------------------------------------------------------------------
 # prefix resolution
 # --------------------------------------------------------------------------
-
-
-def test_explicit_registry_wins_over_profile(monkeypatch: pytest.MonkeyPatch) -> None:
-    from ..backend import registry_push
-
-    _clear(monkeypatch)
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_CLUSTER", "cn-east-1")
-    monkeypatch.setenv("DOCKER_RT_BUILD_REGISTRY", "reg.example.com/rt/")
-    assert registry_push.build_registry() == "reg.example.com/rt"
 
 
 def test_acr_profile_resolves_namespace_from_profile(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -59,17 +37,14 @@ def test_acr_profile_resolves_namespace_from_profile(monkeypatch: pytest.MonkeyP
     )
 
 
-def test_dockerhub_profile_requires_an_explicit_namespace(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dockerhub_profile_has_no_default_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from ..backend import registry_push
 
     _clear(monkeypatch)
     monkeypatch.setenv("DOCKER_RT_REGISTRY_CLUSTER", "us-west-1")
-    with pytest.raises(registry_push.RegistryConfigError) as excinfo:
-        registry_push.build_registry()
-    assert "DOCKER_RT_REGISTRY_NAMESPACE" in str(excinfo.value)
-
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_NAMESPACE", "my-user")
-    assert registry_push.build_registry() == "docker.io/my-user"
+    assert registry_push.build_registry() == ""
 
 
 def test_unknown_cluster_falls_back_to_generic(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -170,7 +145,7 @@ def test_registry_prefix_error_catches_a_host_only_acr_prefix(
 ) -> None:
     """ACR 必须 ``<host>/<namespace>/<repo>``；只给 host 会把 repo 名当成 namespace。
 
-    2026-10-09 实测：用户设 ``DOCKER_RT_BUILD_REGISTRY=pyromind-registry.cn-shanghai.cr.aliyuncs.com``，
+    2026-10-09 实测：用户设的前缀只有公网 host，
     推 ``…/my-console:dev-5``（少了 ``/my-team``）→ kaniko 构建 91 秒全成功，
     最后一行才 ``401 Unauthorized``；而同一个 host 的 ``docker login`` 是成功的。
     这条要在**构建之前**拒绝，并告诉用户该写什么。
@@ -234,7 +209,6 @@ def test_registry_prefix_error_is_acr_only(monkeypatch: pytest.MonkeyPatch) -> N
 
     _clear(monkeypatch)
     monkeypatch.setenv("DOCKER_RT_REGISTRY_CLUSTER", "us-west-2")
-    monkeypatch.setenv("DOCKER_RT_REGISTRY_NAMESPACE", "my-user")
     assert registry_push.registry_prefix_error("docker.io") is None
 
 
@@ -244,17 +218,21 @@ def test_unknown_env_warnings_name_the_typo() -> None:
 
     warnings = registry_push.unknown_env_warnings(
         {
-            "DOCKER_RT_REGISTRY_NAMESPCAE": "oops",
-            "DOCKER_RT_ACR_ACCESS_KEY_ID": "legacy",
+            "DOCKER_RT_REGISTRY_CLUSTRE": "oops",
+            "DOCKER_RT_REGISTRY_LEGACY": "removed",
+            "DOCKER_RT_ACR_LEGACY": "legacy",
+            "ALIBABA_CLOUD_LEGACY": "legacy",
             "PATH": "/usr/bin",
             "SOMETHING_ELSE": "not ours",
         }
     )
     text = "\n".join(warnings)
-    assert "DOCKER_RT_REGISTRY_NAMESPCAE" in text
-    assert "did you mean DOCKER_RT_REGISTRY_NAMESPACE?" in text
-    # ACR 自动建仓已移除，这类变量不再被读取，必须如实报告
-    assert "DOCKER_RT_ACR_ACCESS_KEY_ID" in text
+    assert "DOCKER_RT_REGISTRY_CLUSTRE" in text
+    assert "did you mean DOCKER_RT_REGISTRY_CLUSTER?" in text
+    # 不再被读取的旧变量必须如实报告
+    assert "DOCKER_RT_REGISTRY_LEGACY" in text
+    assert "DOCKER_RT_ACR_LEGACY" in text
+    assert "ALIBABA_CLOUD_LEGACY" in text
     assert "never reads it" in text
     assert "PATH" not in text
     assert "SOMETHING_ELSE" not in text

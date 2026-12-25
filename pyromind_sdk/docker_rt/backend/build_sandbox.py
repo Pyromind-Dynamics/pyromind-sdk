@@ -58,7 +58,6 @@ from pathlib import Path
 from typing import Any, AsyncIterator, NamedTuple
 
 from . import buildkit, context_staging, kaniko, registry_push
-from .registry_push import RegistryConfigError
 
 logger = logging.getLogger("docker_rt.build_sandbox")
 
@@ -111,14 +110,12 @@ def build_executor() -> str:
 
 
 def sandbox_cpu_limit() -> str:
-    # The platform rejects a custom sandbox whose CPU:memory is not 1:2
-    # ("Sandbox CPU:memory must be 1:2") unless the account is admin, so this
-    # default must stay paired with sandbox_memory_limit() (8 cpu / 16Gi).
-    return _env("DOCKER_RT_BUILD_SANDBOX_CPU", "8")
+    # 平台对非管理员强制 CPU:memory = 1:8，默认值必须成对（4 cpu / 32Gi）。
+    return _env("DOCKER_RT_BUILD_SANDBOX_CPU", "4")
 
 
 def sandbox_memory_limit() -> str:
-    return _env("DOCKER_RT_BUILD_SANDBOX_MEMORY", "16Gi")
+    return _env("DOCKER_RT_BUILD_SANDBOX_MEMORY", "32Gi")
 
 
 def sandbox_ready_timeout() -> int:
@@ -183,7 +180,7 @@ def keep_sandbox() -> bool:
 
     A failed build is exactly when the sandbox is worth inspecting (OOMKilled,
     evicted, disk full). Successful builds are always cleaned up: keeping every
-    sandbox would leak a 16Gi/4cpu pod per build. Set the env to ``false`` to
+    sandbox would leak a 32Gi/4cpu pod per build. Set the env to ``false`` to
     clean up failures too.
     """
     return _env("DOCKER_RT_BUILD_SANDBOX_KEEP", "true").lower() in {
@@ -1028,7 +1025,7 @@ async def build_in_sandbox(
 ) -> AsyncIterator[dict[str, Any]]:
     """Build and push; a sandbox that dies without an exit code is retried once
     with doubled resources (users cannot be expected to tune MAX_JOBS or the
-    limit). CPU doubles with memory because the platform enforces 1:2.
+    limit). CPU doubles with memory because the platform enforces 1:8.
     """
     memory = sandbox_memory_limit()
     cpu = sandbox_cpu_limit()
@@ -1113,14 +1110,9 @@ async def _build_once(
     if context_warning:
         yield {"stream": context_warning}
 
-    try:
-        registry = registry_push.build_registry()
-    except RegistryConfigError:
-        # 构建不再自动推送：前缀解析失败不是构建失败。短 tag 原样保留，
-        # 之后由显式的 `docker push` 决定它落到哪个仓库。
-        registry = ""
-
-    aliases, error = resolve_targets(tags, registry=registry)
+    # 构建 tag 由用户自己填写完整镜像引用（registry/namespace/repo:tag），
+    # docker-rt 不再自动补仓库前缀；推送统一由显式 docker push 完成。
+    aliases, error = resolve_targets(tags, registry="")
     if error:
         yield buildkit.error_event(error)
         return

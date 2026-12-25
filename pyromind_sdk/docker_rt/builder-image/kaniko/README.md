@@ -164,20 +164,12 @@ docker.io/pyrominddynamics/kaniko-executor-pyromind:<BUILD_VERSION>
 脚本会把 `build_sandbox.py` 里上海那条的版本号**一起改掉**，所以只要 ACR 上确实有这个 tag，
 上海集群下次构建就会用新 executor。**推漏了就会 `ImagePullBackOff`。**
 
-ACR 企业版建仓走 POP OpenAPI，需要三样**不同的**东西：
-registry 密码（push 用）、AccessKey 对（建仓用）、实例 ID（`cri-xxxx`，企业版必填）。
-
-两种做法：
+ACR 企业版仓库需要提前手工创建（docker-rt 不再自动建仓）：
 
 - **控制台手工建**：ACR 控制台 → 实例 → 命名空间 `pyromind` → 仓库 `kaniko-executor-pyromind`
-- **让 docker-rt 自动建**：给 docker-rt 的 Deployment 配上这三个（名字都是全的，**别简写**）
-  ```
-  DOCKER_RT_ACR_ACCESS_KEY_ID=<AccessKey ID>
-  DOCKER_RT_ACR_ACCESS_KEY_SECRET=<AccessKey Secret>
-  DOCKER_RT_ACR_INSTANCE_ID=cri-xxxxxxxxxxxx
-  ```
-  ⚠️ `DOCKER_RT_ACR_SECRET` **不存在**；写错的变量会被静默忽略，建仓就悄悄被跳过了，
-  而 ACR 对"仓库不存在"也是回 `401 UNAUTHORIZED`，很容易误判成凭据问题。
+
+应用镜像由用户自行 `docker login` 后构建并推送完整镜像引用（`docker build -t <registry>/<namespace>/<repo>:<tag>` + `docker push`）；
+docker-rt 不再读取 registry 前缀、命名空间或推送凭据类环境变量，凭据只来自 Docker CLI 配置。
 
 ## 4. 部署：把地址告诉 docker-rt
 
@@ -190,18 +182,8 @@ DOCKER_RT_BUILD_IMAGE=pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind
 # 或（西部集群走 Docker Hub）
 # DOCKER_RT_BUILD_IMAGE=docker.io/pyrominddynamics/kaniko-executor-pyromind:0.0.4
 
-# ⚠️ 下面这组是「**应用镜像**短 tag 的推送前缀」，和上面的 executor 镜像无关 ——
-#    但同样**必须是这个集群能到的 registry**：上海节点到不了 docker.io（DNS 被投毒）。
-#    写成 docker.io/xxx 的话，构建会在开始前就被 DOCKER_RT_BUILD_PUSH_CHECK 拦下来。
-DOCKER_RT_BUILD_REGISTRY=pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind
-DOCKER_RT_REGISTRY_USERNAME=<该 registry 的用户名>
-DOCKER_RT_REGISTRY_PASSWORD=<该 registry 的密码 / 临时 token>
-# 凭据只有这两行来源，没有 config.json 回退（DOCKER_RT_REGISTRY_DOCKERCONFIG 已移除）。
-# 推送由 daemon 在构建沙箱销毁之后执行，凭证不进构建容器。
+# 应用镜像的 tag 需写成完整引用（registry/namespace/repo:tag），凭证由 docker login 写入 ~/.docker/config.json。
 ```
-
-> 上海集群要设的完整变量清单（含只出归档、跳过检查两种退路）见
-> `docker_rt/README.zh.md` 的「cn-east-1（上海集群）推送需要设的环境变量」。
 
 改完**重启 docker-rt**（环境变量是进程启动时读的）。
 

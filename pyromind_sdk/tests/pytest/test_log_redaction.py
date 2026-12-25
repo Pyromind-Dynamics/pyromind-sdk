@@ -40,7 +40,7 @@ from pyromind_sdk.log_redaction import (
         "apikey",
         "apiKey",
         "PYROMIND_API_KEY",
-        "DOCKER_RT_REGISTRY_PASSWORD",
+        "SERVICE_PASSWORD",
         "DOCKER_HUB_AUTH",
         "authorization",
         "identitytoken",

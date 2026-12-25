@@ -37,6 +37,8 @@ _STREAM_CHUNK = 256 * 1024
 
 #: CF/higress 会按空闲回收长连接：每 20s 补一个控制帧（与 console 同口径）。
 _KEEPALIVE_S = 20.0
+#: 连续这么多次 ping 没收到任何回帧，判定链路半死并主动关闭连接。
+_MAX_MISSED_PONGS = 2
 #: 握手 + 首帧应答的上限；网关侧 wsAuthTimeout 是 5s。
 _HANDSHAKE_TIMEOUT_S = 10.0
 
@@ -124,6 +126,11 @@ class RiftWsExecSession:
         self._keepalive: Optional[asyncio.Task[Any]] = None
         self._owned_session = owned_session
         self._closed = False
+        self._pong_event = asyncio.Event()
+        self._keepalive_error: Optional[BaseException] = None
+        # 当前是否正在 await 下一条 WS 消息：消费方在循环体里阻塞时为 False，
+        # 此时不该把「pong 没被消费」误判成链路半死。
+        self._reading = False
 
     async def write_stdin(self, data: bytes) -> None:
         if data:
@@ -150,9 +157,42 @@ class RiftWsExecSession:
             self._closed = True
 
     async def _keepalive_loop(self) -> None:
+        misses = 0
+        loop = asyncio.get_running_loop()
         while not self._closed:
-            await asyncio.sleep(self._keepalive_s)
+            started = loop.time()
+            self._pong_event.clear()
             await self.ping()
+            if self._closed:
+                return
+            try:
+                await asyncio.wait_for(
+                    self._pong_event.wait(), timeout=self._keepalive_s
+                )
+                misses = 0
+            except asyncio.TimeoutError:
+                if not self._reading:
+                    # 消费方暂停拉取 frames()（例如阻塞在循环体里），pong 可能
+                    # 只是还躺在 transport 缓冲里，不能据此判链路已死。
+                    misses = 0
+                else:
+                    misses += 1
+                    if misses >= _MAX_MISSED_PONGS:
+                        # 连续多次 ping 无任何回帧：链路已半死，主动关闭让
+                        # frames() 立刻报错，调用方不会永久阻塞在等待输出上。
+                        self._keepalive_error = RiftUnavailable(
+                            "rift ws tunnel stopped answering keepalive pings"
+                        )
+                        self._closed = True
+                        try:
+                            await self._ws.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return
+            # 固定以 ping 开始时间为周期，等待 pong 的耗时从下一轮 sleep 扣除。
+            delay = self._keepalive_s - (loop.time() - started)
+            if delay > 0:
+                await asyncio.sleep(delay)
 
     def _start_keepalive(self) -> None:
         if self._keepalive_s > 0 and self._keepalive is None:
@@ -162,7 +202,20 @@ class RiftWsExecSession:
         """把 WS 帧还原成 ExecFrame，调用方逻辑与原来的 gRPC 路径一样。"""
         self._start_keepalive()
         try:
-            async for msg in self._ws:
+            while True:
+                self._reading = True
+                try:
+                    msg = await self._ws.receive()
+                finally:
+                    self._reading = False
+                if msg.type in (
+                    aiohttp.WSMsgType.CLOSE,
+                    aiohttp.WSMsgType.CLOSING,
+                    aiohttp.WSMsgType.CLOSED,
+                ):
+                    break
+                # 任何回帧都说明链路还活着（尤其包括 ping 的 pong）。
+                self._pong_event.set()
                 if msg.type == aiohttp.WSMsgType.BINARY:
                     data = bytes(msg.data)
                     if not data:
@@ -201,14 +254,16 @@ class RiftWsExecSession:
                     raise RiftUnavailable(
                         f"rift ws transport error: {self._ws.exception()}"
                     )
-            # aiohttp 的 async for 遇到 CLOSE/CLOSING/CLOSED 直接
-            # StopAsyncIteration，循环体看不到关闭帧；走到这里说明没收到
-            # exit 帧，用 close_code 兜底，别让 exec 静默“成功”。
+            # 收到 CLOSE/CLOSING/CLOSED，走到这里说明没收到 exit 帧，
+            # 用 close_code 兜底，别让 exec 静默“成功”。
+            if self._keepalive_error is not None:
+                raise self._keepalive_error
             raise _close_error(
                 int(getattr(self._ws, "close_code", 0) or 0),
                 getattr(self._ws, "close_reason", ""),
             )
         finally:
+            self._reading = False
             await self.cancel()
 
     async def cancel(self) -> None:
@@ -267,14 +322,24 @@ class RiftWsClient:
         return f"{_ws_host(self.cfg)}{path}?sandbox_id={self.sandbox_id}"
 
     async def _open_ws(
-        self, path: str, *, dedicated: bool = False
+        self,
+        path: str,
+        *,
+        dedicated: bool = False,
+        handshake_timeout: Optional[float] = None,
     ) -> tuple[aiohttp.ClientWebSocketResponse, Optional[aiohttp.ClientSession]]:
         """拨一条 WS，返回 ``(ws, 需要调用方关闭的 session)``。
 
         ``dedicated=True`` 给 exec/cp 这种长连接单独开一个 ClientSession：
         健康检查重连会关掉共享 session，若 exec 也挂在上面，一次 ping 抖动就会
         把用户正在用的终端掐断（2026-11-23 实测到的 exec -it 退出异常）。
+        ``handshake_timeout`` 覆盖建连与首帧应答的等待上限。
         """
+        timeout = (
+            _HANDSHAKE_TIMEOUT_S
+            if handshake_timeout is None
+            else float(handshake_timeout)
+        )
         session = self._new_session() if dedicated else await self._http()
         owned = session if dedicated else None
         try:
@@ -287,7 +352,7 @@ class RiftWsClient:
                         ssl=self._ssl,
                         headers=_trace_headers(),
                     ),
-                    timeout=_HANDSHAKE_TIMEOUT_S,
+                    timeout=timeout,
                 )
             except aiohttp.WSServerHandshakeError as exc:
                 if exc.status == 404:
@@ -313,7 +378,7 @@ class RiftWsClient:
             )
             try:
                 first = await asyncio.wait_for(
-                    ws.receive(), timeout=_HANDSHAKE_TIMEOUT_S
+                    ws.receive(), timeout=timeout
                 )
             except asyncio.TimeoutError as exc:
                 await ws.close()
@@ -425,8 +490,13 @@ class RiftWsClient:
         rows: int = 0,
         cols: int = 0,
         stdin: bool = True,
+        handshake_timeout: Optional[float] = None,
     ) -> RiftWsExecSession:
-        ws, owned = await self._open_ws("/v1/exec", dedicated=True)
+        ws, owned = await self._open_ws(
+            "/v1/exec",
+            dedicated=True,
+            handshake_timeout=handshake_timeout,
+        )
         try:
             await ws.send_str(
                 json.dumps(

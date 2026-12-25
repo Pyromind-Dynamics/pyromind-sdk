@@ -32,6 +32,7 @@ def test_sandbox_status_has_suspended():
 
 def test_sync_create_snapshot_returns_suspended():
     client = SandboxClient.__new__(SandboxClient)
+    client._rift_detail_cache = {}
 
     def fake_post(endpoint, **kwargs):
         assert endpoint == "/sandboxes/sb-1/snapshots"
@@ -81,6 +82,7 @@ def test_sync_list_and_get_snapshots():
 @pytest.mark.asyncio
 async def test_async_snapshot_methods():
     client = AsyncSandboxClient.__new__(AsyncSandboxClient)
+    client._rift_detail_cache = {}
 
     async def fake_post(endpoint, **kwargs):
         assert endpoint == "/sandboxes/sb-1/snapshots"
@@ -146,3 +148,162 @@ async def test_async_wait_for_sandbox_status_accepts_suspended_intermediate(monk
 
 async def _noop_async(_seconds):
     return None
+
+
+def test_sync_create_snapshot_sends_tag_scope_and_resume_after():
+    client = SandboxClient.__new__(SandboxClient)
+    captured = {}
+
+    def fake_post(endpoint, **kwargs):
+        captured.update(endpoint=endpoint, **kwargs)
+        return {
+            "success": True,
+            "data": {"sandbox_id": "sb-1", "sandbox_type": "agent", "status": "Suspended"},
+        }
+
+    client.post = fake_post  # type: ignore[method-assign]
+    client.create_snapshot("sb-1", tag_name="cp-1", scope="atespace", resume_after=False)
+
+    assert captured["endpoint"] == "/sandboxes/sb-1/snapshots"
+    assert captured["retry"] is False
+    assert captured["json_data"] == {
+        "tag_name": "cp-1",
+        "scope": "atespace",
+        "resume_after_snapshot": False,
+    }
+
+
+def test_sync_resume_with_snapshot_tag_and_user_scope_list_and_delete():
+    client = SandboxClient.__new__(SandboxClient)
+    client._rift_detail_cache = {"sb-1": object()}
+    calls = []
+
+    def fake_post(endpoint, **kwargs):
+        calls.append(("POST", endpoint, kwargs))
+        return {
+            "success": True,
+            "data": {
+                "sandbox_id": "sb-1",
+                "sandbox_type": "agent",
+                "status": "Pending",
+            },
+        }
+
+    def fake_get(endpoint, **kwargs):
+        assert endpoint == "/sandboxes/snapshots"
+        return {"success": True, "data": {"snapshots": [_TAG]}}
+
+    def fake_request(method, endpoint, **kwargs):
+        calls.append((method, endpoint, kwargs))
+        return {"success": True}
+
+    client.post = fake_post  # type: ignore[method-assign]
+    client.get = fake_get  # type: ignore[method-assign]
+    client._request = fake_request  # type: ignore[method-assign]
+
+    resumed = client.resume("sb-1", snapshot_tag="cp-1")
+    assert resumed.status == "Pending"
+    assert "sb-1" not in client._rift_detail_cache
+    assert calls[0][0] == "POST"
+    assert calls[0][1] == "/sandboxes/sb-1/resume"
+    assert calls[0][2]["json_data"] == {"snapshot_tag": "cp-1"}
+
+    snaps = client.list_snapshots()
+    assert [s.name for s in snaps] == ["snap-1"]
+
+    assert client.delete_snapshot("cp-1") is True
+    assert calls[-1][0] == "DELETE"
+    assert calls[-1][1] == "/sandboxes/snapshots/cp-1"
+
+
+@pytest.mark.asyncio
+async def test_async_snapshot_payload_resume_and_delete():
+    client = AsyncSandboxClient.__new__(AsyncSandboxClient)
+    client._rift_detail_cache = {}
+    calls = []
+
+    async def fake_post(endpoint, **kwargs):
+        calls.append(("POST", endpoint, kwargs))
+        return {
+            "success": True,
+            "data": {
+                "sandbox_id": "sb-1",
+                "sandbox_type": "agent",
+                "status": "Pending",
+            },
+        }
+
+    async def fake_get(endpoint, **kwargs):
+        assert endpoint == "/sandboxes/snapshots"
+        return {"success": True, "data": {"snapshots": [_TAG]}}
+
+    async def fake_request(method, endpoint, **kwargs):
+        calls.append((method, endpoint, kwargs))
+        return {"success": True}
+
+    client.post = fake_post  # type: ignore[method-assign]
+    client.get = fake_get  # type: ignore[method-assign]
+    client._request = fake_request  # type: ignore[method-assign]
+
+    await client.create_snapshot("sb-1", tag_name="cp-1", resume_after=False)
+    assert calls[0][1] == "/sandboxes/sb-1/snapshots"
+    assert calls[0][2]["json_data"]["tag_name"] == "cp-1"
+    assert calls[0][2]["json_data"]["resume_after_snapshot"] is False
+
+    await client.resume("sb-1", snapshot_tag="cp-1")
+    assert calls[1][1] == "/sandboxes/sb-1/resume"
+    assert calls[1][2]["json_data"] == {"snapshot_tag": "cp-1"}
+
+    listed = await client.list_snapshots()
+    assert [s.name for s in listed] == ["snap-1"]
+
+    assert await client.delete_snapshot("cp-1") is True
+    assert calls[-1][0] == "DELETE"
+    assert calls[-1][1] == "/sandboxes/snapshots/cp-1"
+
+
+def test_sync_resume_blank_snapshot_tag_is_not_sent():
+    client = SandboxClient.__new__(SandboxClient)
+    client._rift_detail_cache = {}
+    calls = []
+
+    def fake_post(endpoint, **kwargs):
+        calls.append((endpoint, kwargs))
+        return {
+            "success": True,
+            "data": {
+                "sandbox_id": "sb-1",
+                "sandbox_type": "agent",
+                "status": "Pending",
+            },
+        }
+
+    client.post = fake_post  # type: ignore[method-assign]
+    client.resume("sb-1", snapshot_tag="  ")
+
+    assert calls[0][0] == "/sandboxes/sb-1/resume"
+    assert "json_data" not in calls[0][1]
+
+
+@pytest.mark.asyncio
+async def test_async_resume_blank_snapshot_tag_is_not_sent():
+    client = AsyncSandboxClient.__new__(AsyncSandboxClient)
+    client._rift_detail_cache = {}
+    calls = []
+
+    async def fake_post(endpoint, **kwargs):
+        calls.append((endpoint, kwargs))
+        return {
+            "success": True,
+            "data": {
+                "sandbox_id": "sb-1",
+                "sandbox_type": "agent",
+                "status": "Pending",
+            },
+        }
+
+    client.post = fake_post  # type: ignore[method-assign]
+    await client.resume("sb-1", snapshot_tag="  ")
+
+    assert calls[0][0] == "/sandboxes/sb-1/resume"
+    assert "json_data" not in calls[0][1]

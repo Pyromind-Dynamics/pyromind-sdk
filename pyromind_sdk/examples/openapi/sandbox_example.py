@@ -17,6 +17,8 @@ import time
 from typing import List, Union
 
 from pyromind_sdk import PyroMindAPIClient, PyroMindAPIError
+from pyromind_sdk.exec_stream import SandboxExecStreamError
+from pyromind_sdk.rift.exec_stream import RiftExecAuthRejected, RiftExecUnavailable
 from pyromind_sdk.client.models import (
     SandboxRequest,
     SandboxConfiguration,
@@ -226,7 +228,7 @@ def exec_swebench_command_example(
     sandbox_id: str,
     command: Union[str, List[str]] = "uname -a",
     cwd: str = "",
-    timeout: int = 30,
+    timeout: float = 30,
 ):
     """Example: Execute a shell command in a SWE-bench sandbox.
 
@@ -235,7 +237,12 @@ def exec_swebench_command_example(
         command: Shell command to execute.  Either a ``str``
             (e.g. ``"uname -a"``) or a ``List[str]`` argv array.
         cwd: Working directory inside the container.
-        timeout: Execution timeout in seconds (max 600).
+        timeout: Connection/handshake timeout in seconds; the command itself has no timeout.
+
+    Raises:
+        RiftExecUnavailable: rift-gateway 不可达或该沙箱无法经 rift 路由（不再回退 middleware）。
+        RiftExecAuthRejected: 沙箱凭据被网关拒绝（SDK 会作废缓存重试一次）。
+        SandboxExecStreamError: 流在建连后中断或未收到 exit 帧。
     """
     client = PyroMindAPIClient()
 
@@ -258,8 +265,14 @@ def exec_swebench_command_example(
             print(f"  Exception: {result.exception_info}")
         return result
 
-    except PyroMindAPIError as e:
-        print(f"✗ Failed to execute command: {e.message}")
+    except (
+        PyroMindAPIError,
+        RiftExecUnavailable,
+        RiftExecAuthRejected,
+        SandboxExecStreamError,
+    ) as e:
+        detail = getattr(e, "message", None) or str(e)
+        print(f"✗ Failed to execute command: {detail}")
         return None
     finally:
         client.close()
@@ -580,7 +593,7 @@ def exec_command_example(
     sandbox_id: str,
     command: Union[str, List[str]] = "ls -la",
     cwd: str = "",
-    timeout: int = 30,
+    timeout: float = 30,
 ):
     """Example: Execute a shell command in a CUSTOM sandbox.
 
@@ -590,7 +603,7 @@ def exec_command_example(
             (e.g. ``"ls -la /workspace"``) or a ``List[str]`` argv array
             (e.g. ``["ls", "-la"]``).
         cwd: Working directory inside the container (default: ``""``).
-        timeout: Execution timeout in seconds, max 600 (default: 30).
+        timeout: Connection/handshake timeout in seconds; the command itself has no timeout.
 
     Returns:
         :class:`SandboxExecResponse` with ``output``, ``stderr``, ``returncode``,

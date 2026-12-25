@@ -34,10 +34,40 @@ from .ws_client import RiftWsClient
 
 logger = logging.getLogger("pyromind_sdk.rift.exec")
 
-#: 建连 + WS 握手（含 auth_ok 首帧）的上限；超时即判不可达、可回退。
-_OPEN_TIMEOUT_S = 5.0
+#: 默认建连超时（DNS/TCP/TLS/WS 握手 + auth_ok + open 帧）；可由调用方覆盖。
+#: 命令执行阶段不设超时。
+_OPEN_TIMEOUT_S = 15.0
 
 _SYNC_QUEUE_SIZE = 64
+
+#: _rift_exec_target 的内部 reason 标记 → 可读说明。
+_RIFT_TARGET_REASON_TEXT = {
+    "gateway_not_configured": "rift-gateway is not configured for this cluster",
+    "legacy_sandbox": "this is a legacy sandbox without rift enabled",
+    "no_rift_credential": "this sandbox has no rift credential",
+}
+
+
+def describe_rift_target_failure(
+    reason: str, *, operation: str = "exec"
+) -> str:
+    """把 _rift_exec_target 的内部 reason 翻译成可读的失败消息。"""
+    text = str(reason or "").strip()
+    detail = _RIFT_TARGET_REASON_TEXT.get(text)
+    if detail:
+        return (
+            f"cannot route this {operation} through rift-gateway: "
+            f"{detail} ({text})"
+        )
+    if text.startswith("credential_lookup_failed"):
+        return (
+            f"cannot route this {operation} through rift-gateway: "
+            f"failed to look up the sandbox rift credential ({text})"
+        )
+    return (
+        f"cannot route this {operation} through rift-gateway: "
+        f"{text or 'unknown reason'}"
+    )
 
 
 class RiftExecUnavailable(RuntimeError):
@@ -70,17 +100,32 @@ async def async_iter_rift_exec(
     sandbox_id: str,
     command: Union[str, Sequence[str], list],
     cwd: str = "",
-    timeout: Optional[int] = None,
+    connect_timeout: Optional[float] = None,
     tty: bool = False,
 ) -> AsyncIterator[SandboxExecStreamChunk]:
-    """通过 rift-gateway 跑一条命令，按块产出 stdout/stderr/exit。"""
+    """通过 rift-gateway 跑一条命令，按块产出 stdout/stderr/exit。
+
+    ``connect_timeout`` 只限制建连/握手阶段（含 auth_ok 与 open 帧），
+    命令开始执行后不再设执行超时。
+    """
     argv = _normalize_argv(command)
+    open_timeout = (
+        _OPEN_TIMEOUT_S if connect_timeout is None else float(connect_timeout)
+    )
     client = RiftWsClient(cfg, credential, sandbox_id)
     try:
         try:
             session = await asyncio.wait_for(
-                client.open_exec(argv, cwd=cwd or "", tty=bool(tty), stdin=False),
-                timeout=_OPEN_TIMEOUT_S,
+                client.open_exec(
+                    argv,
+                    cwd=cwd or "",
+                    tty=bool(tty),
+                    stdin=False,
+                    # 外层 wait_for 给总预算；内层用默认单步超时，避免
+                    # ws_connect 与 auth_ok 各拿一份总预算。
+                    handshake_timeout=None,
+                ),
+                timeout=open_timeout,
             )
         except asyncio.TimeoutError as exc:
             raise RiftExecUnavailable("rift gateway handshake timed out") from exc
@@ -96,8 +141,6 @@ async def async_iter_rift_exec(
             ) from exc
 
         # 到这里 open 帧已经发出，命令可能已经开始执行：失败只能报错。
-        loop = asyncio.get_running_loop()
-        deadline = None if timeout is None else loop.time() + float(timeout)
         incoming: "asyncio.Queue[tuple[str, Any]]" = asyncio.Queue()
 
         async def _pump() -> None:
@@ -113,16 +156,7 @@ async def async_iter_rift_exec(
         saw_exit = False
         try:
             while True:
-                if deadline is not None and loop.time() >= deadline:
-                    raise SandboxExecStreamError(
-                        f"rift exec timed out after {timeout}s"
-                    )
-                try:
-                    kind, payload = await asyncio.wait_for(
-                        incoming.get(), timeout=0.2
-                    )
-                except asyncio.TimeoutError:
-                    continue
+                kind, payload = await incoming.get()
                 if kind == "end":
                     break
                 if kind == "error":
@@ -181,7 +215,7 @@ def iter_rift_exec(
     sandbox_id: str,
     command: Union[str, Sequence[str], list],
     cwd: str = "",
-    timeout: Optional[int] = None,
+    connect_timeout: Optional[float] = None,
     tty: bool = False,
     stop_event: Optional[threading.Event] = None,
 ) -> Iterator[SandboxExecStreamChunk]:
@@ -213,7 +247,7 @@ def iter_rift_exec(
                 sandbox_id=sandbox_id,
                 command=command,
                 cwd=cwd,
-                timeout=timeout,
+                connect_timeout=connect_timeout,
                 tty=tty,
             ):
                 _put("chunk", chunk)

@@ -185,6 +185,17 @@ def test_restart_pauses_then_resumes():
     client.resume.assert_called_once_with("sb-0123456789ab")
 
 
+def test_restart_resumes_from_remembered_snapshot_tag():
+    adapter, client = _adapter_with_fake_client()
+    adapter.snapshot_tag = "cp-1"
+    client.resume.return_value = MagicMock()
+
+    asyncio.run(adapter.restart())
+
+    client.pause.assert_called_once_with("sb-0123456789ab")
+    client.resume.assert_called_once_with("sb-0123456789ab", snapshot_tag="cp-1")
+
+
 def test_resume_binds_response():
     adapter, client = _adapter_with_fake_client()
     response = MagicMock()
@@ -211,6 +222,12 @@ def test_stop_only_pauses():
 
     client.pause.assert_called_once_with("sb-0123456789ab")
     client.delete.assert_not_called()
+
+
+def test_phase_from_status_treats_suspended_as_stopped():
+    adapter, _ = _adapter_with_fake_client()
+
+    assert adapter._phase_from_status("suspended") == "Succeeded"
 
 
 def test_cleanup_pauses_before_delete(monkeypatch):
@@ -615,7 +632,7 @@ def test_put_archive_rejects_path_traversal() -> None:
     client.write_file.assert_not_called()
 
 
-def test_create_defaults_to_1c2g_without_gpu(monkeypatch: MonkeyPatch) -> None:
+def test_create_defaults_to_1c8g_without_gpu(monkeypatch: MonkeyPatch) -> None:
     import pyromind_sdk.docker_rt.backend.pyromind_sdk_env as env_mod
 
     client = MagicMock()
@@ -624,7 +641,7 @@ def test_create_defaults_to_1c2g_without_gpu(monkeypatch: MonkeyPatch) -> None:
         name="demo",
         type=SandboxType.CUSTOM,
         status="creating",
-        resources=ResourceConfig(cpu="1", memory="2Gi"),
+        resources=ResourceConfig(cpu="1", memory="8Gi"),
     ))
     monkeypatch.setattr(env_mod, "get_sandbox_client", lambda: client)
 
@@ -635,7 +652,7 @@ def test_create_defaults_to_1c2g_without_gpu(monkeypatch: MonkeyPatch) -> None:
 
     request = client.create.call_args.args[0]
     assert request.resources.cpu == "1"
-    assert request.resources.memory == "2Gi"
+    assert request.resources.memory == "8Gi"
     assert request.resources.gpu is None
     assert request.resources.gpu_card is None
 
@@ -785,7 +802,8 @@ def test_list_item_marks_sandbox_type() -> None:
     )
     item = _to_list_item(record)
 
-    assert item["Labels"]["docker-rt.type"] == "osworld"
+    assert item["Labels"]["sandbox-type"] == "osworld"
+    assert "docker-rt.type" not in item["Labels"]
     assert item["Labels"]["docker-rt.created"] == str(int(record.created))
 
 
@@ -956,12 +974,13 @@ def test_inspect_includes_sandbox_api_fields(monkeypatch: MonkeyPatch) -> None:
     assert insp["uid"] == "u-1"
     assert insp["system_image_path"] == "/sys/img"
     assert insp["screen_size"]["width"] == 1280
-def test_legacy_docker_rt_type_label_filter_still_works() -> None:
-    filters = _parse_filters(json.dumps({"label": ["docker-rt.type=osworld"]}))
+def test_sandbox_type_label_filter_matches_container_type() -> None:
+    filters = _parse_filters(json.dumps({"label": ["sandbox-type=agent"]}))
 
     assert _has_type_filter(filters) is True
-    assert _matches_filters(_record("osworld"), filters) is True
+    assert _matches_filters(_record("agent"), filters) is True
     assert _matches_filters(_record("custom"), filters) is False
+    assert _matches_filters(_record("osworld"), filters) is False
 
 
 def test_standard_filters_match_record() -> None:
@@ -1098,6 +1117,7 @@ def test_inspect_standard_mode_is_default(
     assert result["Id"] == "local-container-id"
     assert result["Name"] == "/demo"
     assert result["Config"]["Labels"]["docker-rt.sandbox-id"] == "sb-different"
+    assert result["Config"]["Labels"]["sandbox-type"] == "custom"
     assert "id" not in result.keys()
     assert "name" not in result.keys()
 
@@ -1517,7 +1537,7 @@ def test_assembly_transport_failure_retries_once(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_legacy_sandbox_exec_stream_uses_middleware_ws():
+async def test_legacy_sandbox_exec_stream_uses_middleware_ws(monkeypatch):
     """老沙箱（rift_enabled=False）exec 回退 middleware exec-stream WS。"""
     from types import SimpleNamespace
 
@@ -1526,45 +1546,49 @@ async def test_legacy_sandbox_exec_stream_uses_middleware_ws():
     adapter.rift_ready = False
     seen = {}
 
-    async def fake_stream(
-        sandbox_id, command, cwd="", timeout=None, tty=False, **kwargs
-    ):
+    async def fake_fetch(base_url, sandbox_id, api_key, cluster):
+        seen["sandbox_id"] = sandbox_id
+        seen["base_url"] = base_url
+        return "tok", "https://pre-api.pyromind.ai/api/v1", ""
+
+    async def fake_iter(**kwargs):
         seen.update(
-            sandbox_id=sandbox_id,
-            command=command,
-            cwd=cwd,
-            tty=tty,
-            use_rift=kwargs.get("use_rift"),
+            command=kwargs.get("command"),
+            cwd=kwargs.get("cwd"),
+            tty=kwargs.get("tty"),
         )
         yield SimpleNamespace(type="stdout", data=b"ok\n")
         yield SimpleNamespace(type="exit", data="", returncode=0)
 
-    client.exec_command_stream = fake_stream
+    monkeypatch.setattr(env_mod, "async_fetch_exec_stream_token", fake_fetch)
+    monkeypatch.setattr(env_mod, "iter_exec_stream_async", fake_iter)
 
     chunks = [c async for c in adapter.iter_exec_stream(["echo", "hi"], cwd="/w")]
     assert [c.type for c in chunks] == ["stdout", "exit"]
     assert seen["sandbox_id"] == "sb-0123456789ab"
+    assert seen["base_url"] == "https://pre-api.pyromind.ai/api/v1"
     assert seen["command"] == ["echo", "hi"]
     assert seen["cwd"] == "/w"
-    assert seen["use_rift"] is False
 
 
 @pytest.mark.asyncio
-async def test_legacy_sandbox_execute_collects_platform_output():
+async def test_legacy_sandbox_execute_collects_platform_output(monkeypatch):
     from types import SimpleNamespace
 
     adapter, client = _adapter_with_fake_client()
     adapter.rift_enabled = False
     adapter.rift_ready = False
 
-    async def fake_stream(
-        sandbox_id, command, cwd="", timeout=None, tty=False, **kwargs
-    ):
+    async def fake_fetch(base_url, sandbox_id, api_key, cluster):
+        return "tok", "https://pre-api.pyromind.ai/api/v1", ""
+
+    async def fake_iter(**kwargs):
         yield SimpleNamespace(type="stdout", data=b"hi\n")
         yield SimpleNamespace(type="stderr", data=b"warn\n")
         yield SimpleNamespace(type="exit", data="", returncode=3)
 
-    client.exec_command_stream = fake_stream
+    monkeypatch.setattr(env_mod, "async_fetch_exec_stream_token", fake_fetch)
+    monkeypatch.setattr(env_mod, "iter_exec_stream_async", fake_iter)
 
     result = await adapter.execute({"command": "echo hi"})
     assert result["returncode"] == 3
@@ -1784,30 +1808,35 @@ async def test_legacy_put_archive_rejects_escaping_members():
 
 
 @pytest.mark.asyncio
-async def test_rift_not_ready_exec_falls_back_to_middleware(caplog):
+async def test_rift_not_ready_exec_falls_back_to_middleware(caplog, monkeypatch):
     """rift 未就绪：exec 静默回退 middleware，只留一行 WARNING。"""
     adapter, client = _adapter_with_fake_client()
     adapter.rift_enabled = True
     adapter.rift_ready = False
     calls = []
 
-    async def fake_stream(sandbox_id, command, cwd="", timeout=None, tty=False, **kw):
-        calls.append(kw.get("use_rift"))
+    async def fake_fetch(base_url, sandbox_id, api_key, cluster):
+        return "tok", "https://pre-api.pyromind.ai/api/v1", ""
+
+    async def fake_iter(**kwargs):
+        calls.append(True)
         yield SimpleNamespace(type="stdout", data=b"ok\n")
         yield SimpleNamespace(type="exit", data="", returncode=0)
 
-    client.exec_command_stream = fake_stream
+    monkeypatch.setattr(env_mod, "async_fetch_exec_stream_token", fake_fetch)
+    monkeypatch.setattr(env_mod, "iter_exec_stream_async", fake_iter)
 
     with caplog.at_level(logging.WARNING, logger="docker_rt.test"):
         chunks = [c async for c in adapter.iter_exec_stream(["echo", "hi"])]
 
     assert [c.type for c in chunks] == ["stdout", "exit"]
-    assert calls == [False]
+    assert chunks[-1].channel == "middleware"
+    assert calls == [True]
     assert any("rift_not_ready" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.asyncio
-async def test_rift_open_failure_falls_back_to_middleware(caplog):
+async def test_rift_open_failure_falls_back_to_middleware(caplog, monkeypatch):
     """open 阶段失败（命令一定没跑）时回退 middleware，并记录原因。"""
     from pyromind_sdk.rift.errors import RiftUnavailable
 
@@ -1819,11 +1848,15 @@ async def test_rift_open_failure_falls_back_to_middleware(caplog):
     )
     seen = {"middleware": 0}
 
-    async def fake_stream(sandbox_id, command, cwd="", timeout=None, tty=False, **kw):
+    async def fake_fetch(base_url, sandbox_id, api_key, cluster):
+        return "tok", "https://pre-api.pyromind.ai/api/v1", ""
+
+    async def fake_iter(**kwargs):
         seen["middleware"] += 1
         yield SimpleNamespace(type="exit", data="", returncode=0)
 
-    client.exec_command_stream = fake_stream
+    monkeypatch.setattr(env_mod, "async_fetch_exec_stream_token", fake_fetch)
+    monkeypatch.setattr(env_mod, "iter_exec_stream_async", fake_iter)
 
     with caplog.at_level(logging.WARNING, logger="docker_rt.test"):
         chunks = [c async for c in adapter.iter_exec_stream(["echo", "hi"])]
@@ -1834,7 +1867,7 @@ async def test_rift_open_failure_falls_back_to_middleware(caplog):
 
 
 @pytest.mark.asyncio
-async def test_rift_stream_failure_after_open_does_not_fall_back():
+async def test_rift_stream_failure_after_open_does_not_fall_back(monkeypatch):
     """open 之后断流只报错：命令可能已经跑过，绝不回退重跑。"""
     from pyromind_sdk.rift.errors import RiftUnavailable
 
@@ -1854,11 +1887,15 @@ async def test_rift_stream_failure_after_open_does_not_fall_back():
         open_exec=AsyncMock(return_value=_Session())
     )
 
-    async def fake_stream(*args, **kwargs):
+    async def fake_fetch(*args, **kwargs):
+        raise AssertionError("started exec must never be re-run on middleware")
+
+    async def fake_iter(*args, **kwargs):
         raise AssertionError("started exec must never be re-run on middleware")
         yield  # pragma: no cover
 
-    client.exec_command_stream = fake_stream
+    monkeypatch.setattr(env_mod, "async_fetch_exec_stream_token", fake_fetch)
+    monkeypatch.setattr(env_mod, "iter_exec_stream_async", fake_iter)
 
     with pytest.raises(RiftUnavailable):
         async for _chunk in adapter.iter_exec_stream(["echo", "hi"]):

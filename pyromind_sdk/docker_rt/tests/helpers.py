@@ -13,6 +13,10 @@ class FakeKubeEnv:
         import threading
 
         self.pod_name = pod_name
+        self.sandbox_id = pod_name
+        self.sandbox_type = "custom"
+        self.sandbox_status = None
+        self.snapshot_tag = None
         self.config = MagicMock()
         self.config.namespace = "test-ns"
         self.config.container_name = "sandbox"
@@ -29,15 +33,17 @@ class FakeKubeEnv:
         self.pod_ip: str | None = "10.0.0.9"
         self.resumed = False
 
-    def resume(self) -> None:
+    def resume(self, snapshot_tag=None) -> None:
         self.resumed = True
+        self.snapshot_tag = snapshot_tag
         self._phase = "Running"
+        self.sandbox_status = "Running"
 
     def cleanup(self) -> None:
         self.cleaned = True
         self.pod_name = None
 
-    def refresh_phase(self) -> str:
+    def refresh_phase(self, *, force: bool = False) -> str:
         return self._phase
 
     def get_pod_ip(self) -> str | None:

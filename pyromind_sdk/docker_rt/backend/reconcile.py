@@ -44,7 +44,7 @@ def _container_state_from_status(status: str) -> ContainerState:
     status = status.lower()
     if status in active:
         return ContainerState.RUNNING
-    if status in {"stopped", "paused", "failed", "error", "succeeded", "success", "terminated", "notfound"}:
+    if status in {"stopped", "paused", "suspended", "failed", "error", "succeeded", "success", "terminated", "notfound"}:
         return ContainerState.EXITED
     return ContainerState.CREATED
 
@@ -58,7 +58,11 @@ async def reconcile_pyromind_sandboxes(
     **kwargs: Any,
 ) -> dict[str, int]:
     """Adopt Running sandboxes from k8s_middleware into the local store."""
-    from .pyromind_sdk_env import PyromindSDK, get_sandbox_client
+    from .pyromind_sdk_env import (
+        PyromindSDK,
+        get_sandbox_client,
+        normalize_sandbox_type,
+    )
 
     global _last_sync
     policy = (policy or os.getenv("DOCKER_RT_ORPHAN_POLICY", "adopt")).lower()
@@ -155,6 +159,9 @@ async def reconcile_pyromind_sandboxes(
                 existing.image = image
                 existing.sandbox_id = sandbox_id
                 existing.sandbox_status = sandbox.status
+                existing.sandbox_type = normalize_sandbox_type(
+                    getattr(sandbox, "type", None)
+                )
                 await store.set_state(existing, state)
                 existing.published_ports = _published_ports(sandbox)
             else:
@@ -168,6 +175,9 @@ async def reconcile_pyromind_sandboxes(
                     state=state,
                     sandbox_id=sandbox_id,
                     sandbox_status=sandbox.status,
+                    sandbox_type=normalize_sandbox_type(
+                        getattr(sandbox, "type", None)
+                    ),
                 )
                 adopted_record.published_ports = _published_ports(sandbox)
             adopted += 1

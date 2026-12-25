@@ -6,8 +6,8 @@ This module provides a client for managing sandboxes via the PyroMind API.
 
 import os
 import time
+from urllib.parse import quote
 import traceback
-import logging
 from typing import (
     Any,
     Dict,
@@ -19,7 +19,7 @@ from typing import (
     Union,
 )
 
-from .base import PyroMindClient
+from .base import PyroMindAPIError, PyroMindClient
 from .models import (
     SandboxRequest,
     SandboxResponse,
@@ -28,25 +28,23 @@ from .models import (
     ListQuery,
     parse_pagination,
     InternalIPResponse,
-    SandboxExecRequest,
     SandboxExecResponse,
     SandboxExecStreamChunk,
-)
-from ..exec_stream import (
-    build_exec_stream_websocket_url,
-    fetch_exec_stream_token,
-    iter_exec_stream,
 )
 from ..rift.config import load_rift_config
 from ..rift.exec_stream import (
     RiftExecAuthRejected,
     RiftExecUnavailable,
+    describe_rift_target_failure,
     iter_rift_exec,
 )
+from ..rift.files import (
+    delete_file_via_rift,
+    format_rift_file_error,
+    read_file_via_rift,
+    write_file_via_rift,
+)
 
-logger = logging.getLogger("pyromind_sdk.client.exec")
-
-_DEFAULT_EXEC_TIMEOUT_S = 600
 # Server-side cap of GET /sandboxes/internal_ips (see list_aux's[:200] rule).
 _INTERNAL_IPS_BATCH_SIZE = 200
 
@@ -96,8 +94,8 @@ class SandboxClient(PyroMindClient):
     ) -> tuple[Optional[tuple[Any, str]], str]:
         """解析 rift 执行目标；返回 ``((cfg, password), "")`` 或 ``(None, reason)``。
 
-        任何拿不到凭据/网关的情况都不报错：exec 默认走 rift，但老沙箱与
-        未配置网关的集群按 legacy 静默回退 middleware。
+        任何拿不到凭据/网关的情况都不报错，由调用方统一转成
+        :class:`RiftExecUnavailable`。
         """
         if not rift_gateway:
             return None, "gateway_not_configured"
@@ -106,8 +104,11 @@ class SandboxClient(PyroMindClient):
             if detail is None:
                 detail = self.get_sandbox(sandbox_id)
                 self._rift_detail_cache[sandbox_id] = detail
-        except Exception as exc:  # noqa: BLE001 - 回退 middleware 即可
-            return None, f"credential_lookup_failed: {type(exc).__name__}"
+        except Exception as exc:  # noqa: BLE001 - 交回上层统一报错
+            return (
+                None,
+                f"credential_lookup_failed: {type(exc).__name__}: {exc}",
+            )
         if getattr(detail, "rift_enabled", None) is False:
             return None, "legacy_sandbox"
         password = str(getattr(detail, "rift_password", "") or "").strip()
@@ -304,6 +305,9 @@ class SandboxClient(PyroMindClient):
         """
         Get the internal Pod IP of a sandbox.
 
+        Agent sandboxes have no Pod IP; the server answers
+        ``SANDBOX_IP_NOT_FOUND``.
+
         Args:
             sandbox_id: ID of the sandbox to inspect
 
@@ -324,7 +328,8 @@ class SandboxClient(PyroMindClient):
 
         One request per 200 sandboxes instead of one request per sandbox. Only
         sandboxes the caller owns and that are currently running are returned,
-        so a missing key means "not yours", "not running" or "no IP yet".
+        so a missing key means "not yours", "not running", "no IP yet", or an
+        agent sandbox (agent type has no Pod IP).
 
         Args:
             sandbox_ids: sandbox IDs to look up
@@ -443,7 +448,8 @@ class SandboxClient(PyroMindClient):
         # Convert API response format to SDK format
         if isinstance(data, dict):
             data = self._convert_sandbox_data(data, sandbox_id)
-        
+
+        self._rift_detail_cache.pop(sandbox_id, None)
         return SandboxResponse(**data)
     
     def delete(self, sandbox_id: str) -> None:
@@ -454,6 +460,7 @@ class SandboxClient(PyroMindClient):
             sandbox_id: ID of the sandbox to delete
         """
         self._request("DELETE", f"/sandboxes/{sandbox_id}")
+        self._rift_detail_cache.pop(sandbox_id, None)
     
     def pause(self, sandbox_id: str) -> SandboxResponse:
         """
@@ -475,17 +482,32 @@ class SandboxClient(PyroMindClient):
         
         return SandboxResponse(**data)
     
-    def resume(self, sandbox_id: str) -> SandboxResponse:
+    def resume(
+        self,
+        sandbox_id: str,
+        snapshot_tag: Optional[str] = None,
+    ) -> SandboxResponse:
         """
-        Resume a paused sandbox
-        
+        Resume a paused sandbox.
+
         Args:
             sandbox_id: ID of the sandbox to resume
-            
+            snapshot_tag: AGENT only: restore from this snapshot tag instead of
+                the original template golden snapshot.
+
         Returns:
             SandboxResponse object
         """
-        response = self.post(f"/sandboxes/{sandbox_id}/resume")
+        tag = str(snapshot_tag).strip() if snapshot_tag is not None else ""
+        if tag:
+            response = self.post(
+                f"/sandboxes/{sandbox_id}/resume",
+                json_data={"snapshot_tag": tag},
+            )
+        else:
+            response = self.post(f"/sandboxes/{sandbox_id}/resume")
+        # resume 会轮换 per-sandbox 密码：作废缓存，避免下一次 exec 用到旧密码。
+        self._rift_detail_cache.pop(sandbox_id, None)
         # API returns {success: True, data: {...}} format
         data = self._extract_data(response)
         
@@ -495,28 +517,56 @@ class SandboxClient(PyroMindClient):
         
         return SandboxResponse(**data)
 
-    def create_snapshot(self, sandbox_id: str) -> SandboxResponse:
+    def create_snapshot(
+        self,
+        sandbox_id: str,
+        tag_name: Optional[str] = None,
+        scope: Optional[str] = "atespace",
+        resume_after: bool = True,
+    ) -> SandboxResponse:
         """Trigger a snapshot for an agent sandbox.
-
-        The server answers immediately with status ``Suspended``; the actual
-        suspend → create tag → resume runs in the background and flips the
-        sandbox back to ``Running`` when done (``Failed`` on error).
 
         Args:
             sandbox_id: ID of the agent sandbox.
+            tag_name: Optional tag name; omitted lets the server generate one.
+            scope: Tag scope, ``atespace`` (default) or ``published``.
+            resume_after: Resume the sandbox after the snapshot completes.
+                ``False`` leaves it stopped (used by docker checkpoint create
+                without ``--leave-running``).
 
         Returns:
             SandboxResponse with the current (suspended) status.
         """
-        response = self.post(f"/sandboxes/{sandbox_id}/snapshots", retry=False)
+        payload: Dict[str, Any] = {"resume_after_snapshot": bool(resume_after)}
+        if tag_name is not None and str(tag_name).strip():
+            payload["tag_name"] = str(tag_name).strip()
+        if scope:
+            payload["scope"] = str(scope)
+        response = self.post(
+            f"/sandboxes/{sandbox_id}/snapshots",
+            json_data=payload,
+            retry=False,
+        )
+        if resume_after:
+            # 服务端会 suspend→resume 轮换 per-sandbox 密码；先作废缓存兜底。
+            self._rift_detail_cache.pop(sandbox_id, None)
         data = self._extract_data(response)
         if isinstance(data, dict):
             data = self._convert_sandbox_data(data, sandbox_id)
         return SandboxResponse(**data)
 
-    def list_snapshots(self, sandbox_id: str) -> List[SandboxSnapshot]:
-        """List the snapshot tags of an agent sandbox's atespace."""
-        response = self.get(f"/sandboxes/{sandbox_id}/snapshots")
+    def list_snapshots(self, sandbox_id: Optional[str] = None) -> List[SandboxSnapshot]:
+        """List snapshot tags.
+
+        With ``sandbox_id`` queries that sandbox; without it lists all tags of
+        the current user's atespace (``GET /sandboxes/snapshots``).
+        """
+        endpoint = (
+            f"/sandboxes/{sandbox_id}/snapshots"
+            if sandbox_id
+            else "/sandboxes/snapshots"
+        )
+        response = self.get(endpoint)
         data = self._extract_data(response) or {}
         items = data.get("snapshots", []) if isinstance(data, dict) else data
         return [
@@ -527,9 +577,19 @@ class SandboxClient(PyroMindClient):
 
     def get_snapshot(self, sandbox_id: str, tag_name: str) -> SandboxSnapshot:
         """Get one snapshot tag of an agent sandbox."""
-        response = self.get(f"/sandboxes/{sandbox_id}/snapshots/{tag_name}")
+        response = self.get(f"/sandboxes/{sandbox_id}/snapshots/{quote(str(tag_name), safe='')}")
         data = self._extract_data(response) or {}
         return SandboxSnapshot.from_api(data if isinstance(data, dict) else {})
+
+    def delete_snapshot(self, tag_name: str) -> bool:
+        """Delete a snapshot tag (OSS snapshot + volume snapshot)."""
+        name = str(tag_name or "").strip()
+        if not name:
+            raise ValueError("tag_name is required")
+        response = self._request("DELETE", f"/sandboxes/snapshots/{quote(name, safe='')}")
+        if isinstance(response, dict) and "success" in response:
+            return bool(response.get("success"))
+        return True
 
 
     def exec_command(
@@ -537,7 +597,7 @@ class SandboxClient(PyroMindClient):
         sandbox_id: str,
         command: Union[str, List[str]],
         cwd: str = "",
-        timeout: Optional[int] = None,
+        timeout: Optional[float] = None,
     ) -> SandboxExecResponse:
         """
         Execute a shell command in a sandbox.
@@ -551,12 +611,16 @@ class SandboxClient(PyroMindClient):
                 (e.g. ``"uname -a"``, run via ``/bin/sh -c``) or a
                 ``List[str]`` argv array (e.g. ``["ls", "-la", "/workspace"]``).
             cwd: Working directory for command execution (default: "")
-            timeout: Execution timeout in seconds, max 600 (default: 600)
+            timeout: Connection/handshake timeout in seconds. The command
+                itself has no execution timeout.
 
         Returns:
             SandboxExecResponse with output, returncode, and exception_info
 
         Raises:
+            RiftExecUnavailable: When rift-gateway is unreachable or the sandbox
+                cannot be routed; no middleware fallback is attempted.
+            RiftExecAuthRejected: When the sandbox credential is rejected.
             SandboxExecStreamError: When the command could not run to
                 completion — the stream was rejected or closed before the
                 server reported an exit (e.g. the sandbox belongs to another
@@ -566,26 +630,16 @@ class SandboxClient(PyroMindClient):
         """
         if isinstance(command, str):
             command = command.strip()
-        request = SandboxExecRequest(
-            command=command,
-            cwd=cwd.strip() if cwd else "",
-            timeout=timeout,
-        )
+        cwd = cwd.strip() if cwd else ""
         stdout_chunks: List[str] = []
         stderr_chunks: List[str] = []
         returncode = -1
-        channel = "middleware"
-        fallback_reason = ""
-        effective_timeout = (
-            request.timeout
-            if request.timeout is not None
-            else _DEFAULT_EXEC_TIMEOUT_S
-        )
+        channel = "rift"
         for chunk in self.exec_command_stream(
             sandbox_id=sandbox_id,
-            command=request.command,
-            cwd=request.cwd,
-            timeout=effective_timeout,
+            command=command,
+            cwd=cwd,
+            timeout=timeout,
         ):
             text = _decode_exec_stream_data(chunk.data)
             if chunk.type == "stdout":
@@ -598,8 +652,7 @@ class SandboxClient(PyroMindClient):
                     if chunk.returncode is not None
                     else -1
                 )
-                channel = chunk.channel or "middleware"
-                fallback_reason = chunk.fallback_reason or ""
+                channel = chunk.channel or "rift"
 
         return SandboxExecResponse(
             output="".join(stdout_chunks),
@@ -607,7 +660,6 @@ class SandboxClient(PyroMindClient):
             returncode=returncode,
             exception_info="",
             channel=channel,
-            fallback_reason=fallback_reason,
         )
 
     def exec_command_stream(
@@ -615,17 +667,12 @@ class SandboxClient(PyroMindClient):
         sandbox_id: str,
         command: Union[str, List[str]],
         cwd: str = "",
-        timeout: Optional[int] = None,
+        timeout: Optional[float] = None,
         tty: bool = False,
-        *,
-        use_rift: bool = True,
     ) -> Iterator[SandboxExecStreamChunk]:
-        """Execute a command and yield stdout/stderr chunks as they arrive.
+        """Execute a command over rift-gateway and yield stdout/stderr chunks.
 
-        默认走 rift-gateway（per-sandbox 密码 WS 隧道）；exec 请求发出前的任何
-        失败（网关未配置、老沙箱无凭据、传输不可达、密码被拒）都静默回退
-        middleware exec-stream，并打一行脱敏 WARNING。已经发出请求后再断流
-        只报错，绝不回退（避免命令双跑）。
+        只走 rift-gateway；建连或执行异常直接抛出，不再回退 middleware。
 
         Unlike :meth:`exec_command`, this method does not wait for the command
         to finish before returning output. The final yielded chunk has
@@ -636,8 +683,8 @@ class SandboxClient(PyroMindClient):
             sandbox_id: ID of the sandbox
             command: Shell command string or argv list
             cwd: Working directory inside the container
-            timeout: Optional server-side timeout in seconds. ``None`` means
-                unlimited (the WebSocket itself has no total timeout).
+            timeout: Connection/handshake timeout in seconds (``None`` uses
+                the SDK default). Command execution itself has no timeout.
             tty: Allocate a pseudo-terminal for the command.
 
         Yields:
@@ -646,66 +693,40 @@ class SandboxClient(PyroMindClient):
         if isinstance(command, str):
             command = command.strip()
         cwd = cwd.strip() if cwd else ""
-        token, api_base_url, rift_gateway = fetch_exec_stream_token(
-            self.exchange_base_url, sandbox_id, self.api_key, self.cluster
-        )
-
-        target, fallback_reason = (
-            self._rift_exec_target(sandbox_id, rift_gateway)
-            if use_rift
-            else (None, "")
-        )
-        while target is not None:
-            cfg, password = target
+        for attempt in range(2):
+            yielded = False
             try:
-                yield from iter_rift_exec(
+                try:
+                    gateway = self.fetch_rift_gateway()
+                except RuntimeError as exc:
+                    raise RiftExecUnavailable(str(exc)) from exc
+                target, reason = self._rift_exec_target(sandbox_id, gateway)
+                if target is None:
+                    raise RiftExecUnavailable(
+                        describe_rift_target_failure(reason)
+                    )
+                cfg, password = target
+                for chunk in iter_rift_exec(
                     cfg=cfg,
                     credential=password,
                     sandbox_id=sandbox_id,
                     command=command,
                     cwd=cwd,
-                    timeout=timeout,
+                    connect_timeout=timeout,
                     tty=tty,
-                )
+                ):
+                    yielded = True
+                    yield chunk
                 return
-            except RiftExecAuthRejected as exc:
-                # 密码可能被 resume/edit 轮换：作废缓存重取一次。
-                fallback_reason = exc.reason
+            except RiftExecAuthRejected:
+                # 凭据可能被 resume/快照轮换：清缓存、重取凭据后重试一次
+                # （鉴权在建连阶段失败，命令尚未执行，重试安全）。
                 self._rift_detail_cache.pop(sandbox_id, None)
-                target, _reason = self._rift_exec_target(
-                    sandbox_id, rift_gateway
-                )
-                if target is not None and target[1] == password:
-                    target = None
-            except RiftExecUnavailable as exc:
-                fallback_reason = exc.reason
-                target = None
+                if attempt == 0 and not yielded:
+                    continue
+                raise
 
-        # 静默回退：不往输出里塞提示，只留一行 WARNING 与结构化字段。
-        if use_rift:
-            logger.warning(
-                "sandbox exec fallback: sandbox=%s reason=%s",
-                sandbox_id,
-                fallback_reason or "unknown",
-            )
-        url = build_exec_stream_websocket_url(api_base_url, sandbox_id)
-        for chunk in iter_exec_stream(
-            url=url,
-            token=token,
-            command=command,
-            cwd=cwd,
-            timeout=timeout,
-            tty=tty,
-            refresh_token=lambda: fetch_exec_stream_token(
-                self.exchange_base_url, sandbox_id, self.api_key, self.cluster
-            )[0],
-        ):
-            update = {"channel": "middleware"}
-            if chunk.type == "exit":
-                update["fallback_reason"] = fallback_reason
-            yield chunk.model_copy(update=update)
-
-    # ===================== File Operations (custom sandbox) =====================
+    # ===================== File Operations (custom / agent sandbox) =====================
 
     @staticmethod
     def _resolve_upload_source(source):
@@ -743,24 +764,78 @@ class SandboxClient(PyroMindClient):
             f"Unsupported write_file source type: {type(source).__name__}"
         )
 
+    def _is_agent_sandbox(self, sandbox_id: str) -> bool:
+        """判断是否为 agent 沙箱：agent 文件操作走 rift-gateway。"""
+        detail = self._rift_detail_cache.get(sandbox_id)
+        if detail is None:
+            try:
+                detail = self.get_sandbox(sandbox_id)
+            except Exception:  # noqa: BLE001 - 交给原文件 API 报错
+                return False
+            self._rift_detail_cache[sandbox_id] = detail
+        sandbox_type = getattr(detail, "type", None)
+        value = getattr(sandbox_type, "value", sandbox_type)
+        return str(value or "").strip().lower() == "agent"
+
+    def _rift_file_target(self, sandbox_id: str):
+        """解析 agent 文件操作的 rift 网关与 per-sandbox 凭据。"""
+        try:
+            gateway = self.fetch_rift_gateway()
+        except Exception as exc:  # noqa: BLE001
+            raise RiftExecUnavailable(str(exc)) from exc
+        target, reason = self._rift_exec_target(sandbox_id, gateway)
+        if target is None:
+            raise RiftExecUnavailable(
+                describe_rift_target_failure(reason, operation="file operation")
+            )
+        return target
+
+    def _rift_file_operation(self, operation: str, sandbox_id: str, fn):
+        """执行 agent 文件操作，并把 rift 异常收敛为 PyroMindAPIError。"""
+        try:
+            cfg, password = self._rift_file_target(sandbox_id)
+            return fn(cfg, password)
+        except PyroMindAPIError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            error_code = {
+                "read_file": "FILE_READ_FAILED",
+                "write_file": "FILE_WRITE_FAILED",
+                "delete_file": "FILE_DELETE_FAILED",
+            }.get(operation, "SANDBOX_FILE_ERROR")
+            raise PyroMindAPIError(
+                format_rift_file_error(operation, exc),
+                error_code=error_code,
+            ) from exc
+
     def read_file(self, sandbox_id: str, path: str) -> bytes:
         """
-        Read a file from a custom sandbox as raw bytes.
+        Read a file from a sandbox as raw bytes.
 
-        Streams the file content directly from the container via tar+exec.
-        Only supported for custom type sandboxes. Max 1 GB.
+        Custom sandboxes use the middleware file API; agent sandboxes use the
+        rift-gateway archive tunnel. Max 1 GB.
 
         Args:
-            sandbox_id: ID of the custom sandbox
+            sandbox_id: ID of the sandbox
             path: Absolute path of the file inside the container
 
         Returns:
             File content as bytes
 
         Raises:
-            PyroMindAPIError: On non-2xx response (INVALID_SANDBOX_TYPE,
-                FILE_READ_ERROR, FILE_READ_FAILED, SANDBOX_NOT_FOUND)
+            PyroMindAPIError: On non-2xx response or a rift file failure.
         """
+        if self._is_agent_sandbox(sandbox_id):
+            return self._rift_file_operation(
+                "read_file",
+                sandbox_id,
+                lambda cfg, password: read_file_via_rift(
+                    cfg=cfg,
+                    credential=password,
+                    sandbox_id=sandbox_id,
+                    path=path,
+                ),
+            )
         self._sync_api_base_url()
         url = self._build_url(f"/sandboxes/{sandbox_id}/files/read")
         # Bypass _request() because the response body is raw bytes, not JSON.
@@ -790,8 +865,11 @@ class SandboxClient(PyroMindClient):
         source: Union[str, os.PathLike, bytes, bytearray, IO[bytes]],
     ) -> Dict[str, Any]:
         """
-        Write a file into a custom sandbox. Automatically splits into 100 MB
-        chunks to bypass nginx body size limits. Max 1 GB.
+        Write a file into a sandbox.
+
+        Custom sandboxes use the chunked middleware upload API; agent sandboxes
+        use the rift-gateway archive tunnel. Max 1 GB. Parent directories are
+        created automatically.
 
         Accepted ``source``:
 
@@ -799,21 +877,33 @@ class SandboxClient(PyroMindClient):
         - ``bytes`` / ``bytearray`` / ``memoryview``: in-memory buffer.
         - file-like object with ``read()``: must be seekable so we can measure.
 
-        Parent directories on the container are created automatically.
-
         Args:
-            sandbox_id: ID of the custom sandbox.
+            sandbox_id: ID of the sandbox.
             path: Absolute destination path inside the container.
             source: See above.
 
         Returns:
-            dict with ``path`` (str) and ``size`` (int, logical file size).
+            dict with ``path`` (str) and ``size`` (int, logical file size), and
+            ``transport_bytes`` for the uploaded payload.
 
         Raises:
-            PyroMindAPIError: On non-2xx response.
+            PyroMindAPIError: On non-2xx response or a rift file failure.
         """
         body, size = self._resolve_upload_source(source)
         try:
+            if self._is_agent_sandbox(sandbox_id):
+                return self._rift_file_operation(
+                    "write_file",
+                    sandbox_id,
+                    lambda cfg, password: write_file_via_rift(
+                        cfg=cfg,
+                        credential=password,
+                        sandbox_id=sandbox_id,
+                        path=path,
+                        body=body,
+                        size=size,
+                    ),
+                )
             return self._chunked_write_file(
                 sandbox_id, path, body, size)
         finally:
@@ -904,19 +994,32 @@ class SandboxClient(PyroMindClient):
 
     def delete_file(self, sandbox_id: str, path: str, recursive: bool = False) -> Dict[str, Any]:
         """
-        Delete a file or directory inside a custom sandbox.
+        Delete a file or directory inside a sandbox.
 
         Set recursive=True to remove a directory (equivalent to rm -rf).
-        Only supported for custom type sandboxes.
+        Custom sandboxes use the middleware file API; agent sandboxes use a
+        rift-gateway exec ``rm``.
 
         Args:
-            sandbox_id: ID of the custom sandbox
+            sandbox_id: ID of the sandbox
             path: Absolute path of the file/directory inside the container
             recursive: Whether to delete directories recursively
 
         Returns:
             dict returned by the backend (typically includes path / recursive / result).
         """
+        if self._is_agent_sandbox(sandbox_id):
+            return self._rift_file_operation(
+                "delete_file",
+                sandbox_id,
+                lambda cfg, password: delete_file_via_rift(
+                    cfg=cfg,
+                    credential=password,
+                    sandbox_id=sandbox_id,
+                    path=path,
+                    recursive=recursive,
+                ),
+            )
         response = self._request(
             "DELETE",
             f"/sandboxes/{sandbox_id}/files/delete",
