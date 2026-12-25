@@ -2610,10 +2610,8 @@ async def _start_record(
                 tmpfs=getattr(record, "tmpfs", None) or {},
                 volume_store=request.app.get("volumes"),
                 hostname=hostname,
-                # docker run IMG（未给命令）若直接跑镜像 CMD，PID1 在无 tty 下会
-                # 立即退出、被 STS 反复拉起（可写层重置 → docker cp 的文件消失）。
-                # 用长驻占位保住容器语义；要跑命令用 docker exec（前台 run 结束会
-                # 停沙箱，见 attach_container）。
+                # 未给 Cmd 时传 None：按原生 Docker 语义由平台解析镜像
+                # Entrypoint/Cmd；仅前台 run 使用占位进程（见 _sandbox_command）。
                 command=start_command,
                 entrypoint=getattr(record, "entrypoint", None),
                 tty=bool(getattr(record, "tty", False)),
@@ -3256,10 +3254,8 @@ async def restart_container(request: web.Request) -> web.Response:
                 tmpfs=getattr(record, "tmpfs", None) or {},
                 volume_store=request.app.get("volumes"),
                 hostname=hostname,
-                # docker run IMG（未给命令）若直接跑镜像 CMD，PID1 在无 tty 下会
-                # 立即退出、被 STS 反复拉起（可写层重置 → docker cp 的文件消失）。
-                # 用长驻占位保住容器语义；要跑命令用 docker exec（前台 run 结束会
-                # 停沙箱，见 attach_container）。
+                # 未给 Cmd 时传 None：按原生 Docker 语义由平台解析镜像
+                # Entrypoint/Cmd；仅前台 run 使用占位进程（见 _sandbox_command）。
                 command=_sandbox_command(record),
                 entrypoint=getattr(record, "entrypoint", None),
                 tty=bool(getattr(record, "tty", False)),
@@ -5281,15 +5277,23 @@ def _is_foreground_attach(
     return bool(list(getattr(record, "cmd", None) or []))
 
 
-def _sandbox_command(record: Any) -> list[str]:
-    """沙箱 Pod 的 PID1 argv：前台 run 用占位进程，其余场景才跑用户 Cmd。
+def _foreground_exec_command(record: Any) -> list[str] | None:
+    """前台 run 实际 exec 的 argv：command 替换 Cmd，显式 entrypoint 与 command 合并。"""
+    command = list(getattr(record, "cmd", None) or [])
+    entrypoint = getattr(record, "entrypoint", None)
+    argv = (list(entrypoint) if entrypoint else []) + command
+    return argv or None
 
-    占位进程保证沙箱不会因为一条短命命令退出而被 STS 反复拉起；前台 run 的
-    Cmd 由 attach 会话里的 exec 执行一次（见 :func:`_is_foreground_attach`）。
+
+def _sandbox_command(record: Any) -> list[str] | None:
+    """沙箱 Pod 的 PID1 argv：前台 run 用占位进程，其余按原生 Docker 语义传 Cmd。
+
+    未给 Cmd 时返回 None，由平台按镜像 Entrypoint/Cmd 解析（与 docker run 一致）；
+    前台 run 的 Cmd 由 attach 会话里的 exec 执行一次（见 :func:`_is_foreground_attach`）。
     """
     if getattr(record, "foreground_attach", False):
         return ["sleep", "infinity"]
-    return list(getattr(record, "cmd", None) or []) or ["sleep", "infinity"]
+    return list(getattr(record, "cmd", None) or []) or None
 
 
 async def _stop_foreground_run_sandbox(
@@ -5514,7 +5518,7 @@ async def attach_container(request: web.Request) -> web.StreamResponse | web.Res
         # record（供 /wait 回给 CLI），`--rm` 则删容器。
         foreground_cmd = None
         if not stdin and not tty and list(getattr(record, "cmd", None) or []):
-            foreground_cmd = list(getattr(record, "cmd", None) or [])
+            foreground_cmd = _foreground_exec_command(record)
         try:
             resp_out = await _hijack_session(
                 request,

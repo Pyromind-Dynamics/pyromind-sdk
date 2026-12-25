@@ -392,7 +392,7 @@ def test_wrapper_normalizes_unitless_memory_to_gi(
     branch for a suffix-less value is `return int64(size), nil`. So
     ``--memory=0.23`` is ``int64(0.23)`` = 0 bytes, which Docker reads as "no
     memory limit": the sandbox then quietly falls back to docker-rt's default of
-    2Gi, and the user who asked for 0.23 gets 2Gi with no error anywhere.
+    8Gi, and the user who asked for 0.23 gets 8Gi with no error anywhere.
 
     Docker cannot be made to tell the two apart afterwards - a missing ``-m`` and
     ``-m 0.23`` both arrive as ``HostConfig.Memory = 0`` - so the wrapper's argv

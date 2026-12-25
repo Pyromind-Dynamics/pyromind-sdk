@@ -70,6 +70,32 @@ async def test_exec_create_inspect_and_oneshot(aiohttp_client, fake_kube: FakeKu
     _ = await start.read()
 
 
+def test_foreground_exec_command_merges_explicit_entrypoint():
+    """前台 run：command 替换 Cmd，显式 entrypoint 与 command 合并。"""
+    from ..aio_server import _foreground_exec_command
+
+    record = SimpleNamespace(cmd=["echo", "hi"], entrypoint=["/entry.sh"])
+    assert _foreground_exec_command(record) == ["/entry.sh", "echo", "hi"]
+
+    record = SimpleNamespace(cmd=["echo", "hi"], entrypoint=None)
+    assert _foreground_exec_command(record) == ["echo", "hi"]
+
+    record = SimpleNamespace(cmd=["echo", "hi"], entrypoint=[])
+    assert _foreground_exec_command(record) == ["echo", "hi"]
+
+
+def test_sandbox_command_follows_native_docker_semantics():
+    """创建/启动：无 Cmd 传 None 让平台按镜像默认解析；前台 run 才用占位进程。"""
+    from ..aio_server import _sandbox_command
+
+    assert _sandbox_command(SimpleNamespace(cmd=["echo", "hi"])) == ["echo", "hi"]
+    assert _sandbox_command(SimpleNamespace(cmd=[])) is None
+    assert _sandbox_command(SimpleNamespace(cmd=[], foreground_attach=True)) == [
+        "sleep",
+        "infinity",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_exec_detach_uses_execute(aiohttp_client, fake_kube: FakeKubeEnv):
     from ..aio_server import create_aio_app

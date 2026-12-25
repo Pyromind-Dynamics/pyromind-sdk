@@ -725,7 +725,7 @@ async def test_build_in_sandbox_missing_builder_image_never_starts_a_sandbox(
 
 @pytest.mark.asyncio
 async def test_a_successful_build_always_cleans_up(monkeypatch: pytest.MonkeyPatch) -> None:
-    """KEEP 现在只管"失败后保留现场"，成功构建永远清理（否则每次构建漏一个 16Gi 沙箱）。"""
+    """KEEP 现在只管"失败后保留现场"，成功构建永远清理（否则每次构建漏一个 32Gi 沙箱）。"""
     from ..backend import build_sandbox
 
     _clear(monkeypatch)
@@ -955,34 +955,32 @@ async def test_build_in_sandbox_reports_a_vanished_worker(
     errors = [event for event in events if event.get("error")]
     assert errors, events
     assert "died before reporting an exit code" in errors[0]["error"]
-    assert "limit 32Gi" in errors[0]["error"]
-    assert "Retried with 32Gi" in "".join(e.get("stream", "") for e in events)
+    assert "limit 64Gi" in errors[0]["error"]
+    assert "Retried with 64Gi" in "".join(e.get("stream", "") for e in events)
     # One strike is not enough: the exit-code file lands a moment after the PID goes.
-    assert len(made) == 2, "死亡后应升到 32Gi 重试一次"
+    assert len(made) == 2, "死亡后应升到 64Gi 重试一次"
     assert len(made[0].calls) == build_sandbox.GONE_STRIKES + 1
     assert len(made[1].calls) == build_sandbox.GONE_STRIKES + 1
     assert made[0].cleaned, "重试前要清掉死掉的沙箱"
-    # 平台强制 CPU:memory = 1:2，升内存必须同时升 CPU，否则 create 直接 PARAM_ERROR。
-    assert made[0].created_with["memory_limit"] == "16Gi"
-    assert made[0].created_with["cpu_limit"] == "8"
-    assert made[1].created_with["memory_limit"] == "32Gi"
-    assert made[1].created_with["cpu_limit"] == "16"
+    # 平台强制 CPU:memory = 1:8，升内存必须同时升 CPU，否则 create 直接 PARAM_ERROR。
+    assert made[0].created_with["memory_limit"] == "32Gi"
+    assert made[0].created_with["cpu_limit"] == "4"
+    assert made[1].created_with["memory_limit"] == "64Gi"
+    assert made[1].created_with["cpu_limit"] == "8"
 
 
-def test_build_sandbox_defaults_keep_the_platform_one_to_two_ratio(
+def test_build_sandbox_defaults_keep_the_platform_one_to_eight_ratio(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """平台对非管理员强制 CPU:memory = 1:2，默认值必须成对。
-
-    2026-11-02 真机：默认 4cpu/16Gi 在 create 时被
-    `PARAM_ERROR: Sandbox CPU:memory must be 1:2` 拒掉，构建根本起不来。
-    """
+    """平台对非管理员强制 CPU:memory = 1:8，默认值必须成对。"""
     from ..backend import build_sandbox
 
     _clear(monkeypatch)
+    assert build_sandbox.sandbox_cpu_limit() == "4"
+    assert build_sandbox.sandbox_memory_limit() == "32Gi"
     cpu = int(build_sandbox.sandbox_cpu_limit())
     memory = build_sandbox._build_memory_gib(build_sandbox.sandbox_memory_limit())
-    assert memory == 2 * cpu
+    assert memory == 8 * cpu
     assert build_sandbox._double_cpu(build_sandbox.sandbox_cpu_limit()) == str(2 * cpu)
     assert build_sandbox._double_cpu("2.5") is None
     assert build_sandbox._double_cpu("abc") is None
@@ -990,6 +988,7 @@ def test_build_sandbox_defaults_keep_the_platform_one_to_two_ratio(
     assert build_sandbox._double_memory("16Gi") == "32Gi"
     assert build_sandbox._double_memory("16G") == "32Gi"
     assert build_sandbox._double_memory("16384Mi") == "32Gi"
+    assert build_sandbox._double_memory("32Gi") == "64Gi"
     assert build_sandbox._double_memory("64Gi") is None  # 到上限不再翻倍
 
 
@@ -2388,7 +2387,7 @@ async def test_a_hung_poll_fails_the_build_instead_of_hanging_it(
     errors = [event for event in events if event.get("error")]
     assert len(errors) == 1
     assert "died before reporting an exit code" in errors[0]["error"]
-    assert "Retried with 32Gi" in "".join(e.get("stream", "") for e in events)
+    assert "Retried with 64Gi" in "".join(e.get("stream", "") for e in events)
     assert len(made) == 2
     for sandbox in made:
         assert len(sandbox.calls) == 1 + build_sandbox.MAX_POLL_FAILURES
@@ -2488,7 +2487,7 @@ async def test_losing_the_sandbox_reports_where_the_build_got_to(
 
     assert len(errors) == 1
     assert "died before reporting an exit code" in errors[0]["error"]
-    assert "Retried with 32Gi" in "".join(e.get("stream", "") for e in events)
+    assert "Retried with 64Gi" in "".join(e.get("stream", "") for e in events)
     assert len(made) == 2
 
     log = caplog.text

@@ -77,7 +77,7 @@ _cleanup_locks_guard = threading.Lock()
 _SDK_API_ERRORS = (PyroMindAPIError, PyroMindAsyncAPIError)
 
 DEFAULT_CPU = "1"
-DEFAULT_MEMORY = "2Gi"
+DEFAULT_MEMORY = "8Gi"
 _CLEANUP_RUNNING_STATUS = "running"
 _CLEANUP_RETRY_ATTEMPTS = 60
 _CLEANUP_DELETE_RETRY_DELAY_S = 1.0

@@ -626,7 +626,7 @@ def test_put_archive_rejects_path_traversal() -> None:
     client.write_file.assert_not_called()
 
 
-def test_create_defaults_to_1c2g_without_gpu(monkeypatch: MonkeyPatch) -> None:
+def test_create_defaults_to_1c8g_without_gpu(monkeypatch: MonkeyPatch) -> None:
     import pyromind_sdk.docker_rt.backend.pyromind_sdk_env as env_mod
 
     client = MagicMock()
@@ -635,7 +635,7 @@ def test_create_defaults_to_1c2g_without_gpu(monkeypatch: MonkeyPatch) -> None:
         name="demo",
         type=SandboxType.CUSTOM,
         status="creating",
-        resources=ResourceConfig(cpu="1", memory="2Gi"),
+        resources=ResourceConfig(cpu="1", memory="8Gi"),
     ))
     monkeypatch.setattr(env_mod, "get_sandbox_client", lambda: client)
 
@@ -646,7 +646,7 @@ def test_create_defaults_to_1c2g_without_gpu(monkeypatch: MonkeyPatch) -> None:
 
     request = client.create.call_args.args[0]
     assert request.resources.cpu == "1"
-    assert request.resources.memory == "2Gi"
+    assert request.resources.memory == "8Gi"
     assert request.resources.gpu is None
     assert request.resources.gpu_card is None
 
