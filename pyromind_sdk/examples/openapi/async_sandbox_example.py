@@ -15,7 +15,13 @@ import asyncio
 import time
 from typing import List, Union
 
-from pyromind_sdk import PyroMindAsyncAPIClient, PyroMindAPIError
+from pyromind_sdk import (
+    PyroMindAsyncAPIClient,
+    PyroMindAPIError,
+    PyroMindAsyncAPIError,
+)
+from pyromind_sdk.exec_stream import SandboxExecStreamError
+from pyromind_sdk.rift.exec_stream import RiftExecAuthRejected, RiftExecUnavailable
 from pyromind_sdk.client.models import (
     SandboxRequest,
     SandboxConfiguration,
@@ -476,6 +482,11 @@ async def exec_swebench_command_example(
             (e.g. ``"uname -a"``) or a ``List[str]`` argv array.
         cwd: Working directory inside the container.
         timeout: Connection/handshake timeout in seconds; the command itself has no timeout.
+
+    Raises:
+        RiftExecUnavailable: rift-gateway 不可达或该沙箱无法经 rift 路由（不再回退 middleware）。
+        RiftExecAuthRejected: 沙箱凭据被网关拒绝（SDK 会作废缓存重试一次）。
+        SandboxExecStreamError: 流在建连后中断或未收到 exit 帧。
     """
     client = PyroMindAsyncAPIClient()
 
@@ -498,8 +509,15 @@ async def exec_swebench_command_example(
             print(f"  Exception: {result.exception_info}")
         return result
 
-    except PyroMindAPIError as e:
-        print(f"✗ Failed to execute command: {e.message}")
+    except (
+        PyroMindAsyncAPIError,
+        PyroMindAPIError,
+        RiftExecUnavailable,
+        RiftExecAuthRejected,
+        SandboxExecStreamError,
+    ) as e:
+        detail = getattr(e, "message", None) or str(e)
+        print(f"✗ Failed to execute command: {detail}")
         return None
     finally:
         await client.close()

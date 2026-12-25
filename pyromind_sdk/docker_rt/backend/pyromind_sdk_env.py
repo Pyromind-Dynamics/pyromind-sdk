@@ -627,8 +627,20 @@ class PyromindSDK:
         snapshot_tag: str | None = None,
     ) -> None:
         sandbox_type = self._sandbox_type_enum()
+        snapshot_tag = str(snapshot_tag or "").strip() or None
         if sandbox_type is SandboxType.AGENT and not snapshot_tag and not image:
             raise ValueError("image is required for agent sandboxes")
+        if sandbox_type is not SandboxType.AGENT and snapshot_tag:
+            raise ValueError(
+                "snapshot_tag is only supported for agent sandboxes"
+            )
+        if sandbox_type is SandboxType.AGENT and not snapshot_tag and (
+            port_bindings or exposed_ports or publish_all_ports
+        ):
+            raise ValueError(
+                "agent sandboxes do not support port publishing "
+                "(-p / --publish / --publish-all)"
+            )
         if sandbox_type is SandboxType.AGENT and snapshot_tag:
             # 快照启动：Agent 模板/配置以 tag 为准，不能与 command/env/mount 混用。
             rejected = [
@@ -908,7 +920,15 @@ class PyromindSDK:
             tty=tty,
             refresh_token=_refresh_token,
         ):
-            yield chunk
+            if getattr(chunk, "type", None) == "exit":
+                yield SandboxExecStreamChunk(
+                    type="exit",
+                    data=getattr(chunk, "data", ""),
+                    returncode=getattr(chunk, "returncode", None),
+                    channel="middleware",
+                )
+            else:
+                yield chunk
 
     async def ping_rift_version(self) -> str | None:
         """Build string reported by the injected rift-client (None when down).
@@ -1200,7 +1220,7 @@ class PyromindSDK:
             return "Running"
         if status == "notfound":
             return "NotFound"
-        if status in {"stopped", "paused"}:
+        if status in {"stopped", "paused", "suspended"}:
             self._terminal_phase = "Succeeded"
             return "Succeeded"
         if status in {"failed", "error"}:
@@ -1467,14 +1487,27 @@ class PyromindSDK:
         status = getattr(response, "status", None)
         if status:
             self.sandbox_status = str(status)
-        self.snapshot_tag = tag_name
+        resolved_tag = str(
+            getattr(response, "tag_name", None)
+            or getattr(response, "tag", None)
+            or tag_name
+            or ""
+        ).strip()
+        if resolved_tag:
+            self.snapshot_tag = resolved_tag
         return response
 
     async def list_snapshots(self, *, sandbox_id: str | None = None):
-        return await self._client.list_snapshots(sandbox_id)
+        return await self._client.list_snapshots(sandbox_id or self.sandbox_id)
 
     async def delete_snapshot(self, tag_name: str) -> bool:
-        return await self._client.delete_snapshot(tag_name)
+        name = str(tag_name or "").strip()
+        if not name:
+            raise ValueError("tag_name is required")
+        deleted = await self._client.delete_snapshot(name)
+        if deleted and getattr(self, "snapshot_tag", None) == name:
+            self.snapshot_tag = None
+        return deleted
 
     async def archive_path_stat(self, path: str) -> dict[str, Any] | None:
         """Docker-style path stat for k8s-middleware via shell exec."""

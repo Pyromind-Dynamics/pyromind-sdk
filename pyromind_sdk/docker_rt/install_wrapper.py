@@ -234,11 +234,11 @@ if [[ "${{args[0]:-}}" == "checkpoint" ]]; then
     create|ls|rm)
       ;;
     "")
-      printf 'docker-rt: docker checkpoint requires one of: create, ls, rm\n' >&2
+      printf 'docker-rt: docker checkpoint requires one of: create, ls, rm\\n' >&2
       exit 1
       ;;
     *)
-      printf 'docker-rt: docker checkpoint %s is not supported; supported subcommands: create, ls, rm\n' "$ckpt_sub" >&2
+      printf 'docker-rt: docker checkpoint %s is not supported; supported subcommands: create, ls, rm\\n' "$ckpt_sub" >&2
       exit 1
       ;;
   esac

@@ -44,7 +44,7 @@ def _container_state_from_status(status: str) -> ContainerState:
     status = status.lower()
     if status in active:
         return ContainerState.RUNNING
-    if status in {"stopped", "paused", "failed", "error", "succeeded", "success", "terminated", "notfound"}:
+    if status in {"stopped", "paused", "suspended", "failed", "error", "succeeded", "success", "terminated", "notfound"}:
         return ContainerState.EXITED
     return ContainerState.CREATED
 

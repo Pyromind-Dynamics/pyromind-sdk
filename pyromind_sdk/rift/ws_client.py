@@ -158,10 +158,9 @@ class RiftWsExecSession:
 
     async def _keepalive_loop(self) -> None:
         misses = 0
+        loop = asyncio.get_running_loop()
         while not self._closed:
-            await asyncio.sleep(self._keepalive_s)
-            if self._closed:
-                return
+            started = loop.time()
             self._pong_event.clear()
             await self.ping()
             if self._closed:
@@ -176,21 +175,24 @@ class RiftWsExecSession:
                     # 消费方暂停拉取 frames()（例如阻塞在循环体里），pong 可能
                     # 只是还躺在 transport 缓冲里，不能据此判链路已死。
                     misses = 0
-                    continue
-                misses += 1
-                if misses < _MAX_MISSED_PONGS:
-                    continue
-                # 连续多次 ping 无任何回帧：链路已半死，主动关闭让 frames() 立刻
-                # 报错，调用方不会永久阻塞在等待输出上。
-                self._keepalive_error = RiftUnavailable(
-                    "rift ws tunnel stopped answering keepalive pings"
-                )
-                self._closed = True
-                try:
-                    await self._ws.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                return
+                else:
+                    misses += 1
+                    if misses >= _MAX_MISSED_PONGS:
+                        # 连续多次 ping 无任何回帧：链路已半死，主动关闭让
+                        # frames() 立刻报错，调用方不会永久阻塞在等待输出上。
+                        self._keepalive_error = RiftUnavailable(
+                            "rift ws tunnel stopped answering keepalive pings"
+                        )
+                        self._closed = True
+                        try:
+                            await self._ws.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return
+            # 固定以 ping 开始时间为周期，等待 pong 的耗时从下一轮 sleep 扣除。
+            delay = self._keepalive_s - (loop.time() - started)
+            if delay > 0:
+                await asyncio.sleep(delay)
 
     def _start_keepalive(self) -> None:
         if self._keepalive_s > 0 and self._keepalive is None:

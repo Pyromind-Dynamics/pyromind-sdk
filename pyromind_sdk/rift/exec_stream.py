@@ -113,7 +113,9 @@ async def async_iter_rift_exec(
                     cwd=cwd or "",
                     tty=bool(tty),
                     stdin=False,
-                    handshake_timeout=open_timeout,
+                    # 外层 wait_for 给总预算；内层用默认单步超时，避免
+                    # ws_connect 与 auth_ok 各拿一份总预算。
+                    handshake_timeout=None,
                 ),
                 timeout=open_timeout,
             )

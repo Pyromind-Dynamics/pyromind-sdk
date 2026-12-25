@@ -224,6 +224,12 @@ def test_stop_only_pauses():
     client.delete.assert_not_called()
 
 
+def test_phase_from_status_treats_suspended_as_stopped():
+    adapter, _ = _adapter_with_fake_client()
+
+    assert adapter._phase_from_status("suspended") == "Succeeded"
+
+
 def test_cleanup_pauses_before_delete(monkeypatch):
     adapter, client = _adapter_with_fake_client()
     adapter.sandbox_status = "Stopped"
@@ -1824,6 +1830,7 @@ async def test_rift_not_ready_exec_falls_back_to_middleware(caplog, monkeypatch)
         chunks = [c async for c in adapter.iter_exec_stream(["echo", "hi"])]
 
     assert [c.type for c in chunks] == ["stdout", "exit"]
+    assert chunks[-1].channel == "middleware"
     assert calls == [True]
     assert any("rift_not_ready" in r.getMessage() for r in caplog.records)
 

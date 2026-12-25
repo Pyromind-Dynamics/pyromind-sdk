@@ -301,6 +301,29 @@ def test_exec_session_keepalive_fails_when_pings_go_unanswered() -> None:
     asyncio.run(main())
 
 
+def test_exec_session_keepalive_pings_at_a_fixed_cadence() -> None:
+    async def main() -> None:
+        ws = _SilentWs()
+        times: list[float] = []
+        original_send = ws.send_str
+
+        async def send_str(data: str) -> None:
+            if json.loads(data).get("type") == "ping":
+                times.append(asyncio.get_running_loop().time())
+            await original_send(data)
+
+        ws.send_str = send_str  # type: ignore[method-assign]
+        session = RiftWsExecSession(ws, keepalive_s=0.05)
+        with pytest.raises(RiftUnavailable, match="keepalive"):
+            async for _frame in session.frames():
+                pass
+        assert len(times) >= 2
+        # 等 pong 的超时不能再叠加一个 sleep，否则两次 ping 会隔 2×keepalive。
+        assert times[1] - times[0] < 0.08
+
+    asyncio.run(main())
+
+
 class _PongWs:
     """回 pong 的假 WS；首次输出后让消费方阻塞一段时间，再继续给 exit。"""
 

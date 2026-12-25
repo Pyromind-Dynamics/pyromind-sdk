@@ -43,10 +43,6 @@ DOCKER_HUB_AUTH_KEYS = (
 )
 
 
-class RegistryConfigError(RuntimeError):
-    """Raised when the cluster's registry cannot be resolved unambiguously."""
-
-
 @dataclass(frozen=True)
 class RegistryProfile:
     """Per-cluster registry facts."""
@@ -129,12 +125,21 @@ def registry_profile(cluster: str | None = None) -> RegistryProfile:
 
 
 def registry_namespace(profile: RegistryProfile, cluster: str | None = None) -> str:
-    """Namespace inside the registry host (from the cluster profile)."""
+    """Namespace inside the registry host (from the cluster profile).
+
+    Returns an empty string when the profile names no namespace; callers treat
+    that as "no default prefix" rather than a configuration error.
+    """
     return profile.default_namespace.strip("/")
 
 
 def build_registry(cluster: str | None = None) -> str:
-    """Registry prefix from the cluster profile (host/namespace)."""
+    """Registry prefix from the cluster profile (host/namespace).
+
+    Returns an empty string when the profile has no host or no namespace;
+    callers treat an empty prefix as "no default" instead of raising a
+    configuration error.
+    """
     profile = registry_profile(cluster)
     if not profile.host:
         return ""

@@ -152,7 +152,7 @@ async def test_connect_timeout_limits_open_phase(monkeypatch):
                 connect_timeout=0.05,
             )
         ]
-    assert recorded["handshake_timeout"] == 0.05
+    assert recorded["handshake_timeout"] is None
 
 
 @pytest.mark.asyncio

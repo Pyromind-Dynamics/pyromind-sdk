@@ -197,10 +197,12 @@ async def test_checkpoint_list_and_delete(aiohttp_client, monkeypatch):
 
     record = app["store"].get(cid)
     record.snapshot_tag = "cp-1"
+    env.snapshot_tag = "cp-1"
     deleted = await client.delete(f"/containers/{cid}/checkpoints/cp-1")
     assert deleted.status == 204
     env._client.delete_snapshot.assert_awaited_once_with("cp-1")
     assert record.snapshot_tag is None
+    assert env.snapshot_tag is None
 
     env._client.delete_snapshot.return_value = False
     missing = await client.delete(f"/containers/{cid}/checkpoints/cp-x")
@@ -576,3 +578,205 @@ async def test_unknown_sandbox_type_label_falls_back_to_custom(
     items = await (await client.get("/containers/json")).json()
     item = next(i for i in items if i["Id"] == cid)
     assert item["Labels"]["sandbox-type"] == "custom"
+
+
+def test_adapter_snapshot_tag_management():
+    from ..backend.pyromind_sdk_env import PyromindSDK
+    from pyromind_sdk.client.models import SandboxResponse, SandboxType
+
+    adapter = PyromindSDK.__new__(PyromindSDK)
+    adapter.sandbox_id = "sb-1"
+    adapter.sandbox_status = "Running"
+    adapter.snapshot_tag = "old"
+    fake_client = MagicMock()
+    fake_client.create_snapshot = AsyncMock(
+        return_value=SandboxResponse(
+            id="sb-1",
+            name="n",
+            type=SandboxType.AGENT,
+            status="Suspended",
+        )
+    )
+    fake_client.list_snapshots = AsyncMock(return_value=[])
+    fake_client.delete_snapshot = AsyncMock(return_value=True)
+    adapter._client = fake_client
+
+    asyncio.run(adapter.create_snapshot("  ", resume_after=False))
+    assert adapter.snapshot_tag == "old"
+
+    asyncio.run(adapter.create_snapshot("cp-7", resume_after=False))
+    assert adapter.snapshot_tag == "cp-7"
+
+    asyncio.run(adapter.list_snapshots())
+    fake_client.list_snapshots.assert_awaited_once_with("sb-1")
+    asyncio.run(adapter.list_snapshots(sandbox_id="sb-2"))
+    fake_client.list_snapshots.assert_awaited_with("sb-2")
+
+    assert asyncio.run(adapter.delete_snapshot(" cp-7 ")) is True
+    fake_client.delete_snapshot.assert_awaited_once_with("cp-7")
+    assert adapter.snapshot_tag is None
+    with pytest.raises(ValueError, match="tag_name is required"):
+        asyncio.run(adapter.delete_snapshot("   "))
+
+
+def test_adapter_rejects_snapshot_tag_for_non_agent_and_ports_for_agent():
+    from ..backend.pyromind_sdk_env import PyromindSDK
+
+    fake_client = MagicMock()
+    fake_client.create = AsyncMock()
+    with pytest.raises(
+        ValueError, match="snapshot_tag is only supported for agent sandboxes"
+    ):
+        asyncio.run(
+            PyromindSDK.create(
+                image="ubuntu:22.04",
+                sandbox_type="custom",
+                snapshot_tag="cp-1",
+                client=fake_client,
+            )
+        )
+    with pytest.raises(ValueError, match="port publishing"):
+        asyncio.run(
+            PyromindSDK.create(
+                image="ubuntu:22.04",
+                sandbox_type="agent",
+                port_bindings={"80/tcp": [{"HostPort": "8080"}]},
+                client=fake_client,
+            )
+        )
+    fake_client.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_wait_transition_exit_true_treats_suspended_status_as_stopped():
+    from .. import aio_server as mod
+
+    record = SimpleNamespace(
+        kube_env=SimpleNamespace(
+            refresh_phase=lambda **kwargs: "Unknown",
+            sandbox_status="suspended",
+        ),
+        ready_timeout=5,
+    )
+    assert (
+        await mod._wait_checkpoint_transition(record, resume_after=False)
+        == "stopped"
+    )
+
+
+@pytest.mark.asyncio
+async def test_restart_agent_snapshot_uses_snapshot_tag_and_drops_command(
+    aiohttp_client, monkeypatch
+):
+    from .. import aio_server as mod
+
+    app = mod.create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    env = _agent_env(pod_name="sb-agent-restart")
+    calls = []
+
+    def fake_start(**kwargs):
+        calls.append(dict(kwargs))
+        return env
+
+    monkeypatch.setattr(mod, "start_kube_environment", fake_start)
+    created = await client.post(
+        "/containers/create?name=agent-restart",
+        json={
+            "Image": "ubuntu:22.04",
+            "Cmd": ["sleep", "2h"],
+            "Labels": {"sandbox-type": "agent"},
+        },
+    )
+    cid = (await created.json())["Id"]
+    assert (await client.post(f"/containers/{cid}/start")).status == 204
+
+    record = app["store"].get(cid)
+    record.snapshot_tag = "cp-1"
+    resp = await client.post(f"/containers/{cid}/restart")
+
+    assert resp.status == 204, await resp.text()
+    assert len(calls) == 2
+    assert calls[-1]["snapshot_tag"] == "cp-1"
+    assert calls[-1]["command"] is None
+    assert calls[-1]["env"] == {}
+
+
+@pytest.mark.asyncio
+async def test_kill_then_plain_start_recreates_agent_from_snapshot(
+    aiohttp_client, monkeypatch
+):
+    from .. import aio_server as mod
+
+    app = mod.create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    env = _agent_env(pod_name="sb-agent-kill")
+    calls = []
+
+    def fake_start(**kwargs):
+        calls.append(dict(kwargs))
+        return env
+
+    monkeypatch.setattr(mod, "start_kube_environment", fake_start)
+    created = await client.post(
+        "/containers/create?name=agent-kill",
+        json={
+            "Image": "ubuntu:22.04",
+            "Cmd": ["sleep", "2h"],
+            "Labels": {"sandbox-type": "agent"},
+        },
+    )
+    cid = (await created.json())["Id"]
+    assert (await client.post(f"/containers/{cid}/start")).status == 204
+    record = app["store"].get(cid)
+    record.snapshot_tag = "cp-1"
+
+    killed = await client.post(f"/containers/{cid}/kill")
+    assert killed.status == 204
+    assert record.sandbox_id is None
+    assert record.kube_env is None
+
+    restarted = await client.post(f"/containers/{cid}/start")
+    assert restarted.status == 204, await restarted.text()
+    assert calls[-1]["snapshot_tag"] == "cp-1"
+    assert calls[-1]["command"] is None
+
+
+@pytest.mark.asyncio
+async def test_start_from_snapshot_when_old_sandbox_is_gone(
+    aiohttp_client, monkeypatch
+):
+    from .. import aio_server as mod
+    from ..backend.store import ContainerState
+
+    class NotFound(Exception):
+        status_code = 404
+
+    app = mod.create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    env = _agent_env(pod_name="sb-new")
+    created = await client.post(
+        "/containers/create?name=agent-gone",
+        json={"Image": "ubuntu:22.04", "Labels": {"sandbox-type": "agent"}},
+    )
+    cid = (await created.json())["Id"]
+    record = app["store"].get(cid)
+    record.state = ContainerState.EXITED
+    record.kube_env = None
+    record.sandbox_id = "sb-gone"
+    record.snapshot_tag = "cp-1"
+
+    fake_client = SimpleNamespace(
+        get_sandbox=AsyncMock(side_effect=NotFound()),
+    )
+    calls = []
+    monkeypatch.setattr(mod, "get_sandbox_client", lambda: fake_client)
+    monkeypatch.setattr(
+        mod, "start_kube_environment", lambda **kwargs: calls.append(kwargs) or env
+    )
+
+    resp = await client.post(f"/containers/{cid}/start")
+
+    assert resp.status == 204, await resp.text()
+    fake_client.get_sandbox.assert_awaited_once_with("sb-gone")
+    assert calls[-1]["snapshot_tag"] == "cp-1"
