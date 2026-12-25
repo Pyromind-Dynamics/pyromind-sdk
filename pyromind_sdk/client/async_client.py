@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import List
 
+from .agent import AsyncAgentClient
 from ._model_catalog import (
     MODEL_NODE_NAME,
     NODES_ENDPOINT,
@@ -110,6 +111,13 @@ class PyroMindAsyncAPIClient:
             create_timeout=create_timeout,
             create_concurrency_limit=create_concurrency_limit,
         )
+        self.agent = AsyncAgentClient(
+            api_key=api_key,
+            base_url=base_url,
+            cluster=cluster,
+            timeout=timeout,
+            max_retries=max_retries,
+        )
         self.studio = AsyncStudioClient(
             api_key=api_key,
             base_url=base_url,
@@ -184,6 +192,7 @@ class PyroMindAsyncAPIClient:
         await self.instances.close()
         await self.sandboxes.close()
         await self.studio.close()
+        await self.agent.close()
         await self.storage.close()
         await self.evaluations.close()
 

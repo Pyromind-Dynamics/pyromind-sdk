@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from pyromind_sdk.client import (
+    agent,
     async_echomind,
     async_inference,
     async_jupyterlab,
@@ -45,6 +46,7 @@ _READMES = ("README.md", "README.zh.md")
 #: 键是标题里反引号中出现的那个标识（`### Sandbox (`client.sandboxes`)` → "client.sandboxes"）。
 _SECTIONS: dict[str, tuple[type, ...]] = {
     "client.sandboxes": (sandbox.SandboxClient, async_sandbox.AsyncSandboxClient),
+    "client.agent": (agent.AgentClient, agent.AsyncAgentClient),
     "client.studio": (studio.StudioClient, async_studio.AsyncStudioClient),
     "client.jupyter": (jupyterLab.JupyterLabClient, async_jupyterlab.AsyncJupyterLabClient),
     "client.inference": (inference.InferenceClient, async_inference.AsyncInferenceClient),

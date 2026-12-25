@@ -5,6 +5,7 @@ This module provides a Python client SDK for interacting with the PyroMind API v
 """
 
 from .base import PyroMindClient, PyroMindAPIError
+from .agent import AgentClient, AgentRunTimeout, AsyncAgentClient
 from .sandbox import SandboxClient
 from .jupyterLab import JupyterLabClient
 from .inference import InferenceClient
@@ -68,6 +69,9 @@ __all__ = [
     "JupyterLabClient",
     "InferenceClient",
     "StudioClient",
+    "AgentClient",
+    "AgentRunTimeout",
+    "AsyncAgentClient",
     "StorageClient",
     "EchoMindClient",
     "EvaluationClient",

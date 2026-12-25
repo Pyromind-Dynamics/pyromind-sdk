@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from typing import List
 
+from .agent import AgentClient
 from ._model_catalog import (
     MODEL_NODE_NAME,
     NODES_ENDPOINT,
@@ -141,6 +142,13 @@ class PyroMindAPIClient:
             timeout=timeout,
             max_retries=max_retries
         )
+        self.agent = AgentClient(
+            api_key=api_key,
+            base_url=base_url,
+            cluster=cluster,
+            timeout=timeout,
+            max_retries=max_retries,
+        )
         self.studio = StudioClient(
             api_key=api_key,
             base_url=base_url,
@@ -230,6 +238,7 @@ class PyroMindAPIClient:
         self.jupyter.close()
         self.inference.close()
         self.studio.close()
+        self.agent.close()
         self.echomind.close()
         self.profile.close()
         self.storage.close()

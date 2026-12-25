@@ -111,6 +111,8 @@ class PyroMindAsyncAPIError(Exception):
 
 
 class PyroMindAsyncClient:
+    #: 客户端可关闭请求正文日志，避免用户提问进入调试日志。
+    LOG_REQUEST_BODY = True
     #: 是否用短时 token 换票（数据面客户端都是 True）。
     USE_TICKET_AUTH = True
     #: 即使换票成功也保持 portal 地址（portal 本地 API 用）。
@@ -615,7 +617,7 @@ class PyroMindAsyncClient:
         log_parts = [f"[REQUEST] {method.upper()} {redact_text(url)}"]
         if params:
             log_parts.append(f"params={redact(params)}")
-        if json_data:
+        if self.LOG_REQUEST_BODY and json_data:
             log_parts.append(f"body={redact(json_data)}")
         log_parts.append(f"trace={trace_id}")
         logger.debug(" | ".join(log_parts))

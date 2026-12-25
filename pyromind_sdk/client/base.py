@@ -197,6 +197,8 @@ class PyroMindAPIError(Exception):
 
 
 class PyroMindClient:
+    #: 客户端可关闭请求正文日志，避免用户提问进入调试日志。
+    LOG_REQUEST_BODY = True
     #: 是否用短时 token 换票（数据面客户端都是 True）。
     USE_TICKET_AUTH = True
     #: 即使换票成功也保持 portal 地址（profile/account 这类 portal 本地 API）。
@@ -658,7 +660,7 @@ class PyroMindClient:
         request_context = self._build_request_context(method, url)
 
         # Log request (single line) —— params 里也可能带 access_key / api_key
-        safe_json = redact(json_data) if json_data else None
+        safe_json = redact(json_data) if self.LOG_REQUEST_BODY and json_data else None
         safe_params = redact(params) if params else None
         log_parts = [f"[REQUEST] {request_context}"]
         if safe_params:

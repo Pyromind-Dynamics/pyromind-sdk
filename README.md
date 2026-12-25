@@ -214,6 +214,33 @@ The following tables are a complete index of the public service methods. Request
 | `read_file()` / `write_file()` / `delete_file()` | Read, upload, or remove files in a sandbox. |
 | `execute_action()` / `execute_batch_actions()` / `get_vnc()` | Async client only: desktop actions and VNC connection information. |
 
+### Read-only diagnostics (`client.agent`)
+
+Requires a platform with Agent support. Use a platform credential and select a cluster. The model key stays on the Agent server. Submitting returns a run immediately. Both clients support the same operations, with `await` on the async client.
+
+| Method | Purpose |
+| --- | --- |
+| `diagnose_studio()` | Check task progress, or supply the node code to investigate a failure. |
+| `diagnose_instance()` | Explain startup problems for JupyterLab, Sandbox or Inference. |
+| `diagnose_chat()` | Describe a single failed chat attempt using a sanitized error summary. Omit chat content and credentials. |
+| `get_run()` / `wait_run()` | Fetch one snapshot or poll until completion or failure. |
+| `follow_up()` / `recheck()` | Ask about prior evidence or request fresh observations in the same conversation. |
+| `list_messages()` | Read conversation history without calling the model again. |
+
+To retry a submission after a lost response, reuse its original `request_id` with identical input. On `AgentRunTimeout`, resume with `get_run(error.run_id)`. The configured HTTP timeout applies to each request. Follow-ups and rechecks start new runs and can incur model usage.
+
+```python
+from pyromind_sdk import PyroMindAPIClient
+
+with PyroMindAPIClient() as client:
+    job = client.agent.diagnose_studio("42", node_code="10")
+    result = client.agent.wait_run(job)
+    if result["status"] == "completed":
+        print(result["message"]["text"])
+    else:
+        print(result["failure_code"])
+```
+
 ### Studio (`client.studio`)
 
 | Method | Purpose |

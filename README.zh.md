@@ -214,6 +214,33 @@ models = await client.get_models()
 | `read_file()` / `write_file()` / `delete_file()` | 读取、上传或删除沙箱内文件。 |
 | `execute_action()` / `execute_batch_actions()` / `get_vnc()` | 仅异步客户端：执行桌面动作、批量动作和获取 VNC 连接信息。 |
 
+### 只读诊断 (`client.agent`)
+
+需连接已开放 Agent 功能的平台。使用平台凭证并选择集群，模型密钥由 Agent 服务保管。提交后先拿到诊断编号。同步和异步客户端都支持以下操作，异步调用时加上 `await`。
+
+| 方法 | 用途 |
+| --- | --- |
+| `diagnose_studio()` | 按任务编号查进度，增加节点编码可查该节点的失败原因。 |
+| `diagnose_instance()` | 解释 JupyterLab、Sandbox 或 Inference 实例的启动问题。 |
+| `diagnose_chat()` | 结合本次请求的脱敏报错解释失败原因。请勿传入聊天正文或密钥。 |
+| `get_run()` / `wait_run()` | 查询一次，或等待分析完成或失败。 |
+| `follow_up()` / `recheck()` | 在同一对话里追问已有结论，或重新查询当前情况。 |
+| `list_messages()` | 查看历史记录，不会再次调用模型。 |
+
+提交后连接中断，可用原来的 `request_id` 和相同内容重试。等待超时会抛出 `AgentRunTimeout`，可用 `get_run(error.run_id)` 继续查询。每次网络请求单独使用客户端设置的超时。追问和复查会发起新一轮分析，可能消耗模型用量。
+
+```python
+from pyromind_sdk import PyroMindAPIClient
+
+with PyroMindAPIClient() as client:
+    job = client.agent.diagnose_studio("42", node_code="10")
+    result = client.agent.wait_run(job)
+    if result["status"] == "completed":
+        print(result["message"]["text"])
+    else:
+        print(result["failure_code"])
+```
+
 ### Studio (`client.studio`)
 
 | 方法 | 用途 |
