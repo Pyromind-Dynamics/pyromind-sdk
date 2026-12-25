@@ -211,7 +211,7 @@ The following tables are a complete index of the public service methods. Request
 | `update()` / `pause()` / `resume()` / `delete()` | Change configuration or manage lifecycle. `resume()` accepts an optional `snapshot_tag` for agent sandboxes. |
 | `create_snapshot()` / `list_snapshots()` / `delete_snapshot()` / `get_snapshot()` | Agent only: trigger a snapshot (`tag_name`, `scope`, `resume_after`), list user or per-sandbox tags, delete a tag, or get one tag. |
 | `exec_command()` / `exec_command_stream()` | Run a command once or consume streamed stdout, stderr, and exit chunks. Uses rift-gateway only; failures raise `RiftExecUnavailable`, `RiftExecAuthRejected`, or `SandboxExecStreamError` with no middleware fallback (`fallback_reason` is always empty). |
-| `read_file()` / `write_file()` / `delete_file()` | Read, upload, or remove files in a sandbox. |
+| `read_file()` / `write_file()` / `delete_file()` | Read, upload, or remove files in a sandbox. Custom sandboxes use the middleware file API; agent sandboxes use the rift-gateway archive tunnel (delete uses rift exec `rm`). |
 | `execute_action()` / `execute_batch_actions()` / `get_vnc()` | Async client only: desktop actions and VNC connection information. |
 
 ### Studio (`client.studio`)

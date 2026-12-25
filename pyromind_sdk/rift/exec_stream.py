@@ -48,18 +48,26 @@ _RIFT_TARGET_REASON_TEXT = {
 }
 
 
-def describe_rift_target_failure(reason: str) -> str:
+def describe_rift_target_failure(
+    reason: str, *, operation: str = "exec"
+) -> str:
     """把 _rift_exec_target 的内部 reason 翻译成可读的失败消息。"""
     text = str(reason or "").strip()
     detail = _RIFT_TARGET_REASON_TEXT.get(text)
     if detail:
-        return f"cannot route this exec through rift-gateway: {detail} ({text})"
+        return (
+            f"cannot route this {operation} through rift-gateway: "
+            f"{detail} ({text})"
+        )
     if text.startswith("credential_lookup_failed"):
         return (
-            "cannot route this exec through rift-gateway: "
+            f"cannot route this {operation} through rift-gateway: "
             f"failed to look up the sandbox rift credential ({text})"
         )
-    return f"cannot route this exec through rift-gateway: {text or 'unknown reason'}"
+    return (
+        f"cannot route this {operation} through rift-gateway: "
+        f"{text or 'unknown reason'}"
+    )
 
 
 class RiftExecUnavailable(RuntimeError):

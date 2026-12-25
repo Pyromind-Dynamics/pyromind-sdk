@@ -211,7 +211,7 @@ models = await client.get_models()
 | `update()` / `pause()` / `resume()` / `delete()` | 更新配置或管理沙箱生命周期；`resume()` 对 agent 沙箱支持可选 `snapshot_tag`。 |
 | `create_snapshot()` / `list_snapshots()` / `delete_snapshot()` / `get_snapshot()` | 仅 agent：打快照（支持 `tag_name`、`scope`、`resume_after`）、列出用户/单沙箱快照 tag、删除 tag、查询单个 tag。 |
 | `exec_command()` / `exec_command_stream()` | 一次性执行命令，或消费 stdout、stderr 和退出事件流。只走 rift-gateway；失败直接抛出 `RiftExecUnavailable`、`RiftExecAuthRejected` 或 `SandboxExecStreamError`，不再回退 middleware（`fallback_reason` 恒为空）。 |
-| `read_file()` / `write_file()` / `delete_file()` | 读取、上传或删除沙箱内文件。 |
+| `read_file()` / `write_file()` / `delete_file()` | 读取、上传或删除沙箱内文件。custom 沙箱走 middleware 文件 API；agent 沙箱走 rift-gateway archive 通道（删除走 rift exec `rm`）。 |
 | `execute_action()` / `execute_batch_actions()` / `get_vnc()` | 仅异步客户端：执行桌面动作、批量动作和获取 VNC 连接信息。 |
 
 ### Studio (`client.studio`)

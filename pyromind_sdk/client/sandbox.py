@@ -19,7 +19,7 @@ from typing import (
     Union,
 )
 
-from .base import PyroMindClient
+from .base import PyroMindAPIError, PyroMindClient
 from .models import (
     SandboxRequest,
     SandboxResponse,
@@ -37,6 +37,12 @@ from ..rift.exec_stream import (
     RiftExecUnavailable,
     describe_rift_target_failure,
     iter_rift_exec,
+)
+from ..rift.files import (
+    delete_file_via_rift,
+    format_rift_file_error,
+    read_file_via_rift,
+    write_file_via_rift,
 )
 
 # Server-side cap of GET /sandboxes/internal_ips (see list_aux's[:200] rule).
@@ -442,7 +448,8 @@ class SandboxClient(PyroMindClient):
         # Convert API response format to SDK format
         if isinstance(data, dict):
             data = self._convert_sandbox_data(data, sandbox_id)
-        
+
+        self._rift_detail_cache.pop(sandbox_id, None)
         return SandboxResponse(**data)
     
     def delete(self, sandbox_id: str) -> None:
@@ -453,6 +460,7 @@ class SandboxClient(PyroMindClient):
             sandbox_id: ID of the sandbox to delete
         """
         self._request("DELETE", f"/sandboxes/{sandbox_id}")
+        self._rift_detail_cache.pop(sandbox_id, None)
     
     def pause(self, sandbox_id: str) -> SandboxResponse:
         """
@@ -718,7 +726,7 @@ class SandboxClient(PyroMindClient):
                     continue
                 raise
 
-    # ===================== File Operations (custom sandbox) =====================
+    # ===================== File Operations (custom / agent sandbox) =====================
 
     @staticmethod
     def _resolve_upload_source(source):
@@ -756,24 +764,78 @@ class SandboxClient(PyroMindClient):
             f"Unsupported write_file source type: {type(source).__name__}"
         )
 
+    def _is_agent_sandbox(self, sandbox_id: str) -> bool:
+        """判断是否为 agent 沙箱：agent 文件操作走 rift-gateway。"""
+        detail = self._rift_detail_cache.get(sandbox_id)
+        if detail is None:
+            try:
+                detail = self.get_sandbox(sandbox_id)
+            except Exception:  # noqa: BLE001 - 交给原文件 API 报错
+                return False
+            self._rift_detail_cache[sandbox_id] = detail
+        sandbox_type = getattr(detail, "type", None)
+        value = getattr(sandbox_type, "value", sandbox_type)
+        return str(value or "").strip().lower() == "agent"
+
+    def _rift_file_target(self, sandbox_id: str):
+        """解析 agent 文件操作的 rift 网关与 per-sandbox 凭据。"""
+        try:
+            gateway = self.fetch_rift_gateway()
+        except Exception as exc:  # noqa: BLE001
+            raise RiftExecUnavailable(str(exc)) from exc
+        target, reason = self._rift_exec_target(sandbox_id, gateway)
+        if target is None:
+            raise RiftExecUnavailable(
+                describe_rift_target_failure(reason, operation="file operation")
+            )
+        return target
+
+    def _rift_file_operation(self, operation: str, sandbox_id: str, fn):
+        """执行 agent 文件操作，并把 rift 异常收敛为 PyroMindAPIError。"""
+        try:
+            cfg, password = self._rift_file_target(sandbox_id)
+            return fn(cfg, password)
+        except PyroMindAPIError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            error_code = {
+                "read_file": "FILE_READ_FAILED",
+                "write_file": "FILE_WRITE_FAILED",
+                "delete_file": "FILE_DELETE_FAILED",
+            }.get(operation, "SANDBOX_FILE_ERROR")
+            raise PyroMindAPIError(
+                format_rift_file_error(operation, exc),
+                error_code=error_code,
+            ) from exc
+
     def read_file(self, sandbox_id: str, path: str) -> bytes:
         """
-        Read a file from a custom sandbox as raw bytes.
+        Read a file from a sandbox as raw bytes.
 
-        Streams the file content directly from the container via tar+exec.
-        Only supported for custom type sandboxes. Max 1 GB.
+        Custom sandboxes use the middleware file API; agent sandboxes use the
+        rift-gateway archive tunnel. Max 1 GB.
 
         Args:
-            sandbox_id: ID of the custom sandbox
+            sandbox_id: ID of the sandbox
             path: Absolute path of the file inside the container
 
         Returns:
             File content as bytes
 
         Raises:
-            PyroMindAPIError: On non-2xx response (INVALID_SANDBOX_TYPE,
-                FILE_READ_ERROR, FILE_READ_FAILED, SANDBOX_NOT_FOUND)
+            PyroMindAPIError: On non-2xx response or a rift file failure.
         """
+        if self._is_agent_sandbox(sandbox_id):
+            return self._rift_file_operation(
+                "read_file",
+                sandbox_id,
+                lambda cfg, password: read_file_via_rift(
+                    cfg=cfg,
+                    credential=password,
+                    sandbox_id=sandbox_id,
+                    path=path,
+                ),
+            )
         self._sync_api_base_url()
         url = self._build_url(f"/sandboxes/{sandbox_id}/files/read")
         # Bypass _request() because the response body is raw bytes, not JSON.
@@ -803,8 +865,11 @@ class SandboxClient(PyroMindClient):
         source: Union[str, os.PathLike, bytes, bytearray, IO[bytes]],
     ) -> Dict[str, Any]:
         """
-        Write a file into a custom sandbox. Automatically splits into 100 MB
-        chunks to bypass nginx body size limits. Max 1 GB.
+        Write a file into a sandbox.
+
+        Custom sandboxes use the chunked middleware upload API; agent sandboxes
+        use the rift-gateway archive tunnel. Max 1 GB. Parent directories are
+        created automatically.
 
         Accepted ``source``:
 
@@ -812,21 +877,33 @@ class SandboxClient(PyroMindClient):
         - ``bytes`` / ``bytearray`` / ``memoryview``: in-memory buffer.
         - file-like object with ``read()``: must be seekable so we can measure.
 
-        Parent directories on the container are created automatically.
-
         Args:
-            sandbox_id: ID of the custom sandbox.
+            sandbox_id: ID of the sandbox.
             path: Absolute destination path inside the container.
             source: See above.
 
         Returns:
-            dict with ``path`` (str) and ``size`` (int, logical file size).
+            dict with ``path`` (str) and ``size`` (int, logical file size), and
+            ``transport_bytes`` for the uploaded payload.
 
         Raises:
-            PyroMindAPIError: On non-2xx response.
+            PyroMindAPIError: On non-2xx response or a rift file failure.
         """
         body, size = self._resolve_upload_source(source)
         try:
+            if self._is_agent_sandbox(sandbox_id):
+                return self._rift_file_operation(
+                    "write_file",
+                    sandbox_id,
+                    lambda cfg, password: write_file_via_rift(
+                        cfg=cfg,
+                        credential=password,
+                        sandbox_id=sandbox_id,
+                        path=path,
+                        body=body,
+                        size=size,
+                    ),
+                )
             return self._chunked_write_file(
                 sandbox_id, path, body, size)
         finally:
@@ -917,19 +994,32 @@ class SandboxClient(PyroMindClient):
 
     def delete_file(self, sandbox_id: str, path: str, recursive: bool = False) -> Dict[str, Any]:
         """
-        Delete a file or directory inside a custom sandbox.
+        Delete a file or directory inside a sandbox.
 
         Set recursive=True to remove a directory (equivalent to rm -rf).
-        Only supported for custom type sandboxes.
+        Custom sandboxes use the middleware file API; agent sandboxes use a
+        rift-gateway exec ``rm``.
 
         Args:
-            sandbox_id: ID of the custom sandbox
+            sandbox_id: ID of the sandbox
             path: Absolute path of the file/directory inside the container
             recursive: Whether to delete directories recursively
 
         Returns:
             dict returned by the backend (typically includes path / recursive / result).
         """
+        if self._is_agent_sandbox(sandbox_id):
+            return self._rift_file_operation(
+                "delete_file",
+                sandbox_id,
+                lambda cfg, password: delete_file_via_rift(
+                    cfg=cfg,
+                    credential=password,
+                    sandbox_id=sandbox_id,
+                    path=path,
+                    recursive=recursive,
+                ),
+            )
         response = self._request(
             "DELETE",
             f"/sandboxes/{sandbox_id}/files/delete",
