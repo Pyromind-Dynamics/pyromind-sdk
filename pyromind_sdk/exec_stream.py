@@ -34,6 +34,8 @@ from .token import (
 
 logger = logging.getLogger("pyromind_sdk.ws")
 
+#: middleware exec-stream 默认建连/握手超时（秒）；与原 sock_connect=30 一致。
+_DEFAULT_CONNECT_TIMEOUT_S = 30.0
 _SYNC_QUEUE_SIZE = 64
 _STDOUT_CHANNEL = 1
 _STDERR_CHANNEL = 2
@@ -212,7 +214,11 @@ async def _iter_exec_stream_events(
     if timeout is not None:
         request["timeout"] = timeout
 
-    connect_limit = 15.0 if connect_timeout is None else float(connect_timeout)
+    connect_limit = (
+        _DEFAULT_CONNECT_TIMEOUT_S
+        if connect_timeout is None
+        else float(connect_timeout)
+    )
     timeout_config = aiohttp.ClientTimeout(total=None, sock_connect=connect_limit)
     async with aiohttp.ClientSession(timeout=timeout_config) as session:
         try:

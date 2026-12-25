@@ -545,10 +545,11 @@ class AsyncSandboxClient(PyroMindAsyncClient):
         Returns:
             SandboxResponse object
         """
-        if snapshot_tag is not None:
+        tag = str(snapshot_tag).strip() if snapshot_tag is not None else ""
+        if tag:
             response = await self.post(
                 f"/sandboxes/{sandbox_id}/resume",
-                json_data={"snapshot_tag": snapshot_tag},
+                json_data={"snapshot_tag": tag},
             )
         else:
             response = await self.post(f"/sandboxes/{sandbox_id}/resume")

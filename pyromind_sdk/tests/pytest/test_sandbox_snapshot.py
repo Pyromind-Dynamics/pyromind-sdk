@@ -260,3 +260,50 @@ async def test_async_snapshot_payload_resume_and_delete():
     assert await client.delete_snapshot("cp-1") is True
     assert calls[-1][0] == "DELETE"
     assert calls[-1][1] == "/sandboxes/snapshots/cp-1"
+
+
+def test_sync_resume_blank_snapshot_tag_is_not_sent():
+    client = SandboxClient.__new__(SandboxClient)
+    client._rift_detail_cache = {}
+    calls = []
+
+    def fake_post(endpoint, **kwargs):
+        calls.append((endpoint, kwargs))
+        return {
+            "success": True,
+            "data": {
+                "sandbox_id": "sb-1",
+                "sandbox_type": "agent",
+                "status": "Pending",
+            },
+        }
+
+    client.post = fake_post  # type: ignore[method-assign]
+    client.resume("sb-1", snapshot_tag="  ")
+
+    assert calls[0][0] == "/sandboxes/sb-1/resume"
+    assert "json_data" not in calls[0][1]
+
+
+@pytest.mark.asyncio
+async def test_async_resume_blank_snapshot_tag_is_not_sent():
+    client = AsyncSandboxClient.__new__(AsyncSandboxClient)
+    client._rift_detail_cache = {}
+    calls = []
+
+    async def fake_post(endpoint, **kwargs):
+        calls.append((endpoint, kwargs))
+        return {
+            "success": True,
+            "data": {
+                "sandbox_id": "sb-1",
+                "sandbox_type": "agent",
+                "status": "Pending",
+            },
+        }
+
+    client.post = fake_post  # type: ignore[method-assign]
+    await client.resume("sb-1", snapshot_tag="  ")
+
+    assert calls[0][0] == "/sandboxes/sb-1/resume"
+    assert "json_data" not in calls[0][1]

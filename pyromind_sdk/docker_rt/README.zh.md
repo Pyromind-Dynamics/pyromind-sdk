@@ -101,7 +101,7 @@ PyroMind 后端（默认后端）没有 Kubernetes API 端口转发端点，因�
 - 非 agent 容器调用 `docker checkpoint *` 或 `docker start --checkpoint` 会返回 400；agent 容器创建时带 `-p`/`--publish`/`--publish-all` 也返回 400。
 - `docker checkpoint create [--leave-running] CONTAINER NAME` 创建快照：默认（`Exit=true`）创建后停止容器（本地置 `EXITED`）；带 `--leave-running`（`Exit=false`）创建后自动恢复并复检 rift 通道。
 - `docker checkpoint ls CONTAINER` 列出当前用户全部快照（可跨容器恢复，可用 `| grep` 过滤）。
-- `docker start --checkpoint NAME CONTAINER` 从指定快照启动：未启动（CREATED）的容器用快照创建沙箱；已停止（EXITED）的容器从快照恢复；容器已在运行时返回 409。
+- `docker start --checkpoint NAME CONTAINER` 从指定快照启动：未启动（CREATED）的容器用快照创建沙箱；已停止（EXITED）的容器从快照恢复；容器已在运行时返回 409。若 CREATED 容器创建时带了 `-e`/`-v`/`--entrypoint`/Cmd/端口发布，启动返回 400（快照启动以 tag 内模板为准）。
 - `docker checkpoint rm CONTAINER NAME` 删除快照（OSS 快照与卷快照）。
 - 快照相关操作要求 daemon 声明 `Docker-Experimental: true`（`/_ping` 与 `/version` 已开启）。
 

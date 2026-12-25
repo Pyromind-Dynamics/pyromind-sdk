@@ -41,7 +41,6 @@ ENV_LOG_LEVEL = "PYROMIND_LOG_LEVEL"
 DEFAULT_LOG_FORMAT = (
     "%(asctime)s %(levelname)-5s [%(trace_id)s] %(name)s: %(message)s"
 )
-DEFAULT_LOG_LEVEL = "WARNING"
 
 _trace_id: ContextVar[str] = ContextVar("pyromind_trace_id", default="")
 

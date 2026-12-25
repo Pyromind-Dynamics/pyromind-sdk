@@ -58,9 +58,8 @@ ENV_ACCEPT_ENCODING = "PYROMIND_ACCEPT_ENCODING"
 
 ERROR_MESSAGE_MAX_LENGTH = 500
 
-# Default log format and level
+# Default log format（默认日志级别由 client/base.py 的 install_console_logging 统一设置）
 DEFAULT_LOG_FORMAT = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-DEFAULT_LOG_LEVEL = "WARNING"
 
 # Configure logger (always enabled)
 #

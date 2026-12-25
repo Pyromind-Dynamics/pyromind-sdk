@@ -1467,6 +1467,7 @@ class PyromindSDK:
         status = getattr(response, "status", None)
         if status:
             self.sandbox_status = str(status)
+        self.snapshot_tag = tag_name
         return response
 
     async def list_snapshots(self, *, sandbox_id: str | None = None):

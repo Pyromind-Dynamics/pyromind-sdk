@@ -195,9 +195,12 @@ async def test_checkpoint_list_and_delete(aiohttp_client, monkeypatch):
     assert await listed.json() == [{"Name": "cp-1"}, {"Name": "cp-2"}]
     env._client.list_snapshots.assert_awaited_once_with("sb-agent-list")
 
+    record = app["store"].get(cid)
+    record.snapshot_tag = "cp-1"
     deleted = await client.delete(f"/containers/{cid}/checkpoints/cp-1")
     assert deleted.status == 204
     env._client.delete_snapshot.assert_awaited_once_with("cp-1")
+    assert record.snapshot_tag is None
 
     env._client.delete_snapshot.return_value = False
     missing = await client.delete(f"/containers/{cid}/checkpoints/cp-x")
@@ -276,7 +279,6 @@ async def test_start_with_checkpoint_created_and_exited(aiohttp_client, monkeypa
         "/containers/create?name=agent-start",
         json={
             "Image": "ubuntu:22.04",
-            "Cmd": ["sleep", "2h"],
             "Labels": {"sandbox-type": "agent"},
         },
     )
@@ -361,6 +363,88 @@ def test_adapter_create_snapshot_start_and_type_resolution():
     assert adapter.sandbox_id == "sb-new"
 
 
+@pytest.mark.asyncio
+async def test_checkpoint_start_rejects_conflicting_create_options(
+    aiohttp_client, monkeypatch
+):
+    from .. import aio_server as mod
+
+    app = mod.create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    env = _agent_env(pod_name="sb-agent-conflict")
+
+    def fail_start(**kwargs):
+        raise AssertionError("conflicting create options must not start a sandbox")
+
+    monkeypatch.setattr(mod, "start_kube_environment", fail_start)
+    created = await client.post(
+        "/containers/create?name=agent-conflict",
+        json={
+            "Image": "ubuntu:22.04",
+            "Env": ["A=1"],
+            "Cmd": ["sleep", "2h"],
+            "Entrypoint": ["/bin/sh"],
+            "HostConfig": {"Binds": ["/workspace:/data"]},
+            "Labels": {"sandbox-type": "agent"},
+        },
+    )
+    assert created.status == 201, await created.text()
+    cid = (await created.json())["Id"]
+
+    started = await client.post(f"/containers/{cid}/start?checkpoint=cp-1")
+    assert started.status == 400, await started.text()
+    message = (await started.json())["message"]
+    for flag in ("-e/--env", "command", "--entrypoint", "-v/--volume"):
+        assert flag in message
+    assert env._client.create_snapshot.await_count == 0
+
+
+def test_snapshot_start_conflicts_cover_all_options():
+    from ..aio_server import _snapshot_start_conflicts
+
+    record = SimpleNamespace(
+        env={"A": "1"},
+        cmd=["true"],
+        entrypoint=["/bin/sh"],
+        binds=["/a:/b"],
+        mounts=[],
+        port_bindings={"80/tcp": []},
+        exposed_ports={},
+        publish_all_ports=True,
+    )
+    assert _snapshot_start_conflicts(record) == [
+        "-e/--env",
+        "command",
+        "--entrypoint",
+        "-v/--volume",
+        "-p/--publish",
+    ]
+
+
+def test_adapter_create_snapshot_updates_snapshot_tag():
+    from ..backend.pyromind_sdk_env import PyromindSDK
+    from pyromind_sdk.client.models import SandboxResponse, SandboxType
+
+    adapter = PyromindSDK.__new__(PyromindSDK)
+    adapter.sandbox_id = "sb-1"
+    adapter.sandbox_status = "Running"
+    adapter.snapshot_tag = None
+    fake_client = MagicMock()
+    fake_client.create_snapshot = AsyncMock(
+        return_value=SandboxResponse(
+            id="sb-1",
+            name="n",
+            type=SandboxType.AGENT,
+            status="Suspended",
+        )
+    )
+    adapter._client = fake_client
+
+    asyncio.run(adapter.create_snapshot("cp-9", resume_after=False))
+
+    assert adapter.snapshot_tag == "cp-9"
+
+
 def test_adapter_resume_passes_snapshot_tag():
     from ..backend.pyromind_sdk_env import PyromindSDK
     from pyromind_sdk.client.models import SandboxResponse, SandboxType
@@ -411,6 +495,24 @@ def test_parse_checkpoint_exit_defaults_to_keep_running():
 
     assert _parse_checkpoint_exit({}) is False
     assert _parse_checkpoint_exit({"Exit": True}) is True
+
+
+@pytest.mark.asyncio
+async def test_wait_transition_supports_refresh_without_force():
+    from .. import aio_server as mod
+
+    called: list[str] = []
+
+    def refresh_phase():
+        called.append("poll")
+        return "Running"
+
+    record = SimpleNamespace(
+        kube_env=SimpleNamespace(refresh_phase=refresh_phase),
+        ready_timeout=5,
+    )
+    assert await mod._wait_checkpoint_transition(record, resume_after=True) == "running"
+    assert called == ["poll"]
 
 
 @pytest.mark.asyncio

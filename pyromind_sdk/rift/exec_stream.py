@@ -107,12 +107,15 @@ async def async_iter_rift_exec(
     client = RiftWsClient(cfg, credential, sandbox_id)
     try:
         try:
-            session = await client.open_exec(
-                argv,
-                cwd=cwd or "",
-                tty=bool(tty),
-                stdin=False,
-                handshake_timeout=open_timeout,
+            session = await asyncio.wait_for(
+                client.open_exec(
+                    argv,
+                    cwd=cwd or "",
+                    tty=bool(tty),
+                    stdin=False,
+                    handshake_timeout=open_timeout,
+                ),
+                timeout=open_timeout,
             )
         except asyncio.TimeoutError as exc:
             raise RiftExecUnavailable("rift gateway handshake timed out") from exc

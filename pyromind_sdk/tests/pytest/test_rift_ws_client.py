@@ -284,12 +284,9 @@ class _SilentWs:
     async def close(self) -> None:
         self._closed.set()
 
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
+    async def receive(self):
         await self._closed.wait()
-        raise StopAsyncIteration
+        return SimpleNamespace(type=WSMsgType.CLOSED, data=None)
 
 
 def test_exec_session_keepalive_fails_when_pings_go_unanswered() -> None:
@@ -299,6 +296,57 @@ def test_exec_session_keepalive_fails_when_pings_go_unanswered() -> None:
         with pytest.raises(RiftUnavailable, match="keepalive"):
             async for _frame in session.frames():
                 pass
+        assert ws.sent, "keepalive must have sent pings"
+
+    asyncio.run(main())
+
+
+class _PongWs:
+    """回 pong 的假 WS；首次输出后让消费方阻塞一段时间，再继续给 exit。"""
+
+    def __init__(self, messages) -> None:
+        self._queue: asyncio.Queue = asyncio.Queue()
+        for message in messages:
+            self._queue.put_nowait(message)
+        self.sent: list[str] = []
+
+    async def send_str(self, data: str) -> None:
+        self.sent.append(data)
+        if json.loads(data).get("type") == "ping":
+            self._queue.put_nowait(
+                SimpleNamespace(
+                    type=WSMsgType.TEXT, data=json.dumps({"type": "pong"})
+                )
+            )
+
+    async def close(self) -> None:
+        self._queue.put_nowait(
+            SimpleNamespace(type=WSMsgType.CLOSED, data=None)
+        )
+
+    async def receive(self):
+        return await self._queue.get()
+
+
+def test_exec_session_keepalive_does_not_kill_while_consumer_is_paused() -> None:
+    async def main() -> None:
+        ws = _PongWs(
+            [
+                SimpleNamespace(type=WSMsgType.BINARY, data=b"\x01hi"),
+                SimpleNamespace(
+                    type=WSMsgType.TEXT,
+                    data=json.dumps({"type": "exit", "code": 0}),
+                ),
+            ]
+        )
+        session = RiftWsExecSession(ws, keepalive_s=0.02)
+        frames = []
+        async for frame in session.frames():
+            frames.append(frame)
+            if len(frames) == 1:
+                # 超过 2 个 keepalive 周期：pong 还在缓冲里没被拉取
+                await asyncio.sleep(0.1)
+        assert [f.WhichOneof("body") for f in frames] == ["stdout", "exit"]
         assert ws.sent, "keepalive must have sent pings"
 
     asyncio.run(main())

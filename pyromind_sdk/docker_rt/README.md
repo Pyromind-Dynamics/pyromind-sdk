@@ -101,7 +101,7 @@ Also unavailable: UDP publishing, privileged execution, Docker detach-key handli
 - Non-agent containers calling `docker checkpoint *` or `docker start --checkpoint` return 400; agent containers created with `-p` / `--publish` / `--publish-all` return 400.
 - `docker checkpoint create [--leave-running] CONTAINER NAME` creates a snapshot: by default (`Exit=true`) the container is stopped locally (`EXITED`) afterwards; with `--leave-running` (`Exit=false`) it resumes and re-verifies the rift channel.
 - `docker checkpoint ls CONTAINER` lists all snapshots of the current user (recoverable across containers; pipe through `grep` to filter).
-- `docker start --checkpoint NAME CONTAINER` boots from a snapshot: a CREATED container is created with `snapshot_tag`, an EXITED container resumes from it, and a RUNNING container returns 409.
+- `docker start --checkpoint NAME CONTAINER` boots from a snapshot: a CREATED container is created with `snapshot_tag`, an EXITED container resumes from it, and a RUNNING container returns 409. A CREATED container with create-time `-e` / `-v` / `--entrypoint` / Cmd / port publishing returns 400, because snapshot boot uses the template stored in the tag.
 - `docker checkpoint rm CONTAINER NAME` deletes the snapshot (OSS + volume snapshot).
 - Snapshot operations require the daemon to advertise `Docker-Experimental: true` (`/_ping` and `/version` do).
 

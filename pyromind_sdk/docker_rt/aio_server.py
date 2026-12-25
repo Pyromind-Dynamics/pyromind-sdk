@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import ipaddress
 import json
 import logging
@@ -2438,6 +2439,26 @@ async def _rift_health_loop(app: web.Application) -> None:
             retry_at.pop(stale, None)
 
 
+def _snapshot_start_conflicts(record: Any) -> list[str]:
+    """返回快照启动与容器创建配置冲突的选项（与适配层校验同一口径）。"""
+    conflicts: list[str] = []
+    if getattr(record, "env", None):
+        conflicts.append("-e/--env")
+    if list(getattr(record, "cmd", None) or []):
+        conflicts.append("command")
+    if getattr(record, "entrypoint", None):
+        conflicts.append("--entrypoint")
+    if getattr(record, "binds", None) or getattr(record, "mounts", None):
+        conflicts.append("-v/--volume")
+    if (
+        getattr(record, "port_bindings", None)
+        or getattr(record, "exposed_ports", None)
+        or getattr(record, "publish_all_ports", False)
+    ):
+        conflicts.append("-p/--publish")
+    return conflicts
+
+
 async def _start_record(
     request: web.Request,
     store: ContainerStore,
@@ -2584,6 +2605,15 @@ async def _start_record(
             labels=getattr(record, "labels", None) or {},
             container_name=record.name,
         )
+        if effective_checkpoint is not None:
+            conflicts = _snapshot_start_conflicts(record)
+            if conflicts:
+                return _err(
+                    400,
+                    "docker start --checkpoint cannot be combined with "
+                    + ", ".join(conflicts)
+                    + " configured on this container",
+                )
         # 快照启动不注入占位命令：只传用户显式给的 Cmd（空则不传），
         # 否则会被适配层当作与 snapshot_tag 冲突而拒绝。
         start_command = (
@@ -2896,17 +2926,44 @@ async def _wait_checkpoint_transition(
     deadline = loop.time() + max(0.0, float(ready_timeout))
     interval = 1.0
     env = getattr(record, "kube_env", None)
+    refresh = getattr(env, "refresh_phase", None)
+    accepts_force = False
+    if callable(refresh):
+        try:
+            params = inspect.signature(refresh).parameters
+            accepts_force = "force" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_force = False
+    last_poll_error = ""
     while True:
         phase = "Unknown"
-        if env is not None and hasattr(env, "refresh_phase"):
+        if callable(refresh):
             try:
-                phase = await call_environment_method(
-                    env, "refresh_phase", force=True
-                )
-            except TypeError:
-                phase = await call_environment_method(env, "refresh_phase")
-            except Exception:  # noqa: BLE001 - transient poll failure
+                if accepts_force:
+                    phase = await call_environment_method(
+                        env, "refresh_phase", force=True
+                    )
+                else:
+                    phase = await call_environment_method(env, "refresh_phase")
+                last_poll_error = ""
+            except Exception as exc:  # noqa: BLE001 - transient poll failure
                 phase = "Unknown"
+                err_text = f"{type(exc).__name__}: {exc}"
+                if err_text != last_poll_error:
+                    logger.warning(
+                        "checkpoint phase refresh failed id=%s: %s",
+                        str(getattr(record, "id", ""))[:12],
+                        err_text,
+                    )
+                    last_poll_error = err_text
+                else:
+                    logger.debug(
+                        "checkpoint phase refresh still failing id=%s: %s",
+                        str(getattr(record, "id", ""))[:12],
+                        err_text,
+                    )
         phase = str(phase or "Unknown")
         if resume_after:
             if phase == "Running":
@@ -3112,6 +3169,10 @@ async def delete_container_checkpoint(request: web.Request) -> web.Response:
         return _err(500, message)
     if deleted is False:
         return _err(404, f"No such checkpoint: {checkpoint}")
+    async with record.lock:
+        if getattr(record, "snapshot_tag", None) == checkpoint:
+            # 快照已删除：清掉恢复点，否则后续普通 docker start 会拿它去 resume。
+            record.snapshot_tag = None
     return _empty(204)
 
 
