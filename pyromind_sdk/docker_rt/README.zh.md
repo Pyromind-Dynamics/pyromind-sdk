@@ -193,7 +193,7 @@ daemon 的 API **只靠传输层**做访问控制，没有 token、也没有 TLS
 
 ### 构建与推送
 
-> 构建要求运行在 **Jupyter Pod** 内（`HOSTNAME` 符合 Jupyter pod 命名规则：`jupyter` / `jupyterlab`，可带 `-<pod 后缀>`）且 `/workspace` 可写；context 直接拷贝到该目录。**不需要 storage 凭据**：workspace 索引和元数据侧车就是 `/workspace/docker_images` 下的普通文件，`PYROMIND_STORAGE_ACCESS_KEY` / `PYROMIND_STORAGE_SECRET_KEY` 不会被读取。
+> 构建要求运行在 **Jupyter Pod** 内（daemon 的 hostname 符合 Jupyter pod 命名规则：`jupyter` / `jupyterlab`，可带 `-<pod 后缀>`；hostname 取内核值，`HOSTNAME` 环境变量仅在读不到内核值时兜底）且 `/workspace` 可写；context 直接拷贝到该目录。**不需要 storage 凭据**：workspace 索引和元数据侧车就是 `/workspace/docker_images` 下的普通文件，`PYROMIND_STORAGE_ACCESS_KEY` / `PYROMIND_STORAGE_SECRET_KEY` 不会被读取。
 
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |

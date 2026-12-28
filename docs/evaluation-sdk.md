@@ -235,8 +235,8 @@ with PyroMindAPIClient(api_key="你的 API Key", cluster="目标集群") as clie
 
 | 字段 | 说明 |
 |---|---|
-| `extra_params.output_node_id` | 模板节点编号，必须是可执行节点；`PrimitiveNode`、`StartNode`、`PrimitiveGroupNode`、`EndNode` 会被拒绝。直接用 `list_workflow_nodes()` 的 `value`。不指定时按查询返回顺序扫描所有节点，后者覆盖前者；其他 `output_path_mode` 下这个字段不生效。控制台在 auto + 自定义工作流时要求必须选择 |
-| `extra_params._workflow_group_values` | StartNode/PrimitiveGroupNode 的 `primitiveSlots` 覆盖值，键是 `"{节点编号}:{slot.id}"`（无 id 的旧数据用索引兜底），只在建运行那次生效，不改已保存的工作流；连线属性给空值时提交阶段失败 |
+| `extra_params.output_node_id` | 模板节点编号，仅限业务节点。`PrimitiveNode`、`InputNode`、`OutputNode` 不能作为评测结果来源。直接使用 `list_workflow_nodes()` 返回的 `value`。未指定时按查询顺序扫描所有节点，后者覆盖前者。其他 `output_path_mode` 下这个字段不生效。在控制台选择 auto 和自定义工作流时必填。 |
+| `extra_params._workflow_group_values` | `InputNode` 的 `primitiveSlots` 覆盖值，键是 `"{节点编号}:{slot.id}"`（无 id 的旧数据用索引兜底），只在本次运行生效，已保存的工作流保持不变。已连线属性的值为空时提交失败。 |
 
 ### 5.5 结果路径
 

@@ -74,6 +74,35 @@ def test_decode_workflow_event_preserves_nodes_flags_and_unrelated_fields():
     assert event == original
 
 
+@pytest.mark.parametrize(
+    "outputs",
+    [None, "[Omit]", [], [{"name": "result", "value": "模型", "truncated": False}]],
+)
+def test_decode_workflow_outputs_after_node_omission(outputs):
+    data = {
+        "outputs": _gzip_payload(outputs) if isinstance(outputs, list) else outputs,
+        "nodes": [{"node_code": "export", "outputs": "[Omit]"}],
+    }
+    event = {"data": data}
+    original = deepcopy(event)
+    assert decode_workflow_event(event)["data"] == {**data, "outputs": outputs}
+    assert event == original
+
+
+def test_workflow_outputs_validate_shape_and_share_the_decoding_limit():
+    with pytest.raises(ValueError, match=r"data\.outputs: .*JSON array"):
+        decode_workflow_event({"data": {"outputs": _gzip_payload({"key": 1})}})
+
+    outputs = [{"name": "result", "value": "中文", "truncated": False}]
+    packed = _gzip_payload(outputs)
+    event = {"data": {"outputs": packed, "nodes": [{"outputs": packed}]}}
+    size = len(_json_bytes(outputs))
+    with pytest.raises(ValueError, match=r"data\.nodes\[0\]\.outputs: exceeds"):
+        decode_workflow_event(event, max_decoded_bytes=2 * size - 1)
+    decoded = decode_workflow_event(event, max_decoded_bytes=2 * size)
+    assert decoded["data"]["outputs"] == outputs
+
+
 @pytest.mark.parametrize("wire_type", [str, bytes])
 @pytest.mark.parametrize(
     "node_error",

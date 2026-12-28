@@ -51,9 +51,9 @@ def local_workspace_ready() -> bool:
 
     Two conditions, both cheap and both re-checked per build:
 
-    1. the daemon's ``HOSTNAME`` follows the Jupyter Pod naming rule
-       (``jupyter`` / ``jupyterlab`` optionally followed by ``-<pod suffix>``;
-       see :mod:`jupyter_env`);
+    1. the daemon's hostname (kernel value, ``HOSTNAME`` only as fallback)
+       follows the Jupyter Pod naming rule (``jupyter`` / ``jupyterlab``
+       optionally followed by ``-<pod suffix>``; see :mod:`jupyter_env`);
     2. the staging workspace (``DOCKER_RT_BUILD_STAGING_WORKSPACE``, default
        ``/workspace``) exists and is writable.
     """

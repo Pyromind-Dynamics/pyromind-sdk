@@ -12,7 +12,7 @@ from typing import Any, Dict, Mapping, Optional, Tuple, Type, Union
 _DEFAULT_MAX_DECODED_BYTES = 16 * 1024 * 1024
 _GZIP_BASE64 = "gzip+base64"
 _ERROR_TYPES = (list, dict)
-_WORKFLOW_RESULT_FIELDS = {"error": _ERROR_TYPES}
+_WORKFLOW_RESULT_FIELDS = {"error": _ERROR_TYPES, "outputs": (list,)}
 _NODE_RESULT_FIELDS = {"input": (list,), "outputs": (list,), "error": _ERROR_TYPES}
 _JSON_TYPE_NAMES: Dict[Type[Any], str] = {list: "array", dict: "object"}
 
@@ -98,8 +98,8 @@ def decode_workflow_event(
 ) -> Dict[str, Any]:
     """Decode compressed results from an event dictionary or UTF-8 JSON.
 
-    Accepts gzip+base64 results, including error arrays and legacy error
-    objects, and legacy zlib+base64 error messages. The limit applies to the
+    Decodes gzip+base64 workflow outputs, node results, error arrays and
+    legacy error objects, plus zlib+base64 error messages. The limit applies to the
     sum of decompressed JSON bytes across the event.
     Raises ValueError for invalid events or payloads without modifying the input.
     """

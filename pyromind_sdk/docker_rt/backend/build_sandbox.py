@@ -1163,8 +1163,8 @@ async def _build_once(
 
     if not context_staging.local_workspace_ready():
         yield buildkit.error_event(
-            "docker-rt builds require a Jupyter Pod (HOSTNAME matches the "
-            "Jupyter pod naming rule) and a writable "
+            "docker-rt builds require a Jupyter Pod (the daemon's hostname "
+            "matches the Jupyter pod naming rule) and a writable "
             f"{context_staging.staging_workspace()}: the build context is copied "
             "there directly. Storage upload is no longer supported."
         )

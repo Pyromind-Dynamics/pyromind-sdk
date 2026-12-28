@@ -25,6 +25,7 @@ from .models import (
     SandboxRequest,
     SandboxResponse,
     SandboxPage,
+    SandboxSnapshot,
     ListQuery,
     parse_pagination,
     InternalIPResponse,
@@ -187,6 +188,7 @@ class AsyncSandboxClient(PyroMindAsyncClient):
             "port_mappings": sandbox_data.get("port_mappings"),
             "uid": sandbox_data.get("uid"),
             "mount_public_dir": sandbox_data.get("mount_public_dir"),
+            "start_type": sandbox_data.get("start_type"),
             "rift_password": sandbox_data.get("rift_password"),
             "rift_enabled": sandbox_data.get("rift_enabled"),
             "fail_reason": sandbox_data.get("fail_reason")
@@ -405,7 +407,7 @@ class AsyncSandboxClient(PyroMindAsyncClient):
             True if `target_status` is reached within timeout; otherwise False.
         """
         if intermediate_statuses is None:
-            intermediate_statuses = ["creating", "pending", "starting"]
+            intermediate_statuses = ["creating", "pending", "starting", "suspended"]
 
         target_lower = target_status.lower()
         intermediate = {status.lower() for status in intermediate_statuses}
@@ -549,6 +551,38 @@ class AsyncSandboxClient(PyroMindAsyncClient):
             data = self._convert_sandbox_data(data, sandbox_id)
 
         return SandboxResponse(**data)
+
+    async def create_snapshot(self, sandbox_id: str) -> SandboxResponse:
+        """Trigger a snapshot for an agent sandbox (async).
+
+        The server answers immediately with status ``Suspended``; the actual
+        suspend → create tag → resume runs in the background and flips the
+        sandbox back to ``Running`` when done (``Failed`` on error).
+        """
+        response = await self.post(
+            f"/sandboxes/{sandbox_id}/snapshots", retry=False
+        )
+        data = self._extract_data(response)
+        if isinstance(data, dict):
+            data = self._convert_sandbox_data(data, sandbox_id)
+        return SandboxResponse(**data)
+
+    async def list_snapshots(self, sandbox_id: str) -> List[SandboxSnapshot]:
+        """List the snapshot tags of an agent sandbox's atespace (async)."""
+        response = await self.get(f"/sandboxes/{sandbox_id}/snapshots")
+        data = self._extract_data(response) or {}
+        items = data.get("snapshots", []) if isinstance(data, dict) else data
+        return [
+            SandboxSnapshot.from_api(item)
+            for item in (items or [])
+            if isinstance(item, dict)
+        ]
+
+    async def get_snapshot(self, sandbox_id: str, tag_name: str) -> SandboxSnapshot:
+        """Get one snapshot tag of an agent sandbox (async)."""
+        response = await self.get(f"/sandboxes/{sandbox_id}/snapshots/{tag_name}")
+        data = self._extract_data(response) or {}
+        return SandboxSnapshot.from_api(data if isinstance(data, dict) else {})
 
     async def execute_action(self, sandbox_id: str, request: ActionRequest) -> ActionResponse:
         """

@@ -1,9 +1,8 @@
 """
 Xyflow Workflow Format Converter
 
-This module provides a generic, node-agnostic conversion between the Xyflow
-workflow format and workflow_lite format. It doesn't require hardcoded logic for
-specific node types, making it work with any node definitions.
+Convert between Xyflow and workflow_lite. InputNode and OutputNode keep
+their ordered slot declarations alongside the ordinary inputs and outputs.
 
 Xyflow Workflow Format:
   - Nodes with data.nodeType and data.config
@@ -26,6 +25,10 @@ import re
 import uuid
 from typing import Dict, List, Any, Optional, Tuple, Set
 from collections import defaultdict, deque
+from copy import deepcopy
+
+from .node_types import INPUT_NODE_TYPE, OUTPUT_NODE_TYPE, PRIMITIVE_NODE_TYPE
+from .validator import validate_canvas_nodes
 
 
 def _get_node_type(node: Dict) -> str:
@@ -748,6 +751,7 @@ class WorkflowLiteConverter:
                 raise ValueError("Only Xyflow data.config and edges are supported")
 
         # Build mappings
+        validate_canvas_nodes(nodes, edges)
         self.node_mapper.build_from_nodes(nodes)
         input_mappings, output_mappings = self.link_builder.build_socket_mappings(nodes)
 
@@ -811,6 +815,8 @@ class WorkflowLiteConverter:
         # Convert connections to xyflow edges
         edges = self.link_builder.convert_lite_to_edges(lite.get("nodes", {}), self.node_mapper)
 
+        validate_canvas_nodes(nodes, edges)
+
         # Generate workflow ID (UUID format)
         workflow_id = self._generate_workflow_id(original_workflow, lite)
 
@@ -852,7 +858,7 @@ class WorkflowLiteConverter:
         """
         node_type = _get_node_type(node)
         data = node.get("data", {})
-        config = data.get("config", {})
+        config = {} if node_type == OUTPUT_NODE_TYPE else data.get("config", {})
         node_def = data.get("nodeDefinition", {})
 
         lite_inputs = {}
@@ -869,12 +875,29 @@ class WorkflowLiteConverter:
             ni_data = self.type_resolver.node_info[node_type]
             lite_outputs = list(ni_data.get("output_name", []))
 
-        return {
+        result = {
             "type": node_type,
             "inputs": lite_inputs,
             "outputs": lite_outputs,
-            "index": node.get("id", 0)
+            "index": node.get("id", 0),
         }
+        if node_type == INPUT_NODE_TYPE:
+            slots = deepcopy(data.get("primitiveSlots", []))
+            result["primitiveSlots"] = slots
+            result["outputs"] = [
+                slot["id"]
+                for slot in slots
+                if isinstance(slot, dict) and slot.get("id")
+            ]
+        elif node_type == OUTPUT_NODE_TYPE:
+            slots = deepcopy(data.get("endSlots", []))
+            for slot in slots:
+                if "sourceHandle" in slot:
+                    slot["sourceHandle"] = input_connections[slot["id"]]["output_name"]
+            result["endSlots"] = slots
+        if node_type in (INPUT_NODE_TYPE, OUTPUT_NODE_TYPE) and data.get("disabled"):
+            result["disabled"] = True
+        return result
 
     def _convert_node_to_standard(
         self,
@@ -898,7 +921,7 @@ class WorkflowLiteConverter:
         if pos is None:
             pos = {"x": 0, "y": 0}
 
-        node_type = lite_node.get("type", "PrimitiveNode")
+        node_type = lite_node.get("type", PRIMITIVE_NODE_TYPE)
         inputs = lite_node.get("inputs", {})
 
         # Build config dict from inputs
@@ -919,6 +942,13 @@ class WorkflowLiteConverter:
             "nodeType": node_type,
             "config": config
         }
+        if node_type == INPUT_NODE_TYPE:
+            data["primitiveSlots"] = deepcopy(lite_node.get("primitiveSlots", []))
+        elif node_type == OUTPUT_NODE_TYPE:
+            data["endSlots"] = deepcopy(lite_node.get("endSlots", []))
+            data["config"] = {}
+        if node_type in (INPUT_NODE_TYPE, OUTPUT_NODE_TYPE) and lite_node.get("disabled"):
+            data["disabled"] = True
         if node_definition is not None:
             data["nodeDefinition"] = node_definition
 
