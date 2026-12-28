@@ -44,11 +44,6 @@ from pyromind_sdk.client.models import (
 )
 from .archive import validate_tar_file, validate_tar_members
 from pyromind_sdk.common.utils import api_base_url_for_cluster
-from pyromind_sdk.exec_stream import (
-    async_fetch_exec_stream_token,
-    build_exec_stream_websocket_url,
-    iter_exec_stream_async,
-)
 from ...log_redaction import redact_text
 from .portforward import parse_publish_spec
 from ...rift.config import load_rift_config
@@ -873,63 +868,6 @@ class PyromindSDK:
             "exception_info": "",
         }
 
-    async def _exec_via_middleware(
-        self,
-        argv: list[str],
-        *,
-        tty: bool,
-        cwd: str,
-        timeout: int | None,
-    ) -> AsyncIterator[SandboxExecStreamChunk]:
-        """middleware exec-stream 通道（docker-rt 已知 rift 不可达时的回退）。
-
-        直接调用 middleware exec-stream 传输，不经过 SandboxClient.exec_command_stream
-        （后者已只允许 rift）。
-        """
-        exchange_base = getattr(self._client, "exchange_base_url", None)
-        if not isinstance(exchange_base, str) or not exchange_base:
-            exchange_base = self._client.base_url
-
-        async def _exchange() -> tuple[str, str]:
-            token, api_base_url, _ = await async_fetch_exec_stream_token(
-                exchange_base,
-                self.sandbox_id,
-                self._client.api_key,
-                self._client.cluster,
-            )
-            return token, api_base_url
-
-        token, api_base_url = await _exchange()
-        url = build_exec_stream_websocket_url(api_base_url, self.sandbox_id)
-
-        async def _refresh_token() -> str:
-            refreshed, _, _ = await async_fetch_exec_stream_token(
-                exchange_base,
-                self.sandbox_id,
-                self._client.api_key,
-                self._client.cluster,
-            )
-            return refreshed
-
-        async for chunk in iter_exec_stream_async(
-            url=url,
-            token=token,
-            command=argv,
-            cwd=cwd or self.working_dir,
-            timeout=timeout,
-            tty=tty,
-            refresh_token=_refresh_token,
-        ):
-            if getattr(chunk, "type", None) == "exit":
-                yield SandboxExecStreamChunk(
-                    type="exit",
-                    data=getattr(chunk, "data", ""),
-                    returncode=getattr(chunk, "returncode", None),
-                    channel="middleware",
-                )
-            else:
-                yield chunk
-
     async def ping_rift_version(self) -> str | None:
         """Build string reported by the injected rift-client (None when down).
 
@@ -1081,10 +1019,10 @@ class PyromindSDK:
         timeout: int | None = None,
         stdin_close: Any | None = None,
     ) -> AsyncIterator[SandboxExecStreamChunk]:
-        """Stream one exec command；默认 rift，请求发出前失败静默回退 middleware。
+        """Stream one exec command；所有 sandbox 类型都只走 rift。
 
-        失败分类是硬约束：``open_exec`` 返回前失败 = 命令一定没跑，可以安全
-        回退；一旦请求发出，后续断流只报错，绝不回退（避免同一条命令双跑）。
+        rift 未就绪或 ``open_exec`` 返回前失败抛可重试的 ``RiftUnavailable``；
+        一旦请求发出，后续断流只报错，绝不重跑。
         """
         if not self.sandbox_id:
             raise RuntimeError("sandbox is not started")
@@ -1170,16 +1108,18 @@ class PyromindSDK:
                         pass
                 return
 
-        # 静默回退：不往输出里塞提示，只留一行脱敏 WARNING。
+        # exec 只走 rift：所有类型（agent / custom / 老沙箱）都不再回退
+        # middleware exec-stream；未就绪或建连失败直接给可重试的 RIFT_UNAVAILABLE。
+        detail = redact_text(reason or "unknown")
         self.logger.warning(
-            "exec fallback to middleware: sandbox=%s reason=%s",
+            "exec refused middleware fallback: sandbox=%s reason=%s",
             self.sandbox_id,
-            redact_text(reason or "unknown"),
+            detail,
         )
-        async for chunk in self._exec_via_middleware(
-            argv, tty=tty, cwd=workdir, timeout=timeout
-        ):
-            yield chunk
+        raise RiftUnavailable(
+            "sandbox exec requires rift-client; retry shortly "
+            f"({detail})"
+        )
 
     def attach_main(
         self,
@@ -1458,9 +1398,8 @@ class PyromindSDK:
         # let _start_record re-fetch credentials via connect_rift.
         await self._close_rift()
         self.rift_ready = False
-        if snapshot_tag is None:
-            # 从快照创建的实例默认沿用创建时的 tag，避免 docker restart 回落模板 golden。
-            snapshot_tag = getattr(self, "snapshot_tag", None)
+        # 只有调用方显式传入 snapshot_tag（docker start --checkpoint）才按快照恢复；
+        # 普通 resume / restart 一律冷启动，不沿用 self.snapshot_tag。
         if snapshot_tag is not None:
             response = await self._client.resume(
                 self.sandbox_id, snapshot_tag=snapshot_tag

@@ -1,9 +1,7 @@
-"""旧版 docker-rt 兼容：平台终端 WebSocket 客户端（短时 token 首帧鉴权）。
+"""旧版客户端兼容：平台终端 WebSocket 客户端（短时 token 首帧鉴权）。
 
-新链路（rift）不可用、或沙箱是老沙箱（未注入 rift-client）时，docker-rt 的
-``exec -it`` 回退到本模块：向 portal 换 ``ws-terminal`` 短时 token，连所属集群
-middleware 的 ``/sandboxes/{id}/terminal``，首帧发 ``{"type":"auth","token":...}``，
-等 ``auth_ok`` 后开始转发。协议细节见 ``_hijack_pyromind_terminal``。
+docker-rt 的交互式 exec / attach 已只走 rift-gateway，不再调用本模块；
+这里仅保留给需要直连平台 terminal WebSocket 的旧客户端使用。
 """
 
 from __future__ import annotations

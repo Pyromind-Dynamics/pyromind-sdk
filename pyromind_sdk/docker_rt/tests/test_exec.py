@@ -1492,12 +1492,9 @@ async def test_foreground_run_without_a_command_keeps_the_container() -> None:
 
 
 @pytest.mark.asyncio
-async def test_interactive_without_rift_falls_back_to_middleware_terminal(monkeypatch):
-    """rift 不可用时交互式 exec 静默回退 middleware 终端，并留一行 WARNING。
-
-    平台 terminal 是 docker-rt 的交互回退通道：rift 未就绪时仍把会话交给
-    ``_hijack_pyromind_terminal``，不向调用方输出可见提示。
-    """
+@pytest.mark.parametrize("cmd", [["cat"], None])
+async def test_interactive_without_rift_returns_rif_unavailable(cmd):
+    """交互式 exec / attach 只走 rift；rift 未就绪直接报 RIFT_UNAVAILABLE，不回退 middleware。"""
     from .. import aio_server as mod
     from ..backend.pyromind_sdk_env import PyromindSDK
 
@@ -1527,19 +1524,12 @@ async def test_interactive_without_rift_falls_back_to_middleware_terminal(monkey
     kube_env = PyromindSDK.__new__(PyromindSDK)
     kube_env.sandbox_id = "sb-test"
     kube_env.working_dir = "/"
-
-    calls: dict[str, object] = {}
-
-    async def terminal_hijack(*args, **kwargs):
-        calls["handled"] = True
-        return True
-
-    monkeypatch.setattr(mod, "_hijack_pyromind_terminal", terminal_hijack)
+    kube_env._rift_client = None
 
     protocol = _Protocol()
     resp = _Resp()
     session = SimpleNamespace(
-        id="exec-fallback", running=False, exit_code=None, tty_cols=80, tty_rows=24
+        id="exec-no-rift", running=False, exit_code=None, tty_cols=80, tty_rows=24
     )
 
     await asyncio.wait_for(
@@ -1549,18 +1539,17 @@ async def test_interactive_without_rift_falls_back_to_middleware_terminal(monkey
             protocol,
             session,
             kube_env,
-            ["cat"],
-            False,
+            cmd,
+            True,
             stdin=True,
             cwd="",
         ),
         timeout=2,
     )
 
-    assert calls.get("handled") is True, "rift 不可用时应回退 middleware 终端"
-    assert not any(
-        b"RIFT_UNAVAILABLE" in chunk for chunk in resp.written
-    ), "回退对调用方必须静默"
+    body = b"".join(resp.written)
+    assert b"RIFT_UNAVAILABLE" in body
+    assert session.running is False
 
 
 class _RiftTerminalHarness:

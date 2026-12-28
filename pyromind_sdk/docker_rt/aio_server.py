@@ -144,7 +144,7 @@ BUILD_WRITE_TIMEOUT_S = 60.0
 #: How much of a one-shot exec's output is kept for the result log line.
 #:
 #: Only the *non-interactive* command channel is captured (``docker exec CID
-#: CMD``, the terminal fallback, foreground ``docker run``): those have a
+#: CMD``, interactive PTY, foreground ``docker run``): those have a
 #: beginning, an end and an exit code. An interactive PTY has none of that —
 #: it is one continuous byte stream — so it only ever gets "connected" and
 #: "exited" lines (see ``_hijack_rift_terminal``).
@@ -1255,8 +1255,8 @@ def _docker_state(c: Any) -> str:
 def _rift_not_ready(c: Any) -> bool:
     """True when the sandbox exists but cp cannot reach rift-client yet.
 
-    exec 不再用它做门禁：rift 不可达时 exec 回退 middleware；cp 仍只有 rift
-    一条数据通道，保持 409 拒绝。
+    exec 也只走 rift（不再回退 middleware）：rift 未就绪时由 start_exec
+    在流上返回可重试的 RIFT_UNAVAILABLE；cp 在请求入口保持 409 拒绝。
     """
     kube_env = getattr(c, "kube_env", None)
     return (
@@ -2279,6 +2279,9 @@ async def start_container(request: web.Request) -> web.Response:
     record = store.get(cid)
     if record is None:
         return _err(404, f"No such container: {cid}")
+    dir_error = _reject_custom_checkpoint_dir_query(request)
+    if dir_error is not None:
+        return dir_error
     checkpoint = request.rel_url.query.get("checkpoint")
     if checkpoint is not None:
         checkpoint = checkpoint.strip()
@@ -2514,10 +2517,9 @@ async def _start_record(
                 400,
                 "docker start --checkpoint is only supported for agent sandboxes",
             )
+        # 只有显式 docker start --checkpoint <tag> 才从快照恢复；
+        # 普通 docker start 一律冷启动，不读取 record.snapshot_tag。
         effective_checkpoint = checkpoint
-        if effective_checkpoint is None and _is_agent_record(record):
-            # 停机式 checkpoint 记录在 record 上：普通 docker start 也优先从它恢复。
-            effective_checkpoint = getattr(record, "snapshot_tag", None)
         if record.state == ContainerState.RUNNING:
             if checkpoint is not None:
                 return _err(409, f"Container {record.name} is already running")
@@ -2953,16 +2955,57 @@ def _checkpoint_client(record: Any) -> Any:
     return get_sandbox_client()
 
 
+async def _checkpoint_snapshot_exists(
+    record: Any, checkpoint_id: str | None
+) -> bool:
+    """平台快照列表里能否查到该 tag（停机式返回前必须确认）。"""
+    if not checkpoint_id:
+        return True
+    env = getattr(record, "kube_env", None)
+    sandbox_id = (
+        getattr(env, "sandbox_id", None)
+        or getattr(record, "sandbox_id", None)
+        or getattr(record, "pod_name", None)
+        or ""
+    )
+    if not sandbox_id:
+        return False
+    client = _checkpoint_client(record)
+    try:
+        snapshots = await client.list_snapshots(sandbox_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 不可查视为尚未就绪
+        logger.debug(
+            "checkpoint availability poll failed id=%s name=%s: %s",
+            str(getattr(record, "id", ""))[:12],
+            checkpoint_id,
+            format_exception_message(exc),
+        )
+        return False
+    for item in snapshots or []:
+        if isinstance(item, dict):
+            name = item.get("name") or (item.get("metadata") or {}).get("name")
+        else:
+            name = getattr(item, "name", None)
+        if str(name or "").strip() == checkpoint_id:
+            return True
+    return False
+
+
 async def _wait_checkpoint_transition(
     record: Any,
     *,
     resume_after: bool,
+    checkpoint_id: str | None = None,
     timeout: float | None = None,
 ) -> str:
     """Wait until the snapshot transition reaches its final state.
 
-    ``resume_after=True`` → waits for Running (or failed/stopped).
-    ``resume_after=False`` → waits for Stopped (or failed).
+    ``resume_after=True`` → waits for platform Running; Stopped/Failed fails
+    immediately (快照失败后平台落 Stopped，不能空等 600s).
+    ``resume_after=False`` → waits for platform Stopped **且** 快照在列表可查；
+    suspended/paused 是打包中间态，不算完成。
     """
     ready_timeout = timeout
     if ready_timeout is None:
@@ -2984,6 +3027,7 @@ async def _wait_checkpoint_transition(
     last_poll_error = ""
     while True:
         phase = "Unknown"
+        refreshed_ok = False
         if callable(refresh):
             try:
                 if accepts_force:
@@ -2992,6 +3036,7 @@ async def _wait_checkpoint_transition(
                     )
                 else:
                     phase = await call_environment_method(env, "refresh_phase")
+                refreshed_ok = True
                 last_poll_error = ""
             except Exception as exc:  # noqa: BLE001 - transient poll failure
                 phase = "Unknown"
@@ -3010,34 +3055,67 @@ async def _wait_checkpoint_transition(
                         err_text,
                     )
         phase = str(phase or "Unknown")
+        raw_status = ""
+        if refreshed_ok:
+            raw_status = str(
+                getattr(env, "sandbox_status", "") or ""
+            ).strip().lower()
+        fail_reason = str(getattr(env, "fail_reason", "") or "").strip()
         if resume_after:
-            if phase == "Running":
+            # 成功只认 Running；Stopped/Failed 是失败，必须立刻返回，不能等 600s。
+            if raw_status in {"running", "up", "ready"} or (
+                not raw_status and phase == "Running"
+            ):
                 return "running"
-            # 快照会先 suspend 沙箱：Succeeded 是 paused/stopped 中间态，
-            # 属于「还在进行中」，要继续等 resume 完成。
-            if phase in {"Failed", "NotFound"}:
+            if raw_status in {"stopped", "exited"} or phase in {"Failed", "NotFound"}:
+                return "failed"
+            if raw_status in {"failed", "error", "dead", "notfound"}:
                 return "failed"
         else:
-            if phase in {"Succeeded", "Suspended", "NotFound"}:
-                return "stopped"
-            if phase == "Unknown":
-                sandbox_status = str(
-                    getattr(env, "sandbox_status", "") or ""
-                ).strip().lower()
-                if sandbox_status in {
-                    "suspended",
-                    "stopped",
-                    "paused",
-                    "exited",
-                    "succeeded",
-                }:
-                    return "stopped"
-            if phase == "Failed":
+            if raw_status in {"failed", "error", "dead", "notfound"} or phase in {
+                "Failed",
+                "NotFound",
+            }:
                 return "failed"
+            stopped = raw_status in {"stopped", "exited"}
+            if stopped:
+                if fail_reason:
+                    return "failed"
+                if await _checkpoint_snapshot_exists(record, checkpoint_id):
+                    return "stopped"
+                # 平台已 Stopped，但快照列表尚未刷新出来：继续等到超时。
         remaining = deadline - loop.time()
         if remaining <= 0:
             return "timeout"
         await asyncio.sleep(min(interval, remaining))
+
+
+_CHECKPOINT_DIR_UNSUPPORTED = (
+    "docker-rt stores snapshots on the platform OSS; a custom "
+    "CheckpointDir is not supported"
+)
+_CHECKPOINT_DIR_QUERY_KEYS = (
+    "checkpoint-dir",
+    "checkpoint_dir",
+    "CheckpointDir",
+    "dir",
+)
+
+
+def _reject_custom_checkpoint_dir(*values: Any) -> web.Response | None:
+    """带非空目录参数的 checkpoint 请求一律 400：快照只在平台侧。"""
+    for value in values:
+        if value is not None and str(value).strip():
+            return _err(400, _CHECKPOINT_DIR_UNSUPPORTED)
+    return None
+
+
+def _reject_custom_checkpoint_dir_query(request: web.Request) -> web.Response | None:
+    """检查 start / ls / rm 查询串里的目录参数。"""
+    query = request.rel_url.query
+    return _reject_custom_checkpoint_dir(
+        *(query.get(key) for key in _CHECKPOINT_DIR_QUERY_KEYS)
+    )
 
 
 async def create_container_checkpoint(request: web.Request) -> web.Response:
@@ -3058,19 +3136,14 @@ async def create_container_checkpoint(request: web.Request) -> web.Response:
         body = {}
     if not isinstance(body, dict):
         return _err(400, "invalid checkpoint request body")
-    checkpoint_dir = (
-        body.get("CheckpointDir")
-        or body.get("checkpoint-dir")
-        or body.get("checkpoint_dir")
-        or body.get("dir")
-        or ""
+    dir_error = _reject_custom_checkpoint_dir(
+        body.get("CheckpointDir"),
+        body.get("checkpoint-dir"),
+        body.get("checkpoint_dir"),
+        body.get("dir"),
     )
-    if str(checkpoint_dir).strip():
-        return _err(
-            400,
-            "docker-rt stores snapshots on the platform OSS; a custom "
-            "CheckpointDir is not supported",
-        )
+    if dir_error is not None:
+        return dir_error
     checkpoint_id = str(
         body.get("CheckpointID")
         or body.get("CheckpointId")
@@ -3091,6 +3164,10 @@ async def create_container_checkpoint(request: web.Request) -> web.Response:
             return _err(500, "sandbox id is missing for this container")
     # 网络调用与轮询放到锁外：慢快照不能把同容器的 docker stop/start 一起挂住。
     client = _checkpoint_client(record)
+    env = getattr(record, "kube_env", None)
+    if env is not None and hasattr(env, "fail_reason"):
+        # 新一轮快照不能继承上一轮遗留的失败原因。
+        env.fail_reason = ""
     try:
         await client.create_snapshot(
             sandbox_id,
@@ -3108,13 +3185,18 @@ async def create_container_checkpoint(request: web.Request) -> web.Response:
         return _err(500, format_exception_message(exc))
 
     outcome = await _wait_checkpoint_transition(
-        record, resume_after=resume_after
+        record,
+        resume_after=resume_after,
+        checkpoint_id=checkpoint_id,
     )
     if outcome == "failed" or outcome == "timeout":
+        env = getattr(record, "kube_env", None)
+        reason = str(getattr(env, "fail_reason", "") or "").strip()
+        detail = f"{outcome}: {reason}" if reason else outcome
         record.error = (
             f"snapshot {checkpoint_id!r} "
             f"{'did not resume' if resume_after else 'did not stop'} "
-            f"({outcome})"
+            f"({detail})"
         )
         logger.error(
             "checkpoint transition failed id=%s name=%s outcome=%s",
@@ -3149,7 +3231,7 @@ async def create_container_checkpoint(request: web.Request) -> web.Response:
         record.finished_at = time.time()
         record.exit_code = 0
         record.error = None
-        # 记住刚创建的 checkpoint：之后普通 docker start 优先从它恢复。
+        # 记录最近一次成功 checkpoint（普通 docker start 不再自动恢复）。
         record.snapshot_tag = checkpoint_id
         await store.set_state(record, ContainerState.EXITED)
 
@@ -3170,6 +3252,9 @@ async def list_container_checkpoints(request: web.Request) -> web.Response:
             400,
             "docker checkpoint is only supported for agent sandboxes",
         )
+    dir_error = _reject_custom_checkpoint_dir_query(request)
+    if dir_error is not None:
+        return dir_error
     sandbox_id, _ = _sandbox_identity(record)
     if not sandbox_id:
         return _err(500, "sandbox id is missing for this container")
@@ -3206,6 +3291,9 @@ async def delete_container_checkpoint(request: web.Request) -> web.Response:
             400,
             "docker checkpoint is only supported for agent sandboxes",
         )
+    dir_error = _reject_custom_checkpoint_dir_query(request)
+    if dir_error is not None:
+        return dir_error
     checkpoint = str(request.match_info.get("checkpoint") or "").strip()
     if not checkpoint:
         return _err(400, "checkpoint name is required")
@@ -3326,17 +3414,9 @@ async def restart_container(request: web.Request) -> web.Response:
         return _err(404, f"No such container: {cid}")
 
     await _refresh_record_state(record, store)
-    effective_checkpoint = (
-        getattr(record, "snapshot_tag", None)
-        if _is_agent_record(record)
-        else None
-    )
+    # restart 没有 --checkpoint 参数：一律冷启动，不沿用上次快照 tag。
     if record.kube_env is not None and hasattr(record.kube_env, "restart"):
         try:
-            if effective_checkpoint is not None and hasattr(
-                record.kube_env, "snapshot_tag"
-            ):
-                record.kube_env.snapshot_tag = effective_checkpoint
             await call_environment_method(record.kube_env, "restart")
         except Exception as exc:
             return _err(
@@ -3369,9 +3449,7 @@ async def restart_container(request: web.Request) -> web.Response:
         labels=getattr(record, "labels", None) or {},
         container_name=record.name,
     )
-    start_options = _sandbox_start_options(
-        record, snapshot_start=effective_checkpoint is not None
-    )
+    start_options = _sandbox_start_options(record, snapshot_start=False)
     async with record.lock:
         # restart 不是前台 run：没有 attach 在执行 Cmd，PID1 恢复跑用户命令。
         record.foreground_attach = False
@@ -3402,7 +3480,7 @@ async def restart_container(request: web.Request) -> web.Response:
                 gpu=getattr(record, "gpu", None),
                 gpu_card=getattr(record, "gpu_card", None),
                 sandbox_type=_record_sandbox_type(record),
-                snapshot_tag=effective_checkpoint,
+                snapshot_tag=None,
                 **start_options,
             )
         except Exception as exc:
@@ -3417,8 +3495,6 @@ async def restart_container(request: web.Request) -> web.Response:
         record.pod_name = kube_env.pod_name
         if record.sandbox_id:
             set_mapping(record.id, record.sandbox_id)
-        if effective_checkpoint is not None:
-            record.snapshot_tag = effective_checkpoint
         record.started_at = time.time()
         record.error = None
         if getattr(kube_env, "is_terminal", False):
@@ -4912,8 +4988,8 @@ async def create_exec(request: web.Request) -> web.Response:
         if record.state != ContainerState.RUNNING or record.kube_env is None:
             return _err(409, "Container is not running")
 
-    # exec 默认走 rift；rift 不可达时由 start_exec 回退 middleware 终端，
-    # 不在 create 阶段拒绝（否则 CLI 连回退的机会都没有）。
+    # exec 只走 rift：create 阶段只登记命令，rift 不可用时由 start_exec
+    # 在流上返回可重试的 RIFT_UNAVAILABLE。
 
     cmd = body.get("Cmd") or []
     if isinstance(cmd, str):
@@ -5826,46 +5902,20 @@ async def _hijack_session(
             _force_close_hijack(request, resp)
         return resp
 
-    # Interactive ``docker exec`` (-i/-t) 默认走 rift 的 bidi Exec 流（网关里的
-    # 真 PTY）；仅在 rift 尚未就绪或未注入时回退 middleware 终端，并留一行
-    # 脱敏 WARNING —— 对调用方静默，不往会话里写提示。
+    # Interactive docker exec (-i/-t) 只走 rift 的 bidi Exec 流；不再回退
+    # middleware 终端。rift 未就绪时由 _hijack_rift_terminal 在流上返回
+    # 可重试的 RIFT_UNAVAILABLE。
     if isinstance(kube_env, PyromindSDK) and cmd is not None:
-        channel = _pyromind_terminal_channel(kube_env)
-        if channel in {"legacy", "unavailable"}:
-            logger.warning(
-                "interactive exec fallback to middleware terminal: reason=%s id=%s",
-                "legacy_sandbox" if channel == "legacy" else "rift_not_ready",
-                (getattr(session, "id", "") or "")[:12],
-            )
-            # 这个函数返回的是「有没有接管会话」（bool），不是 HTTP 响应：
-            # 直接 return 会把 True 交给 aiohttp，中间件读 .status 就 500
-            # （2026-11-24 实测：老沙箱 exec -it 进去就断、且不报错）。
-            handled = await _hijack_pyromind_terminal(
-                request, resp, protocol, session, kube_env, tty,
-                cmd=cmd, cwd=cwd,
-            )
-            if not handled:
-                session.running = False
-                await _write_exec_error(
-                    resp,
-                    "[RIFT_UNAVAILABLE] cannot open an interactive session for "
-                    f"{kube_env.sandbox_id}: both rift and the platform terminal "
-                    "are unreachable",
-                    tty=tty,
-                )
-                _force_close_hijack(request, resp)
-            return resp
-        if channel == "rift":
-            return await _hijack_rift_terminal(
-                request,
-                resp,
-                protocol,
-                session,
-                kube_env,
-                tty,
-                cmd=cmd,
-                cwd=cwd,
-            )
+        return await _hijack_rift_terminal(
+            request,
+            resp,
+            protocol,
+            session,
+            kube_env,
+            tty,
+            cmd=cmd,
+            cwd=cwd,
+        )
 
     # 前台 run 的收尾（退出码回写 record、`--rm` 清理）**不在这里做**：这一层
         # 拿不到 ``record`` / ``store`` / ``networks`` —— 它们属于 attach 那条路径
@@ -5929,27 +5979,15 @@ async def _hijack_session(
             session.exit_code = 0
             _force_close_hijack(request, resp)
             return resp
-        # Attach has no command channel to fall back to: the terminal is the
-        # only way in, so a failure is reported on the stream itself.
-        attach_channel = _pyromind_terminal_channel(kube_env)
-        if attach_channel in {"legacy", "unavailable"}:
-            logger.warning(
-                "attach fallback to middleware terminal: reason=%s id=%s",
-                "legacy_sandbox" if attach_channel == "legacy" else "rift_not_ready",
-                (getattr(session, "id", "") or "")[:12],
-            )
-            return await _hijack_pyromind_terminal(
-                request, resp, protocol, session, kube_env, tty,
-            )
-        if attach_channel == "rift":
-            return await _hijack_rift_terminal(
-                request,
-                resp,
-                protocol,
-                session,
-                kube_env,
-                tty,
-            )
+        # Attach/interactive 同样只走 rift，不再回退 middleware 终端。
+        return await _hijack_rift_terminal(
+            request,
+            resp,
+            protocol,
+            session,
+            kube_env,
+            tty,
+        )
 
     try:
         if cmd is None:
@@ -6171,7 +6209,7 @@ def _ws_close_note(ws: Any, msg: Any) -> str:
       （1001 走了、1011 keepalive ping 超时）。
 
     ⚠️ **最该找的那一行**：本文件连平台用的是 aiohttp 客户端
-    （``client.ws_connect(url, heartbeat=30)``，见 :func:`_hijack_pyromind_terminal`；
+    （``client.ws_connect(url, heartbeat=30)``，见 :func:`_hijack_rift_terminal`；
     ``pyromind_sdk/terminal.py`` / ``exec_stream.py`` 也是 30），它的客户端心跳是
     **ping 每 30s、等 PONG 只等 ``heartbeat/2 = 15s``**；等不到就
     ``_handle_ping_pong_exception`` → ``_close_code = ABNORMAL_CLOSURE(1006)``，
@@ -6239,572 +6277,6 @@ def _terminal_close_notice(
         # uvicorn 收到 SIGTERM 时对每条已握手 WS 发的 code = Service Restart。
         return "\r\ndocker-rt: session closed because k8s_middleware restarted\r\n"
     return ""
-
-def _pyromind_terminal_channel(kube_env: Any) -> str:
-    """交互 exec 的通道选择：``legacy`` / ``rift`` / ``unavailable``。
-
-    * ``legacy``：老沙箱（未注入 rift-client），走 middleware 终端 WS；
-    * ``rift``：平台注入的 rift-client 就绪，走网关 Exec PTY；
-    * ``unavailable``：新沙箱但 rift 未就绪 —— exec 回退 middleware 终端，
-      并打一行 WARNING（对调用方静默）。
-
-    调用点都用 ``isinstance(kube_env, PyromindSDK)`` 守卫；非 PyromindSDK
-    适配器走下面的 attach 路径，到不了这里。
-    """
-    if getattr(kube_env, "rift_enabled", True) is False:
-        return "legacy"
-    if getattr(kube_env, "rift_ready", False):
-        return "rift"
-    return "unavailable"
-
-
-def _pyromind_terminal_exchange() -> tuple[str, str, str]:
-    """Return ``(portal_base, cluster, api_key)`` for the terminal exchange.
-
-    The key is kept out of the URL and is only sent to the portal; the token
-    minted there goes in the WebSocket's first auth frame.
-    """
-    from pyromind_sdk.client.base import (
-        ENV_API_KEY,
-        ENV_BASE_URL,
-        ENV_CLUSTER,
-    )
-    from pyromind_sdk.common.utils import api_base_url_for_cluster
-
-    api_key = (os.getenv(ENV_API_KEY) or "").strip()
-    cluster = (os.getenv(ENV_CLUSTER) or "").strip()
-    if not cluster:
-        raise RuntimeError(
-            "PYROMIND_CLUSTER is not set; docker-rt must select a cluster "
-            "from the portal's available clusters before opening a terminal."
-        )
-    base = api_base_url_for_cluster(cluster, os.getenv(ENV_BASE_URL))
-    return base.rstrip("/"), cluster, api_key
-
-async def _hijack_pyromind_terminal(
-    request: web.Request,
-    resp: web.StreamResponse,
-    protocol: Any,
-    session: Any,
-    kube_env: PyromindSDK,
-    tty: bool,
-    *,
-    cmd: list[str] | None = None,
-    cwd: str = "",
-    marker: str = "",
-    ack_path: str = "",
-) -> bool:
-    """Bridge a Docker TCP upgrade to the platform terminal WebSocket (a PTY).
-
-    Returns ``True`` once the session has been attempted. ``False`` means the
-    terminal could not be reached *and nothing was written to the hijacked
-    stream*, so the caller may still fall back to the exec-stream channel.
-    """
-    import aiohttp
-
-    cols = int(getattr(session, "tty_cols", 0) or 0) or 80
-    rows = int(getattr(session, "tty_rows", 0) or 0) or 24
-    exchange_base, cluster, api_key = _pyromind_terminal_exchange()
-    session.running = True
-    logger.info(
-        "pyromind terminal hijack start id=%s sandbox=%s %dx%d cmd=%s",
-        getattr(session, "id", "")[:12],
-        kube_env.sandbox_id,
-        cols,
-        rows,
-        redact(cmd) if cmd else "(login shell)",
-    )
-    # 收尾摘要用的观测点（2026-10-16 补日志）：
-    #   * ``stop``  —— 这条会话**为什么结束**（=`_ws_close_note` 的一句话）；
-    #   * ``stats`` —— 两个方向各搬了多少字节 / 多少帧。
-    # 放在 ``try`` **外面**，这样最外层 ``finally`` 也能读到它们并打一行摘要 ——
-    # 用户要的是"谁先断"，而这件事只能靠"结束原因 + 收尾时客户端连接状态"一起看。
-    started_at = time.monotonic()
-    stop: list[str] = [""]
-    #: 关帧的结构化信息（``_ws_close_note`` 是给别人看的字符串，这里留原始值给
-    #: "该不该给用户打一行说明"的判断用）。
-    stop_info: dict[str, Any] = {"close_code": None, "close_reason": ""}
-    #: ``last_traffic`` 用来判断"是不是闲了很久才被平台关的"（见
-    #: :func:`_terminal_close_notice`）。
-    stats = {
-        "pty_to_cli": 0,
-        "cli_to_pty": 0,
-        "frames_out": 0,
-        "last_traffic": started_at,
-    }
-    try:
-        async with aiohttp.ClientSession() as client:
-            from pyromind_sdk.terminal import (
-                TerminalAuthExpired,
-                TerminalError,
-                async_fetch_terminal_token,
-                build_terminal_websocket_url,
-            )
-
-            async def _open_terminal():
-                """换票 + 连接 + 鉴权握手上报，返回已 ``auth_ok`` 的 ws。
-
-                等 ``auth_ok`` 再返回，这样 token 过期/被拒能在开始泵数据之前
-                识别出来并重试一次，而不是让用户看到一次莫名的断开。
-                """
-                token, api_base_url = await async_fetch_terminal_token(
-                    exchange_base,
-                    kube_env.sandbox_id or "",
-                    api_key,
-                    cluster,
-                )
-                url = build_terminal_websocket_url(
-                    api_base_url,
-                    kube_env.sandbox_id or "",
-                    cols=cols,
-                    rows=rows,
-                    command=list(cmd) if cmd else None,
-                    cwd=cwd or None,
-                )
-                try:
-                    ws_local = await client.ws_connect(
-                        url,
-                        heartbeat=30,
-                        headers={TRACE_ID_HEADER: ensure_trace_id()},
-                    )
-                except aiohttp.WSServerHandshakeError as exc:
-                    if exc.status == 401:
-                        raise TerminalAuthExpired(
-                            "terminal handshake rejected (HTTP 401)"
-                        ) from exc
-                    raise
-                # Short-lived token in the first frame; nothing secret in the
-                # handshake URL or headers.
-                await ws_local.send_str(
-                    json.dumps({"type": "auth", "token": token})
-                )
-                try:
-                    first = await asyncio.wait_for(
-                        ws_local.receive(),
-                        timeout=_TERMINAL_AUTH_TIMEOUT_S,
-                    )
-                except asyncio.TimeoutError as exc:
-                    await ws_local.close()
-                    raise TerminalError(
-                        "terminal auth handshake timed out"
-                    ) from exc
-
-                if first.type == aiohttp.WSMsgType.TEXT:
-                    try:
-                        obj = json.loads(first.data)
-                    except (json.JSONDecodeError, TypeError):
-                        obj = {}
-                    if isinstance(obj, dict) and obj.get("type") == "auth_ok":
-                        return ws_local
-                    await ws_local.close()
-                    raise TerminalError(
-                        f"terminal auth handshake returned {first.data!r}"
-                    )
-                if first.type in (
-                    aiohttp.WSMsgType.CLOSE,
-                    aiohttp.WSMsgType.CLOSED,
-                    aiohttp.WSMsgType.ERROR,
-                ):
-                    close_code = ws_local.close_code or (
-                        first.data if first.type == aiohttp.WSMsgType.CLOSE else None
-                    )
-                    await ws_local.close()
-                    if close_code == 4001:
-                        raise TerminalAuthExpired(
-                            "terminal auth token rejected (close code 4001)"
-                        )
-                    raise TerminalError(
-                        f"terminal closed during auth (code={close_code})"
-                    )
-                await ws_local.close()
-                raise TerminalError(
-                    "terminal auth handshake returned an unexpected frame"
-                )
-
-            try:
-                try:
-                    ws = await _open_terminal()
-                except TerminalAuthExpired:
-                    # 60s WS token 在慢链路上可能已过期；只重换一次。
-                    logger.warning(
-                        "terminal auth token rejected, retrying once id=%s",
-                        getattr(session, "id", "")[:12],
-                    )
-                    ws = await _open_terminal()
-                logger.info(
-                    "terminal connected id=%s", getattr(session, "id", "")[:12]
-                )
-            except (
-                aiohttp.ClientError,
-                OSError,
-                TokenError,
-                TerminalError,
-            ) as exc:
-                session.running = False
-                if cmd is not None:
-                    # Interactive exec: the caller can still use the command
-                    # channel, so leave the stream untouched.
-                    logger.warning(
-                        "terminal connection failed for id=%s (%s: %s)",
-                        getattr(session, "id", "")[:12],
-                        type(exc).__name__,
-                        exc,
-                    )
-                    return False
-                # Attach: there is no alternative transport. Say so on the
-                # stream instead of leaving an empty terminal behind.
-                await _write_exec_error(
-                    resp,
-                    f"docker-rt: cannot open an interactive session for "
-                    f"{kube_env.sandbox_id}: {redact_text(str(exc))}",
-                    tty=tty,
-                )
-                return True
-
-            session_over = asyncio.Event()
-
-            async def push_resize(width: int, height: int) -> None:
-                await ws.send_str(
-                    json.dumps(
-                        {"type": "resize", "cols": width, "rows": height}
-                    )
-                )
-
-            # ``docker exec -t`` sends its geometry *before* start, but a user
-            # dragging the window afterwards lands here through
-            # ``POST /exec/{id}/resize``.
-            session.resize_hook = push_resize
-
-            async def pump_out() -> None:
-                # 结束标记的滚动缓冲（PTY 是合并流，没有 stderr 通道可分辨）：
-                # 标记可能被拆在两次读取里，所以尾巴要留一截不急着发。
-                #
-                # ⚠️ 这一截必须由 :func:`_marker_holdback` 算（只留"真的可能是标记
-                # 前缀"的字节）。原来无条件留 ``len(marker)+1`` = 47 字节，于是
-                # 交互式 shell 的提示符 ``# ``（2 字节）**一个字节都发不出去** ——
-                # 用户 ``docker exec -it c sh`` 看到的是**全黑屏**，像卡在建连；
-                # 之后每个字符的回显都落后 47 字节，用户猛敲 Enter/Ctrl-C 只会
-                # 看到一串迟到的 ``#`` 涌出来（2026-10-15 用户实测症状）。
-                marker_bytes = marker.encode() if marker else b""
-                filter_buf = bytearray()
-                ack_fired = False
-
-                def _strip_marker(raw: bytes) -> bytes:
-                    """把结束标记摘掉；看到标记立刻落回执（生产者随后才退出）。"""
-                    nonlocal ack_fired
-                    if not marker_bytes:
-                        return raw
-                    filter_buf.extend(raw)
-                    idx = bytes(filter_buf).find(marker_bytes)
-                    if idx >= 0:
-                        if not ack_fired:
-                            ack_fired = True
-                            if ack_path:
-                                asyncio.create_task(kube_env.write_ack(ack_path))
-                        payload = bytes(filter_buf[:idx])
-                        del filter_buf[: idx + len(marker_bytes)]
-                        payload += bytes(filter_buf).lstrip(b"\r\n")
-                        filter_buf.clear()
-                        return payload
-                    hold = _marker_holdback(filter_buf, marker_bytes)
-                    if len(filter_buf) <= hold:
-                        return b""
-                    payload = bytes(filter_buf[: len(filter_buf) - hold])
-                    del filter_buf[: len(filter_buf) - hold]
-                    return payload
-
-                # ⚠️ 显式 ``receive()``，**不要** ``async for``：aiohttp 的
-                # ``__anext__`` 在 CLOSE/CLOSING/CLOSED 上直接 StopAsyncIteration，
-                # 循环体看不到它们 ⇒ 关帧会被静默吞掉（见 :func:`_ws_close_note`）。
-                # 这里每个出口都往 ``stop`` 里写一句"为什么结束"，收尾日志才有的看。
-                while True:
-                    try:
-                        msg = await ws.receive()
-                    except Exception as exc:  # noqa: BLE001 — 记录类型就够了
-                        stop[0] = f"receive-raised {type(exc).__name__}: {exc}"
-                        session_over.set()
-                        break
-                    if session_over.is_set():
-                        # 别的任务先结束了（stdin 侧出错 / 客户端断开被发现）。
-                        stop[0] = stop[0] or "stopped-by-peer-task"
-                        break
-                    if msg.type in _WS_END_TYPES:
-                        stop_info["close_code"] = getattr(ws, "close_code", None)
-                        stop_info["close_reason"] = (
-                            getattr(ws, "close_reason", None) or ""
-                        )
-                        stop[0] = _ws_close_note(ws, msg)
-                        session_over.set()
-                        break
-                    if msg.type == aiohttp.WSMsgType.BINARY:
-                        try:
-                            # 有没有 -t 决定客户端怎么解析：帧头的有无必须跟着它走
-                            # （见 _pty_output_for_client）。
-                            payload = _strip_marker(msg.data)
-                            if not payload:
-                                continue
-                            stats["pty_to_cli"] += len(payload)
-                            stats["last_traffic"] = time.monotonic()
-                            stats["frames_out"] += 1
-                            await resp.write(
-                                _pty_output_for_client(payload, tty=tty)
-                            )
-                            await resp.drain()
-                        except (
-                            ConnectionResetError,
-                            RuntimeError,
-                            ConnectionError,
-                        ) as exc:
-                            # 写不进去 = **docker CLI 那边先没了**（终端被关、
-                            # 进程被杀、本机网络断）。原来这里是静默 break，
-                            # 于是"CLI 先断"和"平台先断"在日志里分不出来。
-                            stop[0] = (
-                                f"docker-client-write-failed "
-                                f"{type(exc).__name__}: {exc}"
-                            )
-                            session_over.set()
-                            break
-                    elif msg.type == aiohttp.WSMsgType.TEXT:
-                        try:
-                            obj = json.loads(msg.data)
-                            # Control frames (keep-alive pong / handshake auth_ok)
-                            # must never be rendered into the user's terminal.
-                            if isinstance(obj, dict) and obj.get("type") in (
-                                "pong",
-                                "auth_ok",
-                            ):
-                                continue
-                        except (json.JSONDecodeError, TypeError):
-                            pass
-                        try:
-                            payload = msg.data.encode("utf-8", errors="replace")
-                            stats["pty_to_cli"] += len(payload)
-                            stats["last_traffic"] = time.monotonic()
-                            stats["frames_out"] += 1
-                            await resp.write(
-                                payload
-                                if tty
-                                else _pty_output_for_client(payload, tty=False)
-                            )
-                            await resp.drain()
-                        except (
-                            ConnectionResetError,
-                            RuntimeError,
-                            ConnectionError,
-                        ) as exc:
-                            stop[0] = (
-                                f"docker-client-write-failed "
-                                f"{type(exc).__name__}: {exc}"
-                            )
-                            session_over.set()
-                            break
-
-                # 流结束了：把为"标记可能被拆帧"而暂存的尾巴**刷出去**。
-                # 不刷的话最后 ≤len(marker)+1 字节会被永远压在缓冲里丢掉 —— 短输出
-                # （比如 `echo hi`）会整体消失（2026-10-14 本地复现暴露的就是这个）。
-                if marker_bytes and filter_buf:
-                    pending = bytes(filter_buf)
-                    filter_buf.clear()
-                    if pending:
-                        if not ack_fired:
-                            logger.warning(
-                                "pyromind terminal stream ended without the end marker; "
-                                "output may be truncated id=%s (flushing %d buffered bytes)",
-                                getattr(session, "id", "")[:12],
-                                len(pending),
-                            )
-                        try:
-                            await resp.write(
-                                _pty_output_for_client(pending, tty=tty)
-                            )
-                            await resp.drain()
-                        except (
-                            ConnectionResetError,
-                            RuntimeError,
-                            ConnectionError,
-                        ):
-                            session_over.set()
-
-            async def pump_in() -> None:
-                """客户端 stdin → PTY。
-
-                ⚠️ stdin **只**能从 ``protocol._message_tail`` 取（见
-                :func:`_take_client_stdin`）。旧实现在没有 tail 时读
-                ``request.content.readany()`` 并把它的 ``b""`` 当"客户端 stdin 关了"
-                —— 而 upgrade 之后 payload 早已 EOF，``readany()`` 每次都立刻返回
-                ``b""``（2026-10-15 本地实测）：于是**每条 ``docker exec -it`` 一进
-                shell 就给 PTY 发 Ctrl-D**，提示符刚打出来进程就没了 —— 用户报的
-                "进去就退/根本敲不了字"就是这个（keystrokes 全部堆在
-                ``_message_tail``，一个字节都没被搬走）。
-
-                **stdin 半关闭（EOF）≠ 会话结束** —— Docker 的 ``-i`` 语义是
-                「stdin 关了，命令继续跑到自然结束」。真的半关闭由
-                :func:`_keep_transport_after_client_eof` 记成事件；PTY 传不了真 EOF，
-                用 **Ctrl-D（0x04）** 近似（交互 shell 的行规程里它就是 EOF；对一次性
-                命令是多余的无害字节），之后**继续泵输出**，直到 terminal WS 关闭。
-                客户端真正断开由 ``pump_out`` 的 write 失败兜底。
-                """
-                eof_sent = False
-                try:
-                    while not session_over.is_set():
-                        data = _take_client_stdin(protocol)
-                        if data:
-                            stats["cli_to_pty"] += len(data)
-                            stats["last_traffic"] = time.monotonic()
-                            await ws.send_bytes(data)
-                            continue
-                        if not eof_sent and _client_stdin_eof(protocol):
-                            eof_sent = True
-                            try:
-                                await ws.send_bytes(b"\x04")
-                                logger.debug(
-                                    "pyromind terminal stdin EOF -> EOT, draining "
-                                    "output until the command ends"
-                                )
-                            except Exception:
-                                pass
-                            continue
-                        await asyncio.sleep(0.02)
-                except Exception as exc:
-                    logger.debug("pyromind terminal stdin end: %s", exc)
-                    session_over.set()
-
-            async def send_pings() -> None:
-                """每 60 秒发一个应用层 ``{"type":"ping"}``（不是 WS 协议层 PING）。
-
-                ⚠️ 失败**必须记一笔**（2026-10-16 补日志）：原来是
-                ``except Exception: pass``，把"这条 WS 已经写不进去了"整个吞掉，
-                而且它**从不** ``session_over.set()`` —— keepalive 因此完全失去
-                "探活"作用，连接死了只能等内核 TCP 重传超时（Linux 默认
-                ``tcp_retries2=15`` ≈ 924s ≈ 15.4 分钟）才发现。2026-10-15 那次
-                "中间件 19:41:12 判定客户端 WS 已断、docker-rt 19:57:53 才收场"
-                正好就是这个量级。只记**第一次**，避免每分钟刷屏。
-                """
-                logged = False
-                while not session_over.is_set():
-                    try:
-                        await asyncio.sleep(60)
-                        if session_over.is_set():
-                            break
-                        await ws.send_str(json.dumps({"type": "ping"}))
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:  # noqa: BLE001
-                        if not logged:
-                            logged = True
-                            logger.warning(
-                                "pyromind terminal keepalive ping failed id=%s "
-                                "(%s: %s); the platform WS is already gone",
-                                getattr(session, "id", "")[:12],
-                                type(exc).__name__,
-                                exc,
-                            )
-
-            out_task = asyncio.create_task(pump_out())
-            in_task = asyncio.create_task(pump_in())
-            ping_task = asyncio.create_task(send_pings())
-            try:
-                # **只等 pump_out**：会话的终点是"命令输出结束"（terminal WS 关闭）。
-                # 之前是 FIRST_COMPLETED —— stdin 一 EOF（``</dev/null``、或 harness
-                # 提前关 stdin）pump_in 就返回，等待立刻结束，pump_out 连同还没来得及
-                # 传的输出一起被取消 ⇒ ``docker exec -i`` 输出为空。
-                # 客户端真断开时 pump_out 的 write 会失败并 set session_over ✓。
-                await asyncio.wait((out_task,))
-                # asyncio.wait 不消费任务异常：pump_out 挂掉时这里以前完全静默，
-                # 摘要只剩 reason=unknown、pty->cli=0B，看起来像"平台没回数据"。
-                out_error = out_task.exception()
-                if out_error is not None:
-                    stop[0] = stop[0] or (
-                        f"pump-out-failed {type(out_error).__name__}: {out_error}"
-                    )
-                    logger.error(
-                        "pyromind terminal pump_out failed id=%s",
-                        getattr(session, "id", "")[:12],
-                        exc_info=out_error,
-                    )
-            finally:
-                session_over.set()
-                for task in (out_task, in_task, ping_task):
-                    task.cancel()
-                await asyncio.gather(
-                    out_task,
-                    in_task,
-                    ping_task,
-                    return_exceptions=True,
-                )
-                try:
-                    await ws.close()
-                except Exception:
-                    pass
-    except Exception:
-        # The 101 is already on the wire, so there is no status code left to
-        # report with — and re-raising would tear the server down. Report and
-        # close; never ask the caller to fall back here, the command may
-        # already have run.
-        logger.exception("pyromind terminal hijack failed")
-    finally:
-        session.running = False
-        session.resize_hook = None
-        if session.exit_code is None:
-            # The terminal API has no exit status to relay (the PTY is closed
-            # when the shell ends), so report success rather than a bogus
-            # failure code — ``docker exec -it`` then exits 0, like a shell
-            # that the user quit with ``exit``/Ctrl-D.
-            session.exit_code = 0
-        # 会话结束原因；前台 run 是否停沙箱由 attach 入口时的容器状态判定
-        # （见 ``_is_foreground_run``），这里只做记录。
-        session.stop_reason = stop[0] or "unknown"
-        # 给 **tty** 会话留一句人话（见 :func:`_terminal_close_notice`）。平台侧
-        # 主动关门（空闲看门狗 / pod 重启）时客户端看到的是**干净的 EOF**，屏幕上
-        # 一个字都没有 —— 用户只会觉得"莫名其妙自己断了"。必须在
-        # ``_force_close_hijack`` **之前**写，之后就写不出去了。
-        # 非 tty 会话不写：那边 stdout 是要被管道消费的，掺字会污染数据。
-        if getattr(session, "tty", False):
-            notice = _terminal_close_notice(
-                close_code=stop_info.get("close_code"),
-                close_reason=str(stop_info.get("close_reason") or ""),
-                last_traffic=stats["last_traffic"],
-                now=time.monotonic(),
-            )
-            if notice:
-                try:
-                    await resp.write(notice.encode("utf-8"))
-                    await resp.drain()
-                    logger.info(
-                        "pyromind terminal hijack notice id=%s text=%r",
-                        getattr(session, "id", "")[:12],
-                        notice.strip(),
-                    )
-                except Exception as exc:  # noqa: BLE001 — 客户端可能已经走了
-                    logger.debug("terminal close notice not delivered: %s", exc)
-        # ⚠️ ``client-conn`` **必须在这里取样**，不能放到下面 ``_force_close_hijack``
-        # 之后：`_force_close_hijack` 会 ``protocol.force_close()`` + ``transport.close()``，
-        # 采样点一挪，这个字段就恒为 "closing"/"gone"，**永远失去判别能力** ——
-        # 2026-10-16 首版就踩了（线上两条摘要都印 gone，等于没记）。
-        client_link = _client_link_state(protocol)
-        _force_close_hijack(request, resp)
-        # ⭐ 一行说清"这次会话怎么结束的"（2026-10-16 补）。
-        # ``reason`` 与 ``client-conn`` 必须**一起**看，才分得出"谁先断"：
-        #   reason=transport-closed-without-close-frame + client-conn=open
-        #       ⇒ 平台那条 WS 先没的（网络/中间设备），CLI 侧毫发无损；
-        #   reason=docker-client-write-failed + client-conn=gone
-        #       ⇒ docker CLI 先没的（终端关了/进程被杀/本机网络断）。
-        #   reason=peer-close-frame (code=1012) ⇒ **中间件在重启**（见 _ws_close_note）。
-        # 那条 16 分钟悬案就是缺了这一行：只有事后的 ``No such exec``，无因可查。
-        logger.info(
-            "pyromind terminal hijack summary id=%s reason=%s "
-            "elapsed=%.1fs pty->cli=%dB cli->pty=%dB frames=%d client-conn=%s",
-            getattr(session, "id", "")[:12],
-            stop[0] or "unknown",
-            time.monotonic() - started_at,
-            stats["pty_to_cli"],
-            stats["cli_to_pty"],
-            stats["frames_out"],
-            client_link,
-        )
-    logger.info("pyromind terminal hijack end id=%s", getattr(session, "id", "")[:12])
-    return True
-
 
 async def _hijack_rift_terminal(
     request: web.Request,

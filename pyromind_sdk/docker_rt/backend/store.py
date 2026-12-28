@@ -116,7 +116,7 @@ class ContainerRecord:
     gpu_card: str | None = None
     # 容器 label `sandbox-type` 解析结果（custom / agent）
     sandbox_type: str | None = None
-    # 最近一次 checkpoint 的 tag；普通 docker start 优先从它恢复，避免回落模板 golden。
+    # 最近一次成功 checkpoint 的 tag（仅记录/清理；普通 start 不自动恢复）。
     snapshot_tag: str | None = None
     # Runtime (set after start)
     kube_env: Any = None

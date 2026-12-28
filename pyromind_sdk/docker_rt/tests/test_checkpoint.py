@@ -83,7 +83,8 @@ async def test_checkpoint_create_exit_true_stops_container(
 
     async def resume_after_stop(sandbox_id, **kwargs):
         env._phase = "Succeeded"
-        return SimpleNamespace(status="Stopped")
+        env.sandbox_status = "Stopped"
+        return SimpleNamespace(status="Suspended")
 
     env._client.create_snapshot.side_effect = resume_after_stop
     cid = await _create_and_start_agent(client, monkeypatch, name="agent-cp1", env=env)
@@ -177,6 +178,37 @@ async def test_checkpoint_rejects_non_agent_and_invalid_inputs(
     assert (
         await client.post(f"/containers/{agent_cid}/start?checkpoint=cp")
     ).status == 409
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_dir_query_rejected_on_start_list_delete(
+    aiohttp_client, monkeypatch
+):
+    """start/ls/rm 带目录参数一律 400，且不得作用到平台快照。"""
+    from .. import aio_server as mod
+
+    app = mod.create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    env = _agent_env(pod_name="sb-agent-dir")
+    cid = await _create_and_start_agent(
+        client, monkeypatch, name="agent-dir", env=env
+    )
+
+    for method, path in (
+        ("post", f"/containers/{cid}/start?checkpoint=cp-1&checkpoint-dir=%2Ftmp%2Fckpt"),
+        ("post", f"/containers/{cid}/start?checkpoint=cp-1&dir=%2Ftmp%2Fckpt"),
+        ("get", f"/containers/{cid}/checkpoints?dir=%2Ftmp%2Fckpt"),
+        ("get", f"/containers/{cid}/checkpoints?checkpoint-dir=%2Ftmp%2Fckpt"),
+        ("delete", f"/containers/{cid}/checkpoints/cp-1?dir=%2Ftmp%2Fckpt"),
+        ("delete", f"/containers/{cid}/checkpoints/cp-1?checkpoint-dir=%2Ftmp%2Fckpt"),
+    ):
+        resp = await getattr(client, method)(path)
+        assert resp.status == 400, f"{method} {path}: {await resp.text()}"
+        assert "CheckpointDir" in (await resp.json())["message"]
+
+    env._client.create_snapshot.assert_not_awaited()
+    env._client.list_snapshots.assert_not_awaited()
+    env._client.delete_snapshot.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -518,7 +550,7 @@ async def test_wait_transition_supports_refresh_without_force():
 
 
 @pytest.mark.asyncio
-async def test_exit_checkpoint_is_remembered_for_plain_start(
+async def test_exit_checkpoint_is_not_auto_restored_by_plain_start(
     aiohttp_client, monkeypatch
 ):
     from .. import aio_server as mod
@@ -549,7 +581,8 @@ async def test_exit_checkpoint_is_remembered_for_plain_start(
 
     started = await client.post(f"/containers/{cid}/start")
     assert started.status == 204, await started.text()
-    assert env.snapshot_tag == "cp-1"
+    assert env.resumed is True
+    assert env.snapshot_tag is None
 
 
 @pytest.mark.asyncio
@@ -648,7 +681,7 @@ def test_adapter_rejects_snapshot_tag_for_non_agent_and_ports_for_agent():
 
 
 @pytest.mark.asyncio
-async def test_wait_transition_exit_true_treats_suspended_status_as_stopped():
+async def test_wait_transition_exit_true_does_not_treat_suspended_as_stopped():
     from .. import aio_server as mod
 
     record = SimpleNamespace(
@@ -656,16 +689,131 @@ async def test_wait_transition_exit_true_treats_suspended_status_as_stopped():
             refresh_phase=lambda **kwargs: "Unknown",
             sandbox_status="suspended",
         ),
-        ready_timeout=5,
+        ready_timeout=0.05,
     )
     assert (
         await mod._wait_checkpoint_transition(record, resume_after=False)
+        == "timeout"
+    )
+
+
+@pytest.mark.asyncio
+async def test_wait_transition_exit_true_requires_snapshot_visible():
+    from .. import aio_server as mod
+
+    snapshots = []
+
+    async def fake_list(sandbox_id):
+        return list(snapshots)
+
+    env = SimpleNamespace(
+        refresh_phase=lambda **kwargs: "Succeeded",
+        sandbox_status="stopped",
+        sandbox_id="sb-agent-w",
+        fail_reason="",
+        _client=SimpleNamespace(list_snapshots=fake_list),
+    )
+    record = SimpleNamespace(
+        id="a" * 64,
+        kube_env=env,
+        sandbox_id="sb-agent-w",
+        ready_timeout=0.05,
+    )
+    # Stopped 但快照还查不到：不能提前返回 stopped
+    assert (
+        await mod._wait_checkpoint_transition(
+            record, resume_after=False, checkpoint_id="cp-1"
+        )
+        == "timeout"
+    )
+    snapshots.append(SimpleNamespace(name="cp-1"))
+    assert (
+        await mod._wait_checkpoint_transition(
+            record, resume_after=False, checkpoint_id="cp-1"
+        )
         == "stopped"
     )
 
 
 @pytest.mark.asyncio
-async def test_restart_agent_snapshot_uses_snapshot_tag_and_drops_command(
+async def test_wait_transition_exit_true_stopped_with_reason_fails():
+    from .. import aio_server as mod
+
+    env = SimpleNamespace(
+        refresh_phase=lambda **kwargs: "Succeeded",
+        sandbox_status="stopped",
+        fail_reason="snapshot tag duplicate",
+        sandbox_id="sb-agent-f",
+    )
+    record = SimpleNamespace(
+        id="b" * 64,
+        kube_env=env,
+        sandbox_id="sb-agent-f",
+        ready_timeout=5,
+    )
+    assert (
+        await mod._wait_checkpoint_transition(
+            record, resume_after=False, checkpoint_id="cp-1"
+        )
+        == "failed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_wait_transition_leave_running_stopped_fails_immediately():
+    from .. import aio_server as mod
+
+    env = SimpleNamespace(
+        refresh_phase=lambda **kwargs: "Succeeded",
+        sandbox_status="stopped",
+        fail_reason="",
+        sandbox_id="sb-agent-lr",
+    )
+    record = SimpleNamespace(
+        id="c" * 64,
+        kube_env=env,
+        sandbox_id="sb-agent-lr",
+        ready_timeout=600,
+    )
+    started = asyncio.get_running_loop().time()
+    result = await mod._wait_checkpoint_transition(record, resume_after=True)
+    elapsed = asyncio.get_running_loop().time() - started
+    assert result == "failed"
+    assert elapsed < 2.0
+
+
+@pytest.mark.asyncio
+async def test_failed_checkpoint_does_not_store_snapshot_tag(
+    aiohttp_client, monkeypatch
+):
+    """打点失败时返回 500，且不把失败 tag 写到容器上。"""
+    from .. import aio_server as mod
+
+    app = mod.create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    env = _agent_env(pod_name="sb-agent-fail")
+
+    async def fail_snapshot(sandbox_id, **kwargs):
+        env._phase = "Succeeded"
+        env.sandbox_status = "Stopped"
+        env.fail_reason = "snapshot tag already exists"
+        return SimpleNamespace(status="Suspended")
+
+    env._client.create_snapshot.side_effect = fail_snapshot
+    cid = await _create_and_start_agent(
+        client, monkeypatch, name="agent-fail", env=env
+    )
+    resp = await client.post(
+        f"/containers/{cid}/checkpoints",
+        json={"CheckpointID": "cp-fail", "Exit": True},
+    )
+    assert resp.status == 500
+    record = app["store"].get(cid)
+    assert record.snapshot_tag is None
+
+
+@pytest.mark.asyncio
+async def test_restart_agent_cold_starts_without_snapshot_tag(
     aiohttp_client, monkeypatch
 ):
     from .. import aio_server as mod
@@ -697,13 +845,13 @@ async def test_restart_agent_snapshot_uses_snapshot_tag_and_drops_command(
 
     assert resp.status == 204, await resp.text()
     assert len(calls) == 2
-    assert calls[-1]["snapshot_tag"] == "cp-1"
-    assert calls[-1]["command"] is None
+    assert calls[-1]["snapshot_tag"] is None
+    assert calls[-1]["command"] == ["sleep", "2h"]
     assert calls[-1]["env"] == {}
 
 
 @pytest.mark.asyncio
-async def test_kill_then_plain_start_recreates_agent_from_snapshot(
+async def test_kill_then_plain_start_cold_starts_agent(
     aiohttp_client, monkeypatch
 ):
     from .. import aio_server as mod
@@ -738,8 +886,8 @@ async def test_kill_then_plain_start_recreates_agent_from_snapshot(
 
     restarted = await client.post(f"/containers/{cid}/start")
     assert restarted.status == 204, await restarted.text()
-    assert calls[-1]["snapshot_tag"] == "cp-1"
-    assert calls[-1]["command"] is None
+    assert calls[-1]["snapshot_tag"] is None
+    assert calls[-1]["command"] == ["sleep", "2h"]
 
 
 @pytest.mark.asyncio
@@ -775,7 +923,7 @@ async def test_start_from_snapshot_when_old_sandbox_is_gone(
         mod, "start_kube_environment", lambda **kwargs: calls.append(kwargs) or env
     )
 
-    resp = await client.post(f"/containers/{cid}/start")
+    resp = await client.post(f"/containers/{cid}/start?checkpoint=cp-1")
 
     assert resp.status == 204, await resp.text()
     fake_client.get_sandbox.assert_awaited_once_with("sb-gone")
