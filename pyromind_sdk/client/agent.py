@@ -9,10 +9,10 @@ import asyncio
 import math
 import re
 import time
-from typing import Any, Dict, Literal, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .base import PyroMindClient, PyroMindAPIError
 from .async_base import PyroMindAsyncClient, PyroMindAsyncAPIError
@@ -60,6 +60,27 @@ class AgentClient(PyroMindClient):
     def recheck(self, conversation_id: str, question: Optional[str] = None, *, request_id: Optional[str] = None) -> JsonDict:
         """复查同一个目标，重新获取资料，不会重启实例或重跑任务。"""
         return self._submit(_turn(conversation_id, "recheck", question), request_id)
+
+    def subscribe_recheck(self, conversation_id: str) -> JsonDict:
+        """订阅 Studio 复查，后台不会发起重跑或调用模型。"""
+        response = self.post(
+            f"/agent/conversations/{_id(conversation_id)}/reminder",
+            json_data={}, retry=False, response_log_filter=_hide_answer,
+        )
+        return _read_data(response, PyroMindAPIError)
+
+    def list_reminders(self) -> List[JsonDict]:
+        """读取已订阅的进度、恢复状态和评测复测结果。"""
+        response = self.get("/agent/reminders", response_log_filter=_hide_answer)
+        return _read_data(response, PyroMindAPIError, many=True)
+
+    def cancel_recheck(self, reminder_id: str) -> JsonDict:
+        """停止后台复查，保留任务和对话。"""
+        response = self.post(
+            f"/agent/reminders/{_id(reminder_id)}/cancel",
+            json_data={}, retry=False, response_log_filter=_hide_answer,
+        )
+        return _read_data(response, PyroMindAPIError)
 
     def list_messages(self, conversation_id: str) -> JsonDict:
         response = self.get(
@@ -122,6 +143,27 @@ class AsyncAgentClient(PyroMindAsyncClient):
     async def recheck(self, conversation_id: str, question: Optional[str] = None, *, request_id: Optional[str] = None) -> JsonDict:
         """复查同一个目标，重新获取资料，不会重启实例或重跑任务。"""
         return await self._submit(_turn(conversation_id, "recheck", question), request_id)
+
+    async def subscribe_recheck(self, conversation_id: str) -> JsonDict:
+        """订阅 Studio 复查，后台不会发起重跑或调用模型。"""
+        response = await self.post(
+            f"/agent/conversations/{_id(conversation_id)}/reminder",
+            json_data={}, retry=False, response_log_filter=_hide_answer,
+        )
+        return _read_data(response, PyroMindAsyncAPIError)
+
+    async def list_reminders(self) -> List[JsonDict]:
+        """读取已订阅的进度、恢复状态和评测复测结果。"""
+        response = await self.get("/agent/reminders", response_log_filter=_hide_answer)
+        return _read_data(response, PyroMindAsyncAPIError, many=True)
+
+    async def cancel_recheck(self, reminder_id: str) -> JsonDict:
+        """停止后台复查，保留任务和对话。"""
+        response = await self.post(
+            f"/agent/reminders/{_id(reminder_id)}/cancel",
+            json_data={}, retry=False, response_log_filter=_hide_answer,
+        )
+        return _read_data(response, PyroMindAsyncAPIError)
 
     async def list_messages(self, conversation_id: str) -> JsonDict:
         response = await self.get(
@@ -215,6 +257,20 @@ class _ChatReport(BaseModel):
     context_limit: Optional[int] = Field(None, ge=1, le=2147483647)
     input_tokens: Optional[int] = Field(None, ge=0, le=2147483647)
     max_tokens: Optional[int] = Field(None, ge=1, le=2147483647)
+    parameter: Optional[Literal["temperature", "top_p", "max_tokens"]] = None
+    violation: Optional[Literal["out_of_range", "invalid_type", "missing"]] = None
+
+    @model_validator(mode="after")
+    def validate_parameter(self):
+        if self.parameter is None and self.violation is None:
+            return self
+        if not (
+            self.parameter and self.violation
+            and self.error_code == "invalid_request"
+            and self.transport in ("http", "sse", "json")
+        ):
+            raise ValueError("参数和错误类型必须来自同一次明确的请求参数错误")
+        return self
 
 
 def _chat(instance_code, attempt_id, report):
@@ -230,11 +286,21 @@ def _hide_answer(_response):
     return {"agent_response": "[已隐藏]"}
 
 
-def _read_run(response, error_type, expected_id=None):
+def _read_data(response, error_type, *, many=False):
     if not isinstance(response, dict) or response.get("success") is not True:
         raise error_type("平台未能处理诊断请求")
-    run = response.get("data")
-    if not isinstance(run, dict) or run.get("status") not in ("queued", "running", "completed", "failed"):
+    data = response.get("data")
+    if many:
+        if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+            raise error_type("平台未返回有效的复查提醒列表")
+    elif not isinstance(data, dict):
+        raise error_type("平台未返回有效的诊断数据")
+    return data
+
+
+def _read_run(response, error_type, expected_id=None):
+    run = _read_data(response, error_type)
+    if run.get("status") not in ("queued", "running", "completed", "failed"):
         raise error_type("缺少有效的诊断状态")
     try:
         _id(run.get("run_id"))

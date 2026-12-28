@@ -224,8 +224,11 @@ Requires a platform with Agent support. Use a platform credential and select a c
 | `diagnose_instance()` | Explain startup problems for JupyterLab, Sandbox or Inference. |
 | `diagnose_chat()` | Describe a single failed chat attempt using a sanitized error summary. Omit chat content and credentials. |
 | `get_run()` / `wait_run()` | Fetch one snapshot or poll until completion or failure. |
+| `subscribe_recheck()` / `list_reminders()` / `cancel_recheck()` | Subscribe to Studio checks, review the latest progress or evaluation retest, and stop future checks. Background checks do not submit jobs or invoke the model. |
 | `follow_up()` / `recheck()` | Ask about prior evidence or request fresh observations in the same conversation. |
 | `list_messages()` | Read conversation history without calling the model again. |
+
+Keep the error summary consistent for a given chat attempt. For a confirmed parameter error, include the parameter name and violation type. Omit the parameter value and raw error message. After a network or streaming interruption, check the result and usage before retrying. Use a new attempt ID for each new chat request.
 
 To retry a submission after a lost response, reuse its original `request_id` with identical input. On `AgentRunTimeout`, resume with `get_run(error.run_id)`. The configured HTTP timeout applies to each request. Follow-ups and rechecks start new runs and can incur model usage.
 

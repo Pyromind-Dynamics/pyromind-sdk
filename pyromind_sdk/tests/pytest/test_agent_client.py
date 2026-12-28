@@ -64,6 +64,7 @@ def test_submit_returns_immediately(agent, method, args, body):
     ("diagnose_instance", ("Other", "abc")), ("diagnose_instance", ("Sandbox", "../abc")),
     ("follow_up", ("c1", "")), ("follow_up", ("c1", "a" * 501)),
     ("get_run", ("../other",)), ("list_messages", ("a/b",)),
+    ("subscribe_recheck", ("../other",)), ("cancel_recheck", ("a/b",)),
     ("diagnose_chat", ("i", "a", dict(REPORT, http_status=900))),
     ("diagnose_chat", ("i", "a", dict(REPORT, input_tokens=True))),
     ("diagnose_chat", ("i", "a", dict(REPORT, messages=["private-body"]))),
@@ -160,3 +161,56 @@ async def test_async_uses_the_same_wire_format_and_closes(monkeypatch):
         with pytest.raises(PyroMindAsyncAPIError):
             await api.get_run("r1")
     assert api.closed
+
+
+def test_studio_reminder(agent):
+    item = {"id": "reminder", "active": True}
+    agent.post.return_value = reply(item)
+    assert agent.subscribe_recheck("c1") == item
+    assert agent.post.call_args.args[0] == "/agent/conversations/c1/reminder"
+    assert agent.post.call_args.kwargs["retry"] is False
+    agent.get.return_value = reply([item])
+    assert agent.list_reminders() == [item]
+    assert agent.get.call_args.args[0] == "/agent/reminders"
+    agent.post.return_value = reply({"active": False})
+    assert not agent.cancel_recheck("reminder")["active"]
+    assert agent.post.call_args.args[0] == "/agent/reminders/reminder/cancel"
+    assert agent.post.call_args.kwargs["retry"] is False
+
+
+@pytest.mark.parametrize("response", [None, {}, {"success": False, "data": {}}, reply(None)])
+def test_invalid_reminder_response_raises_sdk_error(agent, response):
+    agent.post.return_value = response
+    with pytest.raises(PyroMindAPIError):
+        agent.subscribe_recheck("c1")
+    with pytest.raises(PyroMindAPIError):
+        agent.cancel_recheck("r1")
+
+
+@pytest.mark.asyncio
+async def test_async_studio_reminder():
+    async with PyroMindAsyncAPIClient(**OPTS) as sdk:
+        api = sdk.agent
+        api.post = AsyncMock(return_value=reply({"id": "r"}))
+        api.get = AsyncMock(return_value=reply([]))
+        assert (await api.subscribe_recheck("c"))["id"] == "r"
+        assert api.post.await_args.args[0] == "/agent/conversations/c/reminder"
+        assert await api.list_reminders() == []
+        await api.cancel_recheck("r")
+        assert api.post.await_args.args[0] == "/agent/reminders/r/cancel"
+        api.get.return_value = reply([None])
+        with pytest.raises(PyroMindAsyncAPIError):
+            await api.list_reminders()
+
+
+def test_chat_parameter_details_are_restricted(agent):
+    report = dict(transport="json", error_code="invalid_request",
+                  parameter="temperature", violation="out_of_range")
+    agent.diagnose_chat("inf", "a", report)
+    assert agent.post.call_args.kwargs["json_data"]["report"] == report
+    for change in [dict(parameter="private-body"), dict(violation=None),
+                   dict(transport="network"), dict(error_code="unknown")]:
+        with pytest.raises(ValueError) as exc:
+            agent.diagnose_chat("inf", "b", dict(report, **change))
+        assert "private-body" not in str(exc.value)
+    assert agent.post.call_count == 1

@@ -224,8 +224,11 @@ models = await client.get_models()
 | `diagnose_instance()` | 解释 JupyterLab、Sandbox 或 Inference 实例的启动问题。 |
 | `diagnose_chat()` | 结合本次请求的脱敏报错解释失败原因。请勿传入聊天正文或密钥。 |
 | `get_run()` / `wait_run()` | 查询一次，或等待分析完成或失败。 |
+| `subscribe_recheck()` / `list_reminders()` / `cancel_recheck()` | 订阅、查看或取消 Studio 复查。进度恢复和原评测任务的复测结果会更新同一条提醒。后台检查不调用模型，也不会提交任务。 |
 | `follow_up()` / `recheck()` | 在同一对话里追问已有结论，或重新查询当前情况。 |
 | `list_messages()` | 查看历史记录，不会再次调用模型。 |
+
+同一次推理失败的错误摘要应保持一致。出现明确参数错误时，只传受支持的参数名称与错误类型，不传参数原值或完整报错。网络失败或响应流中断时，先核实服务端处理结果和用量，再决定是否重试。重新发送消息后使用新的请求标识。
 
 提交后连接中断，可用原来的 `request_id` 和相同内容重试。等待超时会抛出 `AgentRunTimeout`，可用 `get_run(error.run_id)` 继续查询。每次网络请求单独使用客户端设置的超时。追问和复查会发起新一轮分析，可能消耗模型用量。
 
