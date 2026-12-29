@@ -64,6 +64,13 @@ def describe_rift_target_failure(
             f"cannot route this {operation} through rift-gateway: "
             f"failed to look up the sandbox rift credential ({text})"
         )
+    if text.startswith("sandbox_not_running"):
+        status = text.split(":", 1)[1].strip() if ":" in text else ""
+        suffix = f" (status={status})" if status else ""
+        return (
+            f"cannot route this {operation} through rift-gateway: "
+            f"sandbox is not running{suffix}"
+        )
     return (
         f"cannot route this {operation} through rift-gateway: "
         f"{text or 'unknown reason'}"

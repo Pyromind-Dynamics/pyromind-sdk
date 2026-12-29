@@ -78,6 +78,7 @@ def _sync_agent_client(monkeypatch, calls: dict):
         return SimpleNamespace(
             id=sandbox_id,
             type=SandboxType.AGENT,
+            status="Running",
             rift_enabled=True,
             rift_password="pw-1",
         )
@@ -151,6 +152,7 @@ async def test_async_agent_file_methods_route_to_rift(monkeypatch):
         return SimpleNamespace(
             id=sandbox_id,
             type=SandboxType.AGENT,
+            status="Running",
             rift_enabled=True,
             rift_password="pw-1",
         )
@@ -200,6 +202,7 @@ async def test_async_agent_file_errors_map_to_api_error(monkeypatch):
         return SimpleNamespace(
             id=sandbox_id,
             type=SandboxType.AGENT,
+            status="Running",
             rift_enabled=True,
             rift_password="pw-1",
         )

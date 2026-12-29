@@ -2,14 +2,8 @@
 """
 Integration tests for Sandbox file operations (real API calls, no mocks).
 
-Covers the three custom-sandbox file endpoints:
-    - GET    /sandboxes/{id}/files/read
-    - PUT    /sandboxes/{id}/files/write
-    - DELETE /sandboxes/{id}/files/delete
-
-and the SDK methods:
+Covers the SDK file methods (all sandbox types go through rift-gateway):
     - ``SandboxClient.read_file``
-    - ``SandboxClient.write_file``
     - ``SandboxClient.write_file``
     - ``SandboxClient.delete_file``
 

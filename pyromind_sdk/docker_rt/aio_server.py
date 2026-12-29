@@ -6210,7 +6210,7 @@ def _ws_close_note(ws: Any, msg: Any) -> str:
 
     ⚠️ **最该找的那一行**：本文件连平台用的是 aiohttp 客户端
     （``client.ws_connect(url, heartbeat=30)``，见 :func:`_hijack_rift_terminal`；
-    ``pyromind_sdk/terminal.py`` / ``exec_stream.py`` 也是 30），它的客户端心跳是
+    旧 middleware WS 客户端已移除），它的客户端心跳是
     **ping 每 30s、等 PONG 只等 ``heartbeat/2 = 15s``**；等不到就
     ``_handle_ping_pong_exception`` → ``_close_code = ABNORMAL_CLOSURE(1006)``，
     并且往 reader 里喂一条 ``WSMessage(ERROR, ServerTimeoutError(...))``

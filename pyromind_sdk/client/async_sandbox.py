@@ -61,25 +61,12 @@ def _decode_exec_stream_data(data: Union[str, bytes]) -> str:
         return data.decode("utf-8", errors="replace")
     return str(data)
 
-def _sandbox_is_gone(exc: BaseException) -> bool:
-    """上传失败时判断"是不是沙箱/ Pod 已经不在了"。
 
-    沙箱没了的时候**不要**再去调 abort —— 残片随沙箱一起消失，abort 只会再打一次
-    404/500 到服务端日志（2026-10-14 线上就是这种噪音）。
-    """
-    text = str(exc).lower()
-    return any(
-        s in text
-        for s in (
-            "no running pod",
-            "sandbox is gone",
-            "sandbox not found",
-            "gone away",
-            "invalid response status",
-            "404",
-        )
-    )
-
+def _detail_status(detail: Any) -> str:
+    """取 sandbox detail 的状态文本（兼容枚举与字符串）。"""
+    status = getattr(detail, "status", None)
+    value = getattr(status, "value", status)
+    return str(value or "").strip()
 
 
 class AsyncSandboxClient(PyroMindAsyncClient):
@@ -113,22 +100,48 @@ class AsyncSandboxClient(PyroMindAsyncClient):
         # 鉴权失败时作废重取。
         self._rift_detail_cache: Dict[str, SandboxResponse] = {}
 
+    def _remember_rift_detail(self, sandbox_id: str, detail: Any) -> None:
+        """仅缓存 Running 且带可用凭据（或 legacy）的 detail。
+
+        非 Running（如快照 Suspended）时清掉旧缓存，避免恢复 Running 后仍命中
+        旧状态或旧密码。
+        """
+        if _detail_status(detail).lower() != "running":
+            self._rift_detail_cache.pop(sandbox_id, None)
+            return
+        if str(getattr(detail, "rift_password", "") or "").strip():
+            self._rift_detail_cache[sandbox_id] = detail
+        elif getattr(detail, "rift_enabled", None) is False:
+            self._rift_detail_cache[sandbox_id] = detail
+        else:
+            self._rift_detail_cache.pop(sandbox_id, None)
+
     async def _rift_exec_target(
-        self, sandbox_id: str, rift_gateway: str
+        self,
+        sandbox_id: str,
+        rift_gateway: str,
+        *,
+        refresh: bool = False,
     ) -> tuple[Optional[tuple[Any, str]], str]:
-        """解析 rift 执行目标；返回 ``((cfg, password), "")`` 或 ``(None, reason)``。"""
+        """解析 rift 执行目标；返回 ``((cfg, password), "")`` 或 ``(None, reason)``。
+
+        ``refresh=True`` 时重新查询 detail，保证开流前拿到的是最新沙箱状态。
+        """
         if not rift_gateway:
             return None, "gateway_not_configured"
         try:
-            detail = self._rift_detail_cache.get(sandbox_id)
+            detail = None if refresh else self._rift_detail_cache.get(sandbox_id)
             if detail is None:
                 detail = await self.get_sandbox(sandbox_id)
-                self._rift_detail_cache[sandbox_id] = detail
+                self._remember_rift_detail(sandbox_id, detail)
         except Exception as exc:  # noqa: BLE001 - 交回上层统一报错
             return (
                 None,
                 f"credential_lookup_failed: {type(exc).__name__}: {exc}",
             )
+        status = _detail_status(detail)
+        if status.lower() != "running":
+            return None, f"sandbox_not_running:{status or 'unknown'}"
         if getattr(detail, "rift_enabled", None) is False:
             return None, "legacy_sandbox"
         password = str(getattr(detail, "rift_password", "") or "").strip()
@@ -810,7 +823,7 @@ class AsyncSandboxClient(PyroMindAsyncClient):
                 except RuntimeError as exc:
                     raise RiftExecUnavailable(str(exc)) from exc
                 target, reason = await self._rift_exec_target(
-                    sandbox_id, gateway
+                    sandbox_id, gateway, refresh=True
                 )
                 if target is None:
                     raise RiftExecUnavailable(
@@ -868,21 +881,8 @@ class AsyncSandboxClient(PyroMindAsyncClient):
             f"Unsupported write_file source type: {type(source).__name__}"
         )
 
-    async def _is_agent_sandbox(self, sandbox_id: str) -> bool:
-        """判断是否为 agent 沙箱：agent 文件操作走 rift-gateway。"""
-        detail = self._rift_detail_cache.get(sandbox_id)
-        if detail is None:
-            try:
-                detail = await self.get_sandbox(sandbox_id)
-            except Exception:  # noqa: BLE001 - 交给原文件 API 报错
-                return False
-            self._rift_detail_cache[sandbox_id] = detail
-        sandbox_type = getattr(detail, "type", None)
-        value = getattr(sandbox_type, "value", sandbox_type)
-        return str(value or "").strip().lower() == "agent"
-
     async def _rift_file_target(self, sandbox_id: str):
-        """解析 agent 文件操作的 rift 网关与 per-sandbox 凭据。"""
+        """解析沙箱文件操作的 rift 网关与 per-sandbox 凭据。"""
         try:
             gateway = await self.fetch_rift_gateway()
         except Exception as exc:  # noqa: BLE001
@@ -895,7 +895,7 @@ class AsyncSandboxClient(PyroMindAsyncClient):
         return target
 
     async def _rift_file_operation(self, operation: str, sandbox_id: str, fn):
-        """执行 agent 文件操作，并把 rift 异常收敛为 PyroMindAsyncAPIError。"""
+        """执行沙箱文件操作，并把 rift 异常收敛为 PyroMindAsyncAPIError。"""
         try:
             cfg, password = await self._rift_file_target(sandbox_id)
             return await fn(cfg, password)
@@ -916,8 +916,7 @@ class AsyncSandboxClient(PyroMindAsyncClient):
         """
         Read a file from a sandbox as raw bytes (async).
 
-        Custom sandboxes use the middleware file API; agent sandboxes use the
-        rift-gateway archive tunnel. Max 1 GB.
+        所有沙箱类型都走 rift-gateway archive tunnel。Max 1 GB.
 
         Args:
             sandbox_id: ID of the sandbox
@@ -926,65 +925,16 @@ class AsyncSandboxClient(PyroMindAsyncClient):
         Returns:
             File content as bytes
         """
-        if await self._is_agent_sandbox(sandbox_id):
-            return await self._rift_file_operation(
-                "read_file",
-                sandbox_id,
-                lambda cfg, password: async_read_file_via_rift(
-                    cfg=cfg,
-                    credential=password,
-                    sandbox_id=sandbox_id,
-                    path=path,
-                ),
-            )
-        import aiohttp as _aiohttp
-        await self._ensure_api_base_url()
-        url = self._build_url(f"/sandboxes/{sandbox_id}/files/read")
-        session = await self._get_session()
-        request_context = f"GET {url}"
-        async with self._raw_request(session, "GET", url, params={"path": path}) as response:
-            if not response.ok:
-                await self._handle_error_response(response, request_context)
-            return await response.read()
-
-    async def _stream_file_to(
-        self,
-        sandbox_id: str,
-        path: str,
-        target: IO[bytes],
-        *,
-        chunk_size: int = 1024 * 1024,
-    ) -> int:
-        """Stream a sandbox file into an open binary handle; returns bytes written.
-
-        ``read_file`` buffers the whole response in memory. Image archives are
-        routinely hundreds of megabytes, so callers that only need the bytes on
-        disk use this instead; writes are pushed to a worker thread so the
-        event loop is not blocked.
-        """
-        await self._ensure_api_base_url()
-        url = self._build_url(f"/sandboxes/{sandbox_id}/files/read")
-        session = await self._get_session()
-        request_context = f"GET {url}"
-        written = 0
-        async with self._raw_request(
-            session, "GET", url, params={"path": path}
-        ) as response:
-            if not response.ok:
-                await self._handle_error_response(response, request_context)
-            async for chunk in response.content.iter_chunked(chunk_size):
-                if not chunk:
-                    continue
-                await asyncio.to_thread(target.write, chunk)
-                written += len(chunk)
-        return written
-
-    # 分块大小：每块 2 MB（避免单次请求超时）
-    _CHUNK_SIZE = 2 * 1024 * 1024
-    #: 同时在途的分块数。整条链路是"每块一次往返"的延迟瓶颈，不是带宽瓶颈：
-    #: 实测 11 MiB 串行 3.7s，8 路并行 1.2s（2026-10-30，pre 环境）。
-    #: 只影响一批的大小（内存上限 = 并发 × 2 MiB），分块顺序不变。
-    _CHUNK_CONCURRENCY = 8
+        return await self._rift_file_operation(
+            "read_file",
+            sandbox_id,
+            lambda cfg, password: async_read_file_via_rift(
+                cfg=cfg,
+                credential=password,
+                sandbox_id=sandbox_id,
+                path=path,
+            ),
+        )
 
     async def write_file(
         self,
@@ -995,9 +945,8 @@ class AsyncSandboxClient(PyroMindAsyncClient):
         """
         Write a file into a sandbox (async).
 
-        Custom sandboxes use the chunked middleware upload API; agent sandboxes
-        use the rift-gateway archive tunnel. Max 1 GB. Parent directories are
-        created automatically.
+        所有沙箱类型都走 rift-gateway archive tunnel。Max 1 GB。
+        Parent directories are created automatically.
 
         Accepted ``source``:
 
@@ -1012,27 +961,21 @@ class AsyncSandboxClient(PyroMindAsyncClient):
 
         Returns:
             dict with ``path`` (str), ``size`` (int), and ``transport_bytes``.
-
-        Raises:
-            PyroMindAsyncAPIError: On non-2xx response or a rift file failure.
         """
         body, size, owns_handle = self._resolve_upload_source(source)
         try:
-            if await self._is_agent_sandbox(sandbox_id):
-                return await self._rift_file_operation(
-                    "write_file",
-                    sandbox_id,
-                    lambda cfg, password: async_write_file_via_rift(
-                        cfg=cfg,
-                        credential=password,
-                        sandbox_id=sandbox_id,
-                        path=path,
-                        body=body,
-                        size=size,
-                    ),
-                )
-            return await self._chunked_write_file(
-                sandbox_id, path, body, size)
+            return await self._rift_file_operation(
+                "write_file",
+                sandbox_id,
+                lambda cfg, password: async_write_file_via_rift(
+                    cfg=cfg,
+                    credential=password,
+                    sandbox_id=sandbox_id,
+                    path=path,
+                    body=body,
+                    size=size,
+                ),
+            )
         finally:
             if owns_handle and hasattr(body, "close"):
                 try:
@@ -1040,117 +983,12 @@ class AsyncSandboxClient(PyroMindAsyncClient):
                 except Exception:
                     pass
 
-    async def _chunked_write_file(
-        self, sandbox_id: str, path: str, body, size: int
-    ) -> Dict[str, Any]:
-        """Internal: chunked upload (init → part × N → complete)."""
-        import math
-
-        chunk_size = self._CHUNK_SIZE
-        total_chunks = math.ceil(size / chunk_size)
-        await self._ensure_api_base_url()
-        base_url = self._build_url(f"/sandboxes/{sandbox_id}/files/chunks")
-        session = await self._get_session()
-        request_context = f"chunked PUT /sandboxes/{sandbox_id}/files/write"
-
-        # Step 1: init
-        async with self._raw_request(session, 
-            "POST",
-            f"{base_url}/init",
-            params={
-                "total_size": size,
-                "total_chunks": total_chunks,
-            },
-        ) as init_resp:
-            if not init_resp.ok:
-                await self._handle_error_response(init_resp, f"{request_context} (init)")
-            init_data = self._extract_data(await init_resp.json())
-            upload_id = init_data["upload_id"]
-
-        # Step 2: upload chunks in bounded batches.
-        # Each part is one round trip and the chain is latency-bound (11 MiB
-        # serial 3.7s vs 8-way 1.2s), so a batch of `_CHUNK_CONCURRENCY` runs
-        # concurrently while the next batch is only read after the previous one
-        # is done — memory stays at concurrency × chunk_size, and chunk indices
-        # still describe the same byte ranges.
-        async def put_part(index: int, chunk_data: bytes) -> None:
-            async with self._raw_request(
-                session,
-                "PUT",
-                f"{base_url}/{upload_id}/part",
-                params={"chunk_index": index},
-                data=chunk_data,
-                headers={
-                    "Content-Type": "application/octet-stream",
-                    "Content-Length": str(len(chunk_data)),
-                },
-            ) as part_resp:
-                if not part_resp.ok:
-                    await self._handle_error_response(
-                        part_resp, f"{request_context} (part {index}/{total_chunks})"
-                    )
-
-        try:
-            index = 0
-            while index < total_chunks:
-                batch: list[tuple[int, bytes]] = []
-                for _ in range(min(self._CHUNK_CONCURRENCY, total_chunks - index)):
-                    chunk_data = (
-                        body.read(chunk_size)
-                        if hasattr(body, "read")
-                        else body[index * chunk_size:(index + 1) * chunk_size]
-                    )
-                    if not chunk_data:
-                        break
-                    batch.append((index, chunk_data))
-                    index += 1
-                if not batch:
-                    break
-                tasks = [
-                    asyncio.create_task(put_part(i, data)) for i, data in batch
-                ]
-                try:
-                    await asyncio.gather(*tasks)
-                except Exception:
-                    for task in tasks:
-                        task.cancel()
-                    raise
-
-            # Step 3: complete
-            async with self._raw_request(session, 
-                "POST",
-                f"{base_url}/{upload_id}/complete",
-                params={"path": path, "total_chunks": total_chunks},
-            ) as complete_resp:
-                if not complete_resp.ok:
-                    await self._handle_error_response(
-                        complete_resp, f"{request_context} (complete)"
-                    )
-                return self._extract_data(await complete_resp.json())
-
-        except Exception as exc:
-            # Best-effort abort on failure（清掉残片）。
-            # 沙箱已经没了就**跳过** —— 残片随沙箱消失，再去 abort 只会又打一个
-            # 404/500 到服务端日志。
-            if not _sandbox_is_gone(exc):
-                try:
-                    async with self._raw_request(session, 
-                        "DELETE", f"{base_url}/{upload_id}"
-                    ):
-                        pass
-                except Exception:
-                    pass
-            raise
-
-
-
     async def delete_file(self, sandbox_id: str, path: str, recursive: bool = False) -> Dict[str, Any]:
         """
         Delete a file or directory inside a sandbox (async).
 
         Set recursive=True to remove a directory (equivalent to rm -rf).
-        Custom sandboxes use the middleware file API; agent sandboxes use a
-        rift-gateway exec ``rm``.
+        所有沙箱类型都走 rift-gateway。
 
         Args:
             sandbox_id: ID of the sandbox
@@ -1160,21 +998,14 @@ class AsyncSandboxClient(PyroMindAsyncClient):
         Returns:
             dict returned by the backend.
         """
-        if await self._is_agent_sandbox(sandbox_id):
-            return await self._rift_file_operation(
-                "delete_file",
-                sandbox_id,
-                lambda cfg, password: async_delete_file_via_rift(
-                    cfg=cfg,
-                    credential=password,
-                    sandbox_id=sandbox_id,
-                    path=path,
-                    recursive=recursive,
-                ),
-            )
-        response = await self._request(
-            "DELETE",
-            f"/sandboxes/{sandbox_id}/files/delete",
-            params={"path": path, "recursive": str(recursive).lower()},
+        return await self._rift_file_operation(
+            "delete_file",
+            sandbox_id,
+            lambda cfg, password: async_delete_file_via_rift(
+                cfg=cfg,
+                credential=password,
+                sandbox_id=sandbox_id,
+                path=path,
+                recursive=recursive,
+            ),
         )
-        return self._extract_data(response) if response else {}

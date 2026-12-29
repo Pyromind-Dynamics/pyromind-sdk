@@ -1,7 +1,6 @@
 """common 层共享的校验/判断工具。
 
-``resource_id`` 这类调用方可控值会被拼进集群 WebSocket 路径
-（``/sandboxes/{id}/terminal``、``/sandboxes/{id}/exec-stream``），SDK 在发请求前
+``resource_id`` 这类调用方可控值会进入请求路径，SDK 在发请求前
 先本地校验 **格式和长度**：形态不对时直接报错，既不会把 ``..``、``?``、``#``、
 HTML 片段（实测有人塞过 ``<a%20href="www.baidu.com">sb-xxx</a>``）这类值带进 URL，
 也不会白跑一次换票。
@@ -113,8 +112,8 @@ def ensure_valid_sandbox_id(
 ) -> str:
     """校验 sandbox id，返回原值；非法时抛 ``error_cls``（默认 ``ValueError``）。
 
-    ``error_cls`` 让各 WS 通道把校验失败统一包装成自己的异常（``TerminalError`` /
-    ``SandboxExecStreamError``），不用各自重复一遍 try/except。
+    ``error_cls`` 让调用方把校验失败统一包装成自己的异常，不用各自重复
+    try/except。
     """
     if is_valid_sandbox_id(identifier):
         return identifier

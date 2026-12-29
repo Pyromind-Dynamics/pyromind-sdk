@@ -8,7 +8,6 @@ docker-rt 建沙箱的**唯一**路径。它把 Docker 语义（create/start/exe
 from __future__ import annotations
 
 import asyncio
-import base64
 import inspect
 import io
 import logging
@@ -885,7 +884,7 @@ class PyromindSDK:
         return bool(await self.ping_rift_version())
 
     def _rift_disabled(self) -> bool:
-        """老沙箱（STS 未注入 rift-client）：exec/cp 走 middleware 旧通道。"""
+        """老沙箱（STS 未注入 rift-client）：exec 不可用；cp 走 middleware 文件 API。"""
         return getattr(self, "rift_enabled", True) is False
 
     def _apply_rift_flags(self, sandbox: Any) -> None:
@@ -899,10 +898,8 @@ class PyromindSDK:
 
         密码是 k8s_middleware 建 Pod 时跟 rift-client 一起注入的 per-sandbox
         Secret。拿不到只有两种可能：引入 rift 之前创建的老沙箱，或凭据丢了 ——
-        两者都说明这个 Pod **没有可用的数据面**。这时回落 middleware 通道
-        （老沙箱本来就走它），而不是把沙箱卡死在 "rift-client is not ready"。
-
-        2026-11-23 用户要求兼容：7 天前创建的沙箱必须还能 exec / 开 terminal。
+        两者都说明这个 Pod **没有可用的数据面**。exec/terminal 只走 rift，
+        直接按 legacy 拒绝；cp 的 legacy 文件路径仍走 middleware 文件 API。
         """
         sandbox = await self._client.get_sandbox(
             self.sandbox_id, timeout=10, retry=False
@@ -913,8 +910,8 @@ class PyromindSDK:
             return password
         self.rift_enabled = False
         self.logger.warning(
-            "sandbox=%s has no rift_password; using the middleware channel "
-            "(resume it to get a per-sandbox credential)",
+            "sandbox=%s has no rift_password; treated as legacy sandbox "
+            "(exec requires rift-client; resume it to get a credential)",
             self.sandbox_id,
         )
         return ""
@@ -966,7 +963,7 @@ class PyromindSDK:
             raise RiftUnavailable("sandbox is not started")
         if self._rift_disabled():
             self.logger.info(
-                "rift not injected for sandbox=%s (legacy); exec/cp use middleware WS",
+                "rift not injected for sandbox=%s (legacy); exec disabled (rift only)",
                 self.sandbox_id,
             )
             return
@@ -984,7 +981,7 @@ class PyromindSDK:
         password = await self._fetch_rift_password()
         if self._rift_disabled():
             self.logger.info(
-                "rift not injected for sandbox=%s (legacy); exec/cp use middleware WS",
+                "rift not injected for sandbox=%s (legacy); exec disabled (rift only)",
                 self.sandbox_id,
             )
             return
@@ -1515,9 +1512,9 @@ class PyromindSDK:
     async def iter_archive_chunks(self, path: str):
         """Yield tar bytes for ``docker cp`` from a k8s-middleware sandbox."""
         if self._rift_disabled():
-            async for chunk in self._iter_archive_chunks_legacy(path):
-                yield chunk
-            return
+            raise RiftUnavailable(
+                "legacy sandbox has no rift-client; refusing platform file API"
+            )
         if not self.rift_ready:
             raise RiftUnavailable(
                 "rift channel is not ready; refusing platform file API"
@@ -1527,38 +1524,6 @@ class PyromindSDK:
         async for chunk in self._rift_client.get_archive(path):
             yield chunk
         return
-
-    async def _iter_archive_chunks_legacy(self, path: str):
-        """老沙箱：目录走 tar 命令（经 execute），单文件用 files/read 打包成 tar。"""
-        target = path if path.startswith("/") else f"/{path}"
-        parent = target.rsplit("/", 1)[0] or "/"
-        base = target.rsplit("/", 1)[-1]
-        stat = await self.archive_path_stat(target)
-        if stat is None:
-            raise FileNotFoundError(target)
-        if stat["mode"] & 0o040000:
-            script = (
-                f"tar -C {shlex.quote(parent)} -cf - {shlex.quote(base)} "
-                "| base64 -w0"
-            )
-            result = await self.execute({"command": script}, cwd="/")
-            code = int(result.get("returncode", 0) or 0)
-            if code != 0:
-                raise RuntimeError(
-                    result.get("exception_info")
-                    or result.get("output")
-                    or f"tar failed for {target}"
-                )
-            yield base64.b64decode(str(result.get("output") or ""))
-            return
-        data = await self._client.read_file(self.sandbox_id, target)
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w") as tar:
-            info = tarfile.TarInfo(name=base or "/")
-            info.size = len(data)
-            info.mode = stat["mode"] & 0o777
-            tar.addfile(info, io.BytesIO(data))
-        yield buf.getvalue()
 
     async def put_archive(
         self, dest_path: str, tar: bytes | AsyncIterator[bytes]
@@ -1580,8 +1545,9 @@ class PyromindSDK:
         otherwise the copy must not look successful.
         """
         if self._rift_disabled():
-            await self._put_archive_legacy(dest_path, tar)
-            return
+            raise RiftUnavailable(
+                "legacy sandbox has no rift-client; refusing platform file API"
+            )
         if not self.rift_ready:
             raise RiftUnavailable(
                 "rift channel is not ready; refusing platform file API"
@@ -1610,42 +1576,6 @@ class PyromindSDK:
                     "docker cp: the upload body was empty, nothing to extract"
                 )
             await self._put_archive_spooled(dest, spool, size)
-
-    async def _put_archive_legacy(self, dest_path: str, tar: Any) -> None:
-        """老沙箱：解析 tar，用 execute 建目录、files/write 写文件。"""
-        if not isinstance(tar, (bytes, bytearray, memoryview)):
-            payload = bytearray()
-            async for chunk in tar:
-                if chunk:
-                    payload += chunk
-            tar = bytes(payload)
-        dest = dest_path or "/"
-        with tarfile.open(fileobj=io.BytesIO(bytes(tar)), mode="r") as archive:
-            for member in archive.getmembers():
-                name = member.name.lstrip("/")
-                # 恢复旧实现的逃逸校验：normpath 后仍是 ".."/"../x" 或绝对路径
-                # 的成员会在 join 后落到 dest 之外，必须拒绝。
-                normalized = posixpath.normpath(name)
-                if (
-                    normalized == ".."
-                    or normalized.startswith("../")
-                    or posixpath.isabs(normalized)
-                ):
-                    raise ValueError(f"unsafe path in tar archive: {member.name!r}")
-                target = posixpath.join(dest, name)
-                if not dest.endswith("/") and name == posixpath.basename(dest):
-                    target = dest
-                if member.isdir():
-                    await self.execute(
-                        {"command": f"mkdir -p {shlex.quote(target)}"},
-                        cwd="/",
-                    )
-                    continue
-                if not member.isfile():
-                    continue
-                content = archive.extractfile(member)
-                data = content.read() if content is not None else b""
-                await self._client.write_file(self.sandbox_id, target, data)
 
     async def _put_archive_spooled(self, dest: str, spool: Any, size: int) -> None:
         spool.seek(0)

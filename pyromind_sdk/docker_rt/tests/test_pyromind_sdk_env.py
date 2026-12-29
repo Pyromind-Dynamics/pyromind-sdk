@@ -1598,141 +1598,19 @@ async def test_legacy_sandbox_is_not_gated_as_pending():
     assert _display_status(record) == "running"
 
 @pytest.mark.asyncio
-async def test_legacy_cp_downloads_a_single_file_as_tar():
-    """老沙箱 cp 下行（单文件）：files/read 取内容后打包成 tar。"""
-    import io
-    import tarfile
-
-    adapter, client = _adapter_with_fake_client()
-    adapter.rift_enabled = False
-
-    async def fake_stat(_path):
-        return {"mode": 0o100644}
-
-    async def fake_read(sandbox_id, path):
-        assert (sandbox_id, path) == ("sb-0123456789ab", "/work/app.py")
-        return b"print('hi')\n"
-
-    adapter.archive_path_stat = fake_stat
-    client.read_file = fake_read
-
-    chunks = [c async for c in adapter.iter_archive_chunks("/work/app.py")]
-    payload = b"".join(chunks)
-    with tarfile.open(fileobj=io.BytesIO(payload)) as tar:
-        names = tar.getnames()
-        assert names == ["app.py"]
-        assert tar.extractfile("app.py").read() == b"print('hi')\n"
-
-
-@pytest.mark.asyncio
-async def test_legacy_cp_downloads_a_directory_via_execute():
-    """老沙箱 cp 下行（目录）：经 execute 跑 tar，输出 base64 解码即 tar 字节。"""
-    import base64
-    import io
-    import tarfile
+async def test_legacy_sandbox_archive_rejected_without_rift():
+    """老沙箱没有 rift-client：cp 文件通道同样拒绝，不再回退 middleware 文件 API。"""
+    from pyromind_sdk.rift.errors import RiftUnavailable
 
     adapter, _client = _adapter_with_fake_client()
     adapter.rift_enabled = False
 
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tar:
-        info = tarfile.TarInfo("cfg")
-        info.size = 3
-        tar.addfile(info, io.BytesIO(b"abc"))
-    tar_bytes = buf.getvalue()
+    with pytest.raises(RiftUnavailable, match="legacy sandbox"):
+        async for _chunk in adapter.iter_archive_chunks("/work/app.py"):
+            pass
 
-    async def fake_stat(_path):
-        return {"mode": 0o040755}
-
-    async def fake_execute(action, cwd="/"):
-        assert "tar -C /work -cf - cfg | base64 -w0" in action["command"]
-        return {"returncode": 0, "output": base64.b64encode(tar_bytes).decode()}
-
-    adapter.archive_path_stat = fake_stat
-    adapter.execute = fake_execute
-
-    chunks = [c async for c in adapter.iter_archive_chunks("/work/cfg")]
-    assert b"".join(chunks) == tar_bytes
-
-
-@pytest.mark.asyncio
-async def test_legacy_cp_extracts_into_dirs_and_files():
-    """老沙箱 cp 上行：目录用 execute mkdir，普通文件用 files/write。"""
-    import io
-    import tarfile
-
-    adapter, client = _adapter_with_fake_client()
-    adapter.rift_enabled = False
-    executed = []
-    written = []
-
-    async def fake_execute(action, cwd="/"):
-        executed.append(action["command"])
-        return {"returncode": 0, "output": ""}
-
-    async def fake_write(sandbox_id, path, data):
-        written.append((sandbox_id, path, data))
-        return {}
-
-    adapter.execute = fake_execute
-    client.write_file = fake_write
-
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tar:
-        d = tarfile.TarInfo("logs")
-        d.type = tarfile.DIRTYPE
-        tar.addfile(d)
-        f = tarfile.TarInfo("logs/app.log")
-        f.size = 5
-        tar.addfile(f, io.BytesIO(b"hello"))
-
-    await adapter.put_archive("/data", buf.getvalue())
-    assert any("mkdir -p 'logs'" in cmd or "mkdir -p /data/logs" in cmd for cmd in executed)
-    assert written == [("sb-0123456789ab", "/data/logs/app.log", b"hello")]
-
-
-def test_pyromind_terminal_url_carries_command_and_size() -> None:
-    """``docker exec -it <cid> <cmd>`` must reach the PTY as an argv.
-
-    Without this the terminal side would open its login shell and the command
-    the user typed would be silently dropped.
-    """
-    from pyromind_sdk.terminal import build_terminal_websocket_url
-
-    url = build_terminal_websocket_url(
-        "https://api-us-west-2.pyromind.ai/api/v1",
-        "sb-0123456789ab",
-        cols=132,
-        rows=43,
-        command=["bash", "-l"],
-        cwd="/workspace",
-    )
-
-    assert url.startswith(
-        "wss://api-us-west-2.pyromind.ai/api/v1/sandboxes/sb-0123456789ab/terminal?"
-    )
-    assert "cols=132&rows=43" in url
-    assert "command=bash" in url
-
-
-@pytest.mark.asyncio
-async def test_legacy_put_archive_rejects_escaping_members():
-    """老沙箱 cp 上传：tar 里带 ../ 的成员必须在写盘前被拒绝。"""
-    import io
-    import tarfile
-
-    adapter, client = _adapter_with_fake_client()
-
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w") as tar:
-        data = b"pwned"
-        info = tarfile.TarInfo(name="../etc/cron.d/x")
-        info.size = len(data)
-        tar.addfile(info, io.BytesIO(data))
-
-    with pytest.raises(ValueError, match="unsafe path"):
-        await adapter._put_archive_legacy("/tmp/dest", buffer.getvalue())
-    client.write_file.assert_not_awaited()
+    with pytest.raises(RiftUnavailable, match="legacy sandbox"):
+        await adapter.put_archive("/data", b"")
 
 
 @pytest.mark.asyncio
