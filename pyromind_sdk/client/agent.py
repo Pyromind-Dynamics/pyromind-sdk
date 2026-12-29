@@ -14,9 +14,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .base import PyroMindClient, PyroMindAPIError
-from .async_base import PyroMindAsyncClient, PyroMindAsyncAPIError
-
+from .async_base import PyroMindAsyncAPIError, PyroMindAsyncClient
+from .base import PyroMindAPIError, PyroMindClient, payload_error_detail
 
 JsonDict = Dict[str, Any]
 
@@ -109,6 +108,8 @@ class AgentClient(PyroMindClient):
         deadline = _deadline(timeout)
         if isinstance(run, str):
             run = self.get_run(run)
+        else:
+            _validate_run(run, PyroMindAPIError)
         while run["status"] in ("queued", "running"):
             time.sleep(_delay(run, deadline))
             _check_time(run, deadline)
@@ -190,6 +191,8 @@ class AsyncAgentClient(PyroMindAsyncClient):
         deadline = _deadline(timeout)
         if isinstance(run, str):
             run = await self.get_run(run)
+        else:
+            _validate_run(run, PyroMindAsyncAPIError)
         while run["status"] in ("queued", "running"):
             await asyncio.sleep(_delay(run, deadline))
             _check_time(run, deadline)
@@ -231,7 +234,8 @@ def _studio(task_id, node_code):
         raise ValueError("任务编号应为正整数")
     target = {"kind": "studio_run", "task_id": str(task_id)}
     if node_code is not None:
-        if not isinstance(node_code, str) or not node_code.strip() or len(node_code) > 256:
+        node_code = node_code.strip() if isinstance(node_code, str) else ""
+        if not node_code or len(node_code) > 256:
             raise ValueError("请提供任务内的有效节点编码")
         target["node_code"] = node_code
     return {"skill": "diagnose-studio-run", "target": target}
@@ -287,6 +291,13 @@ def _hide_answer(_response):
 
 
 def _read_data(response, error_type, *, many=False):
+    if isinstance(response, dict) and response.get("success") is False:
+        code, detail = payload_error_detail(response)
+        raise error_type(
+            detail or "平台未能处理诊断请求",
+            response=response,
+            error_code=code or None,
+        )
     if not isinstance(response, dict) or response.get("success") is not True:
         raise error_type("平台未能处理诊断请求")
     data = response.get("data")
@@ -300,15 +311,20 @@ def _read_data(response, error_type, *, many=False):
 
 def _read_run(response, error_type, expected_id=None):
     run = _read_data(response, error_type)
-    if run.get("status") not in ("queued", "running", "completed", "failed"):
+    _validate_run(run, error_type)
+    if expected_id is not None and run["run_id"] != expected_id:
+        raise error_type("返回的诊断编号与查询不符")
+    return run
+
+
+def _validate_run(run, error_type):
+    if not isinstance(run, dict) or run.get("status") not in ("queued", "running", "completed", "failed"):
         raise error_type("缺少有效的诊断状态")
     try:
         _id(run.get("run_id"))
         _id(run.get("conversation_id"))
     except ValueError as error:
         raise error_type("平台返回的诊断或对话编号不合法") from error
-    if expected_id is not None and run["run_id"] != expected_id:
-        raise error_type("返回的诊断编号与查询不符")
     if run["status"] == "completed":
         message = run.get("message")
         if not isinstance(message, dict) or not isinstance(message.get("text"), str):
@@ -318,7 +334,6 @@ def _read_run(response, error_type, expected_id=None):
             raise error_type("平台未返回诊断失败的原因")
     elif type(run.get("poll_after_ms")) is not int or run["poll_after_ms"] < 250:
         raise error_type("平台未返回有效的查询间隔")
-    return run
 
 
 def _deadline(timeout):

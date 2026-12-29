@@ -41,6 +41,8 @@ def agent():
 @pytest.mark.parametrize("method,args,body", [
     ("diagnose_studio", (42, "10"), dict(skill="diagnose-studio-run",
         target=dict(kind="studio_run", task_id="42", node_code="10"))),
+    ("diagnose_studio", (42, "  10\t"), {"skill": "diagnose-studio-run",
+        "target": {"kind": "studio_run", "task_id": "42", "node_code": "10"}}),
     ("diagnose_studio", ("43",), dict(skill="diagnose-studio-run", target=dict(kind="studio_run", task_id="43"))),
     ("diagnose_instance", ("Sandbox", "sb-demo1"), dict(skill="diagnose-instance",
         target=dict(kind="instance", instance_type="Sandbox", instance_code="sb-demo1"))),
@@ -61,6 +63,7 @@ def test_submit_returns_immediately(agent, method, args, body):
 
 @pytest.mark.parametrize("method,args", [
     ("diagnose_studio", (0,)), ("diagnose_studio", ("42", "   ")),
+    ("diagnose_studio", ("42", " " + "x" * 257)),
     ("diagnose_instance", ("Other", "abc")), ("diagnose_instance", ("Sandbox", "../abc")),
     ("follow_up", ("c1", "")), ("follow_up", ("c1", "a" * 501)),
     ("get_run", ("../other",)), ("list_messages", ("a/b",)),
@@ -88,6 +91,46 @@ def test_wait_uses_server_interval_and_reuses_run(agent, monkeypatch):
     assert agent.wait_run(DONE) == DONE
     assert agent.wait_run(FAILED) == FAILED
     agent.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run", [
+    {}, {"status": "running"}, {"status": "running", "poll_after_ms": 250},
+    dict(QUEUED, poll_after_ms=0), dict(QUEUED, status="unknown"),
+    dict(DONE, message=None), dict(DONE, conversation_id="bad/id"),
+    dict(FAILED, failure_code=None),
+])
+async def test_wait_validates_restored_snapshot_before_polling(agent, run):
+    with pytest.raises(PyroMindAPIError):
+        agent.wait_run(run, timeout=0.001)
+    agent.get.assert_not_called()
+    async with AsyncAgentClient(**OPTS) as api:
+        api.get = AsyncMock()
+        with pytest.raises(PyroMindAsyncAPIError):
+            await api.wait_run(run, timeout=0.001)
+        api.get.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_business_failure_preserves_reason_without_logging_payload(agent, caplog):
+    error = {"code": "STUDIO_ACCESS_DENIED", "message": "拒绝访问 Bearer mock-private-key"}
+    body = {"success": False, "error": error, "data": {"text": "private-answer"}}
+    agent.post.return_value = body
+    with pytest.raises(PyroMindAPIError) as sync_error:
+        agent.diagnose_studio("42", request_id="request1")
+    assert sync_error.value.client_request_id == "request1"
+    assert sync_error.value.response == body
+    async with AsyncAgentClient(**OPTS) as api:
+        nested = {"success": False, "detail": {"error": error}}
+        api.post = AsyncMock(return_value=nested)
+        with pytest.raises(PyroMindAsyncAPIError) as async_error:
+            await api.subscribe_recheck("c1")
+        assert async_error.value.response == nested
+    for exc in (sync_error.value, async_error.value):
+        assert exc.error_code == "STUDIO_ACCESS_DENIED"
+        assert "拒绝访问" in str(exc)
+        assert "mock-private-key" not in str(exc) + caplog.text
+        assert "private-answer" not in str(exc) + caplog.text
 
 
 def test_resumable_timeout_and_history(agent):
@@ -145,12 +188,13 @@ async def test_async_uses_the_same_wire_format_and_closes(monkeypatch):
         api.get = AsyncMock(return_value=reply(DONE))
         delay = AsyncMock()
         monkeypatch.setattr(asyncio, "sleep", delay)
-        await api.diagnose_studio("42", "10")
+        await api.diagnose_studio("42", " 10 ")
         await api.diagnose_instance("Inference", "inf-start1")
         await api.diagnose_chat("inf-demo1", "a1", REPORT)
         await api.follow_up("c1", "why?")
         run = await api.recheck("c1")
         bodies = [call.kwargs["json_data"] for call in api.post.await_args_list]
+        assert bodies[0]["target"]["node_code"] == "10"
         assert len({body["client_request_id"] for body in bodies}) == 5
         assert bodies[2]["report"] == REPORT and bodies[3]["operation"] == "follow_up"
         assert await api.wait_run(run) == DONE
