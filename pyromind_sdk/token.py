@@ -83,9 +83,14 @@ def _rejected_message(
     脱敏。404 基本等于基址漏了 ``/api/v1`` 前缀——门户只在
     ``/api/v1/auth/token`` 提供该路由。这里只补归因，不自动改写基址。
     """
-    message = f"{action} rejected (HTTP {status}) at {url}"
     if detail:
-        message += f": {detail}"
+        # **原因必须放在地址之前**（2026-12-17 线上问题）：换票地址以
+        # `/auth/token` 结尾，紧接 `: <原因>` 会被日志脱敏的
+        # “敏感键 = 值”规则命中（`token:` + 值），把原因整段抹成 `***`——
+        # 调用方只看到 HTTP 403，不知道是账号被停用还是集群无权限。
+        message = f"{action} rejected (HTTP {status}): {detail} (at {url})"
+    else:
+        message = f"{action} rejected (HTTP {status}) at {url}"
     if status == 404:
         message += (
             " — the base URL must include the API version prefix, e.g. "

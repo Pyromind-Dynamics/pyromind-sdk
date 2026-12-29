@@ -19,6 +19,8 @@ from .evaluation import (
     EvaluationRunTimeout,
 )
 from .profile import ProfileClient
+from .sub_account import SubAccountClient
+from .sub_account_assignment import SubAccountAssignmentClient
 from .storage_api import FileShareResource, StorageAPIClient
 from .client import PyroMindAPIClient
 from .workflow import (
@@ -75,6 +77,8 @@ __all__ = [
     "EvaluationRunTimeout",
     "EvaluationAsset",
     "ProfileClient",
+    "SubAccountClient",
+    "SubAccountAssignmentClient",
     "StorageAPIClient",
     "FileShareResource",
     "PyroMindAPIClient",
