@@ -1218,9 +1218,9 @@ def _display_status(c: Any) -> str:
         return "failed"
     if s in {"running", "up", "ready"}:
         return "running"
-    if s in {"stopped", "paused", "suspended", "exited", "succeeded", "success", "terminated", "notfound"}:
+    if s in {"stopped", "paused", "exited", "succeeded", "success", "terminated", "notfound"}:
         return "stopped"
-    if s in {"pending", "created", "unknown", "starting"}:
+    if s in {"pending", "created", "unknown", "starting", "suspended"}:
         return "pending"
     if c.state == ContainerState.DEAD:
         return "failed"
@@ -1394,7 +1394,6 @@ def _status_word_from_phase(phase: Any) -> str | None:
     if value in {
         "stopped",
         "paused",
-        "suspended",
         "exited",
         "succeeded",
         "success",
@@ -3416,16 +3415,90 @@ async def restart_container(request: web.Request) -> web.Response:
     await _refresh_record_state(record, store)
     # restart 没有 --checkpoint 参数：一律冷启动，不沿用上次快照 tag。
     if record.kube_env is not None and hasattr(record.kube_env, "restart"):
-        try:
-            await call_environment_method(record.kube_env, "restart")
-        except Exception as exc:
-            return _err(
-                500,
-                f"restart backend failed: {format_exception_message(exc)}",
-            )
-        await store.set_state(record, ContainerState.RUNNING)
-        record.error = None
-        record.finished_at = None
+        kube_env = record.kube_env
+        async with record.lock:
+            await _stop_port_forward(record)
+            try:
+                await call_environment_method(kube_env, "restart")
+            except Exception as exc:
+                record.error = format_exception_message(exc)
+                await store.set_state(record, ContainerState.DEAD)
+                logger.error("restart failed: %s", record.error)
+                logger.debug("restart failed detail", exc_info=True)
+                return _err(
+                    500,
+                    f"restart backend failed: {format_exception_message(exc)}",
+                )
+            record.error = None
+            record.finished_at = None
+            record.started_at = time.time()
+            record.exit_code = 0
+            record.sandbox_id = getattr(kube_env, "sandbox_id", None)
+            record.sandbox_status = getattr(kube_env, "sandbox_status", None)
+            record.pod_name = getattr(kube_env, "pod_name", None) or record.pod_name
+            if record.sandbox_id:
+                set_mapping(record.id, record.sandbox_id)
+            ready_timeout = float(getattr(record, "ready_timeout", 600) or 600)
+            try:
+                ready_status = await _wait_container_ready(
+                    record, timeout=ready_timeout
+                )
+            except Exception as exc:
+                record.error = format_exception_message(exc)
+                await store.set_state(record, ContainerState.DEAD)
+                logger.error(
+                    "restart readiness wait failed; keeping sandbox %s for "
+                    "inspection (`docker rm` to delete): %s",
+                    record.sandbox_id or record.id[:12],
+                    record.error,
+                )
+                logger.debug("restart readiness detail", exc_info=True)
+                return _err(500, format_exception_message(exc))
+            if ready_status == "failed":
+                record.error = _sandbox_start_failure(kube_env)
+                await store.set_state(record, ContainerState.DEAD)
+                logger.error(
+                    "sandbox failed to restart; keeping sandbox %s for inspection "
+                    "(`docker rm` to delete): %s",
+                    record.sandbox_id or record.id[:12],
+                    record.error,
+                )
+                return _err(500, record.error)
+            if ready_status == "stopped":
+                record.finished_at = time.time()
+                await store.set_state(record, ContainerState.EXITED)
+            else:
+                try:
+                    await _start_port_forward(record)
+                except Exception as exc:
+                    try:
+                        await call_environment_method(kube_env, "cleanup")
+                    except Exception:
+                        logger.exception("restart cleanup failed")
+                    _forget_backend_sandbox(record)
+                    record.error = format_exception_message(exc)
+                    await store.set_state(record, ContainerState.DEAD)
+                    logger.exception("port publish failed on restart")
+                    return _err(500, format_exception_message(exc))
+                rift_error = await _ensure_rift_for_record(record)
+                if rift_error is not None:
+                    try:
+                        await _stop_port_forward(record)
+                    except Exception:
+                        logger.debug(
+                            "stop port forward after restart rift failure failed",
+                            exc_info=True,
+                        )
+                    try:
+                        await call_environment_method(kube_env, "cleanup")
+                    except Exception:
+                        logger.exception("restart cleanup failed")
+                    _forget_backend_sandbox(record)
+                    record.finished_at = time.time()
+                    await store.set_state(record, ContainerState.DEAD)
+                    return rift_error
+                await store.set_state(record, ContainerState.RUNNING)
+                _spawn_pod_watch(request.app, record.id)
         await _emit(request, action="restart", record=record)
         return _empty(204)
 

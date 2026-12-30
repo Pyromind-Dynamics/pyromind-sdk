@@ -224,10 +224,30 @@ def test_stop_only_pauses():
     client.delete.assert_not_called()
 
 
-def test_phase_from_status_treats_suspended_as_stopped():
+def test_phase_from_status_treats_suspended_as_intermediate():
     adapter, _ = _adapter_with_fake_client()
+    adapter._terminal_phase = None
 
-    assert adapter._phase_from_status("suspended") == "Succeeded"
+    assert adapter._phase_from_status("suspended") == "Pending"
+    assert adapter.is_terminal is False
+    assert adapter._phase_from_status("stopped") == "Succeeded"
+    assert adapter.is_terminal is True
+
+
+def test_display_status_treats_suspended_as_pending():
+    record = _record("custom")
+    record.kube_env.rift_ready = True
+    record.kube_env.sandbox_status = "suspended"
+
+    assert _display_status(record) == "pending"
+    assert _display_status_text(record) == "Created"
+
+
+def test_status_word_from_phase_treats_suspended_as_intermediate():
+    from ..aio_server import _status_word_from_phase
+
+    assert _status_word_from_phase("suspended") is None
+    assert _status_word_from_phase("Pending") is None
 
 
 def test_cleanup_pauses_before_delete(monkeypatch):
@@ -486,6 +506,7 @@ def test_running_container_is_pending_until_rift_is_ready() -> None:
 
 def test_container_state_from_status_hides_pending_from_running_ps() -> None:
     assert _container_state_from_status("Pending") == ContainerState.CREATED
+    assert _container_state_from_status("Suspended") == ContainerState.CREATED
     assert _container_state_from_status("running") == ContainerState.RUNNING
     assert _container_state_from_status("Stopped") == ContainerState.EXITED
 

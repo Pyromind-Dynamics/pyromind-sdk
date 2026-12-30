@@ -850,6 +850,156 @@ async def test_restart_agent_cold_starts_without_snapshot_tag(
     assert calls[-1]["env"] == {}
 
 
+def _pyromind_restart_env(pod_name: str, statuses: list[str]):
+    """真实 PyromindSDK 实例（mock 掉网络方法），用于覆盖 restart_container 的 PyromindSDK 分支。"""
+    import logging
+
+    from ..backend.pyromind_sdk_env import PyromindSDK
+
+    adapter = PyromindSDK.__new__(PyromindSDK)
+    adapter.logger = logging.getLogger("docker_rt.test.restart")
+    adapter.sandbox_id = pod_name
+    adapter.pod_name = pod_name
+    adapter.name = "agent-restart"
+    adapter.sandbox_status = "Running"
+    adapter.sandbox_type = "agent"
+    adapter.rift_enabled = True
+    adapter.rift_ready = False
+    adapter._rift_client = None
+    adapter._terminal_phase = None
+    adapter._exit_code = 0
+    adapter._phase_refreshed_at = 0.0
+    adapter.fail_reason = ""
+    remaining = list(statuses)
+
+    async def _get_sandbox(*args, **kwargs):
+        status = remaining.pop(0) if remaining else "Running"
+        return SimpleNamespace(
+            status=status,
+            fail_reason="",
+            rift_enabled=True,
+            rift_password="pwd",
+        )
+
+    client = MagicMock()
+    client.get_sandbox = AsyncMock(side_effect=_get_sandbox)
+    adapter._client = client
+
+    async def _restart():
+        adapter.sandbox_status = "Suspended"
+        adapter.rift_ready = False
+        adapter._terminal_phase = None
+
+    adapter.restart = AsyncMock(side_effect=_restart)
+    adapter.cleanup = AsyncMock()
+    adapter.connect_rift = AsyncMock(side_effect=lambda: setattr(adapter, "rift_ready", True))
+    return adapter, client
+
+
+async def _seed_pyromind_record(app, adapter):
+    from ..backend.store import ContainerRecord, ContainerState
+
+    record = ContainerRecord(
+        id="r" * 64,
+        name="agent-restart",
+        image="ubuntu:22.04",
+        state=ContainerState.RUNNING,
+        kube_env=adapter,
+        sandbox_id=adapter.sandbox_id,
+        sandbox_status="Running",
+        ready_timeout=5,
+    )
+    app["store"]._containers[record.id] = record
+    app["store"]._names[record.name] = record.id
+    return record
+
+
+@pytest.mark.asyncio
+async def test_restart_waits_through_suspended_until_running_and_rift_ready(
+    aiohttp_client, monkeypatch
+):
+    """restart 必须等 Running 并连上 rift 后才返回 204，中间态 suspended 不能提前返回。"""
+    from .. import aio_server as mod
+    from ..backend.store import ContainerState
+
+    app = mod.create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    monkeypatch.setattr(mod, "_container_ready_poll_interval", lambda: 0.01)
+    # 首次刷新 + 首次等待都看到 Suspended，随后才 Running
+    adapter, backend_client = _pyromind_restart_env(
+        "sb-agent-restart", ["Suspended", "Suspended", "Running"]
+    )
+    record = await _seed_pyromind_record(app, adapter)
+
+    resp = await client.post(f"/containers/{record.id}/restart")
+
+    assert resp.status == 204, await resp.text()
+    adapter.restart.assert_awaited_once()
+    assert adapter.connect_rift.await_count == 1
+    assert backend_client.get_sandbox.await_count >= 3
+    assert record.state == ContainerState.RUNNING
+    assert adapter.sandbox_status == "running"
+
+
+@pytest.mark.asyncio
+async def test_start_waits_through_suspended_until_running_and_rift_ready(
+    aiohttp_client, monkeypatch
+):
+    """start/resume 必须穿过 suspended 中间态，Running 后再做 rift Ping 门禁。"""
+    from .. import aio_server as mod
+    from ..backend.store import ContainerState
+
+    app = mod.create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    monkeypatch.setattr(mod, "_container_ready_poll_interval", lambda: 0.01)
+    adapter, backend_client = _pyromind_restart_env(
+        "sb-agent-start", ["Suspended", "Suspended", "Running"]
+    )
+
+    async def _resume(*args, **kwargs):
+        adapter.sandbox_status = "Suspended"
+        adapter.rift_ready = False
+        adapter._terminal_phase = None
+
+    adapter.resume = AsyncMock(side_effect=_resume)
+    record = await _seed_pyromind_record(app, adapter)
+    record.state = ContainerState.EXITED
+
+    resp = await client.post(f"/containers/{record.id}/start")
+
+    assert resp.status == 204, await resp.text()
+    adapter.resume.assert_awaited_once()
+    assert adapter.connect_rift.await_count == 1
+    assert backend_client.get_sandbox.await_count >= 3
+    assert record.state == ContainerState.RUNNING
+    assert adapter.sandbox_status == "running"
+
+
+@pytest.mark.asyncio
+async def test_restart_returns_503_when_rift_not_ready(aiohttp_client, monkeypatch):
+    """start/restart 成功前必须通过 rift Ping 门禁：连不上直接 503，不能报 204。"""
+    from pyromind_sdk.rift.errors import RiftUnavailable
+
+    from .. import aio_server as mod
+    from ..backend.store import ContainerState
+
+    app = mod.create_aio_app(run_reconcile=False)
+    client = await aiohttp_client(app)
+    monkeypatch.setattr(mod, "_container_ready_poll_interval", lambda: 0.01)
+    adapter, _ = _pyromind_restart_env(
+        "sb-agent-restart", ["Running", "Suspended", "Running"]
+    )
+    adapter.connect_rift = AsyncMock(side_effect=RiftUnavailable("rift not ready"))
+    record = await _seed_pyromind_record(app, adapter)
+
+    resp = await client.post(f"/containers/{record.id}/restart")
+
+    assert resp.status == 503
+    body = await resp.json()
+    assert "RIFT_UNAVAILABLE" in body["message"]
+    assert record.state == ContainerState.DEAD
+
+
 @pytest.mark.asyncio
 async def test_kill_then_plain_start_cold_starts_agent(
     aiohttp_client, monkeypatch

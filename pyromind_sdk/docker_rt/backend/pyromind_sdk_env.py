@@ -1157,7 +1157,10 @@ class PyromindSDK:
             return "Running"
         if status == "notfound":
             return "NotFound"
-        if status in {"stopped", "paused", "suspended"}:
+        if status == "suspended":
+            # Actor 创建/恢复前会短暂 SUSPENDED 再自动 resume，不是终态。
+            return "Pending"
+        if status in {"stopped", "paused"}:
             self._terminal_phase = "Succeeded"
             return "Succeeded"
         if status in {"failed", "error"}:
