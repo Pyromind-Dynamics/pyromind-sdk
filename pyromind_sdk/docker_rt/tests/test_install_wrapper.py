@@ -392,7 +392,7 @@ def test_wrapper_normalizes_unitless_memory_to_gi(
     branch for a suffix-less value is `return int64(size), nil`. So
     ``--memory=0.23`` is ``int64(0.23)`` = 0 bytes, which Docker reads as "no
     memory limit": the sandbox then quietly falls back to docker-rt's default of
-    2Gi, and the user who asked for 0.23 gets 2Gi with no error anywhere.
+    8Gi, and the user who asked for 0.23 gets 8Gi with no error anywhere.
 
     Docker cannot be made to tell the two apart afterwards - a missing ``-m`` and
     ``-m 0.23`` both arrive as ``HostConfig.Memory = 0`` - so the wrapper's argv
@@ -852,3 +852,67 @@ def test_wrapper_requires_a_build_tag(
         proc = run(argv)
         assert proc.returncode == 0, (argv, proc.stderr)
         assert log.exists(), argv
+
+
+def test_wrapper_allows_only_supported_checkpoint_subcommands(
+    monkeypatch: MonkeyPatch, tmp_path
+) -> None:
+    if shutil.which("bash") is None:
+        pytest.skip("bash is not available")
+
+    wrapper = tmp_path / "docker"
+    fake_docker = tmp_path / "fake-docker"
+    log = tmp_path / "calls.log"
+    fake_docker.write_text(
+        "#!/usr/bin/env bash\n"
+        'for a in "$@"; do echo "ARG:$a" >> "$FAKE_LOG"; done\n',
+        encoding="utf-8",
+    )
+    fake_docker.chmod(fake_docker.stat().st_mode | stat.S_IXUSR)
+
+    monkeypatch.setattr(mod, "WRAPPER_PATH", wrapper)
+    monkeypatch.setattr(mod, "WRAPPER_DIR", tmp_path)
+    monkeypatch.setattr(mod, "find_real_docker", lambda: str(fake_docker))
+    monkeypatch.setattr(mod, "_shell_rc_path", lambda: tmp_path / "rc")
+    mod.install_wrapper()
+
+    def run(*argv: str) -> subprocess.CompletedProcess:
+        log.unlink(missing_ok=True)
+        return subprocess.run(
+            ["bash", str(wrapper), *argv],
+            env={
+                "PATH": "/usr/bin:/bin",
+                "FAKE_LOG": str(log),
+                "DOCKER_HOST": "unix:///tmp/docker-rt.sock",
+            },
+            capture_output=True,
+            text=True,
+        )
+
+    for sub in ("create", "ls", "rm"):
+        res = run("checkpoint", sub, "c", "cp-1")
+        assert res.returncode == 0, res.stderr
+        assert log.exists(), sub
+
+    for sub in ("inspect", "list", "restore"):
+        res = run("checkpoint", sub, "c")
+        assert res.returncode == 1
+        assert "supported subcommands: create, ls, rm" in res.stderr
+        assert not log.exists(), sub
+
+    res = run("checkpoint")
+    assert res.returncode == 1
+    assert "requires one of: create, ls, rm" in res.stderr
+    assert not log.exists()
+
+    # 选项带独立取值（不是子命令）：原样交给真实 docker CLI。
+    res = run(
+        "checkpoint",
+        "--checkpoint-dir",
+        "/var/lib/docker/checkpoints",
+        "create",
+        "c",
+        "cp-1",
+    )
+    assert res.returncode == 0, res.stderr
+    assert log.exists()

@@ -185,6 +185,17 @@ def test_restart_pauses_then_resumes():
     client.resume.assert_called_once_with("sb-0123456789ab")
 
 
+def test_restart_ignores_remembered_snapshot_tag_and_cold_starts():
+    adapter, client = _adapter_with_fake_client()
+    adapter.snapshot_tag = "cp-1"
+    client.resume.return_value = MagicMock()
+
+    asyncio.run(adapter.restart())
+
+    client.pause.assert_called_once_with("sb-0123456789ab")
+    client.resume.assert_called_once_with("sb-0123456789ab")
+
+
 def test_resume_binds_response():
     adapter, client = _adapter_with_fake_client()
     response = MagicMock()
@@ -211,6 +222,32 @@ def test_stop_only_pauses():
 
     client.pause.assert_called_once_with("sb-0123456789ab")
     client.delete.assert_not_called()
+
+
+def test_phase_from_status_treats_suspended_as_intermediate():
+    adapter, _ = _adapter_with_fake_client()
+    adapter._terminal_phase = None
+
+    assert adapter._phase_from_status("suspended") == "Pending"
+    assert adapter.is_terminal is False
+    assert adapter._phase_from_status("stopped") == "Succeeded"
+    assert adapter.is_terminal is True
+
+
+def test_display_status_treats_suspended_as_pending():
+    record = _record("custom")
+    record.kube_env.rift_ready = True
+    record.kube_env.sandbox_status = "suspended"
+
+    assert _display_status(record) == "pending"
+    assert _display_status_text(record) == "Created"
+
+
+def test_status_word_from_phase_treats_suspended_as_intermediate():
+    from ..aio_server import _status_word_from_phase
+
+    assert _status_word_from_phase("suspended") is None
+    assert _status_word_from_phase("Pending") is None
 
 
 def test_cleanup_pauses_before_delete(monkeypatch):
@@ -469,6 +506,7 @@ def test_running_container_is_pending_until_rift_is_ready() -> None:
 
 def test_container_state_from_status_hides_pending_from_running_ps() -> None:
     assert _container_state_from_status("Pending") == ContainerState.CREATED
+    assert _container_state_from_status("Suspended") == ContainerState.CREATED
     assert _container_state_from_status("running") == ContainerState.RUNNING
     assert _container_state_from_status("Stopped") == ContainerState.EXITED
 
@@ -615,7 +653,7 @@ def test_put_archive_rejects_path_traversal() -> None:
     client.write_file.assert_not_called()
 
 
-def test_create_defaults_to_1c2g_without_gpu(monkeypatch: MonkeyPatch) -> None:
+def test_create_defaults_to_1c8g_without_gpu(monkeypatch: MonkeyPatch) -> None:
     import pyromind_sdk.docker_rt.backend.pyromind_sdk_env as env_mod
 
     client = MagicMock()
@@ -624,7 +662,7 @@ def test_create_defaults_to_1c2g_without_gpu(monkeypatch: MonkeyPatch) -> None:
         name="demo",
         type=SandboxType.CUSTOM,
         status="creating",
-        resources=ResourceConfig(cpu="1", memory="2Gi"),
+        resources=ResourceConfig(cpu="1", memory="8Gi"),
     ))
     monkeypatch.setattr(env_mod, "get_sandbox_client", lambda: client)
 
@@ -635,7 +673,7 @@ def test_create_defaults_to_1c2g_without_gpu(monkeypatch: MonkeyPatch) -> None:
 
     request = client.create.call_args.args[0]
     assert request.resources.cpu == "1"
-    assert request.resources.memory == "2Gi"
+    assert request.resources.memory == "8Gi"
     assert request.resources.gpu is None
     assert request.resources.gpu_card is None
 
@@ -785,7 +823,8 @@ def test_list_item_marks_sandbox_type() -> None:
     )
     item = _to_list_item(record)
 
-    assert item["Labels"]["docker-rt.type"] == "osworld"
+    assert item["Labels"]["sandbox-type"] == "osworld"
+    assert "docker-rt.type" not in item["Labels"]
     assert item["Labels"]["docker-rt.created"] == str(int(record.created))
 
 
@@ -956,12 +995,13 @@ def test_inspect_includes_sandbox_api_fields(monkeypatch: MonkeyPatch) -> None:
     assert insp["uid"] == "u-1"
     assert insp["system_image_path"] == "/sys/img"
     assert insp["screen_size"]["width"] == 1280
-def test_legacy_docker_rt_type_label_filter_still_works() -> None:
-    filters = _parse_filters(json.dumps({"label": ["docker-rt.type=osworld"]}))
+def test_sandbox_type_label_filter_matches_container_type() -> None:
+    filters = _parse_filters(json.dumps({"label": ["sandbox-type=agent"]}))
 
     assert _has_type_filter(filters) is True
-    assert _matches_filters(_record("osworld"), filters) is True
+    assert _matches_filters(_record("agent"), filters) is True
     assert _matches_filters(_record("custom"), filters) is False
+    assert _matches_filters(_record("osworld"), filters) is False
 
 
 def test_standard_filters_match_record() -> None:
@@ -1098,6 +1138,7 @@ def test_inspect_standard_mode_is_default(
     assert result["Id"] == "local-container-id"
     assert result["Name"] == "/demo"
     assert result["Config"]["Labels"]["docker-rt.sandbox-id"] == "sb-different"
+    assert result["Config"]["Labels"]["sandbox-type"] == "custom"
     assert "id" not in result.keys()
     assert "name" not in result.keys()
 
@@ -1517,59 +1558,30 @@ def test_assembly_transport_failure_retries_once(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_legacy_sandbox_exec_stream_uses_middleware_ws():
-    """老沙箱（rift_enabled=False）exec 回退 middleware exec-stream WS。"""
-    from types import SimpleNamespace
+async def test_legacy_sandbox_exec_stream_rejected_without_rift():
+    """老沙箱也不能回退 middleware exec-stream：exec 只走 rift。"""
+    from pyromind_sdk.rift.errors import RiftUnavailable
 
-    adapter, client = _adapter_with_fake_client()
+    adapter, _client = _adapter_with_fake_client()
     adapter.rift_enabled = False
     adapter.rift_ready = False
-    seen = {}
 
-    async def fake_stream(
-        sandbox_id, command, cwd="", timeout=None, tty=False, **kwargs
-    ):
-        seen.update(
-            sandbox_id=sandbox_id,
-            command=command,
-            cwd=cwd,
-            tty=tty,
-            use_rift=kwargs.get("use_rift"),
-        )
-        yield SimpleNamespace(type="stdout", data=b"ok\n")
-        yield SimpleNamespace(type="exit", data="", returncode=0)
-
-    client.exec_command_stream = fake_stream
-
-    chunks = [c async for c in adapter.iter_exec_stream(["echo", "hi"], cwd="/w")]
-    assert [c.type for c in chunks] == ["stdout", "exit"]
-    assert seen["sandbox_id"] == "sb-0123456789ab"
-    assert seen["command"] == ["echo", "hi"]
-    assert seen["cwd"] == "/w"
-    assert seen["use_rift"] is False
+    with pytest.raises(RiftUnavailable, match="retry shortly"):
+        async for _chunk in adapter.iter_exec_stream(["echo", "hi"], cwd="/w"):
+            pass
 
 
 @pytest.mark.asyncio
-async def test_legacy_sandbox_execute_collects_platform_output():
-    from types import SimpleNamespace
+async def test_legacy_sandbox_execute_rejected_without_rift():
+    """execute 同样只走 rift：老沙箱未注入 rift 时返回可重试错误。"""
+    from pyromind_sdk.rift.errors import RiftUnavailable
 
-    adapter, client = _adapter_with_fake_client()
+    adapter, _client = _adapter_with_fake_client()
     adapter.rift_enabled = False
     adapter.rift_ready = False
 
-    async def fake_stream(
-        sandbox_id, command, cwd="", timeout=None, tty=False, **kwargs
-    ):
-        yield SimpleNamespace(type="stdout", data=b"hi\n")
-        yield SimpleNamespace(type="stderr", data=b"warn\n")
-        yield SimpleNamespace(type="exit", data="", returncode=3)
-
-    client.exec_command_stream = fake_stream
-
-    result = await adapter.execute({"command": "echo hi"})
-    assert result["returncode"] == 3
-    assert result["output"] == "hi\n"
-    assert result["stderr"] == "warn\n"
+    with pytest.raises(RiftUnavailable, match="retry shortly"):
+        await adapter.execute({"command": "echo hi"})
 
 
 @pytest.mark.asyncio
@@ -1607,234 +1619,69 @@ async def test_legacy_sandbox_is_not_gated_as_pending():
     assert _display_status(record) == "running"
 
 @pytest.mark.asyncio
-async def test_terminal_channel_selection_for_pyromind_sandboxes():
-    """交互 exec 的通道选择：老沙箱→legacy，rift 就绪→rift，新沙箱未就绪→unavailable。"""
-    from ..aio_server import _pyromind_terminal_channel
-    from ..backend.pyromind_sdk_env import PyromindSDK
-
-    # 非 PyromindSDK 适配器走 attach 路径，调用点已有 isinstance 守卫，
-    # 这里不再有 native 分支。
-    env = PyromindSDK.__new__(PyromindSDK)
-    env.rift_enabled = False
-    env.rift_ready = False
-    assert _pyromind_terminal_channel(env) == "legacy"
-
-    env.rift_enabled = True
-    env.rift_ready = True
-    assert _pyromind_terminal_channel(env) == "rift"
-
-    env.rift_ready = False
-    assert _pyromind_terminal_channel(env) == "unavailable"
-
-
-@pytest.mark.asyncio
-async def test_legacy_cp_downloads_a_single_file_as_tar():
-    """老沙箱 cp 下行（单文件）：files/read 取内容后打包成 tar。"""
-    import io
-    import tarfile
-
-    adapter, client = _adapter_with_fake_client()
-    adapter.rift_enabled = False
-
-    async def fake_stat(_path):
-        return {"mode": 0o100644}
-
-    async def fake_read(sandbox_id, path):
-        assert (sandbox_id, path) == ("sb-0123456789ab", "/work/app.py")
-        return b"print('hi')\n"
-
-    adapter.archive_path_stat = fake_stat
-    client.read_file = fake_read
-
-    chunks = [c async for c in adapter.iter_archive_chunks("/work/app.py")]
-    payload = b"".join(chunks)
-    with tarfile.open(fileobj=io.BytesIO(payload)) as tar:
-        names = tar.getnames()
-        assert names == ["app.py"]
-        assert tar.extractfile("app.py").read() == b"print('hi')\n"
-
-
-@pytest.mark.asyncio
-async def test_legacy_cp_downloads_a_directory_via_execute():
-    """老沙箱 cp 下行（目录）：经 execute 跑 tar，输出 base64 解码即 tar 字节。"""
-    import base64
-    import io
-    import tarfile
+async def test_legacy_sandbox_archive_rejected_without_rift():
+    """老沙箱没有 rift-client：cp 文件通道同样拒绝，不再回退 middleware 文件 API。"""
+    from pyromind_sdk.rift.errors import RiftUnavailable
 
     adapter, _client = _adapter_with_fake_client()
     adapter.rift_enabled = False
 
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tar:
-        info = tarfile.TarInfo("cfg")
-        info.size = 3
-        tar.addfile(info, io.BytesIO(b"abc"))
-    tar_bytes = buf.getvalue()
+    with pytest.raises(RiftUnavailable, match="legacy sandbox"):
+        async for _chunk in adapter.iter_archive_chunks("/work/app.py"):
+            pass
 
-    async def fake_stat(_path):
-        return {"mode": 0o040755}
-
-    async def fake_execute(action, cwd="/"):
-        assert "tar -C /work -cf - cfg | base64 -w0" in action["command"]
-        return {"returncode": 0, "output": base64.b64encode(tar_bytes).decode()}
-
-    adapter.archive_path_stat = fake_stat
-    adapter.execute = fake_execute
-
-    chunks = [c async for c in adapter.iter_archive_chunks("/work/cfg")]
-    assert b"".join(chunks) == tar_bytes
+    with pytest.raises(RiftUnavailable, match="legacy sandbox"):
+        await adapter.put_archive("/data", b"")
 
 
 @pytest.mark.asyncio
-async def test_legacy_cp_extracts_into_dirs_and_files():
-    """老沙箱 cp 上行：目录用 execute mkdir，普通文件用 files/write。"""
-    import io
-    import tarfile
+@pytest.mark.parametrize("sandbox_type", ["custom", "agent"])
+async def test_rift_not_ready_exec_does_not_fall_back_to_middleware(
+    sandbox_type, caplog
+):
+    """所有类型 rift 未就绪都拒绝 middleware 回退，返回可重试错误。"""
+    from pyromind_sdk.rift.errors import RiftUnavailable
 
-    adapter, client = _adapter_with_fake_client()
-    adapter.rift_enabled = False
-    executed = []
-    written = []
-
-    async def fake_execute(action, cwd="/"):
-        executed.append(action["command"])
-        return {"returncode": 0, "output": ""}
-
-    async def fake_write(sandbox_id, path, data):
-        written.append((sandbox_id, path, data))
-        return {}
-
-    adapter.execute = fake_execute
-    client.write_file = fake_write
-
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tar:
-        d = tarfile.TarInfo("logs")
-        d.type = tarfile.DIRTYPE
-        tar.addfile(d)
-        f = tarfile.TarInfo("logs/app.log")
-        f.size = 5
-        tar.addfile(f, io.BytesIO(b"hello"))
-
-    await adapter.put_archive("/data", buf.getvalue())
-    assert any("mkdir -p 'logs'" in cmd or "mkdir -p /data/logs" in cmd for cmd in executed)
-    assert written == [("sb-0123456789ab", "/data/logs/app.log", b"hello")]
-
-
-def test_pyromind_terminal_exchange_uses_portal_base(
-    monkeypatch: MonkeyPatch,
-) -> None:
-    from ..aio_server import _pyromind_terminal_exchange
-
-    monkeypatch.setenv(
-        "PYROMIND_BASE_URL", "https://api-portal.pyromind.ai/api/v1"
-    )
-    monkeypatch.delenv("PYROMIND_API_KEY", raising=False)
-    monkeypatch.setenv("PYROMIND_CLUSTER", "us-west-2")
-
-    base, cluster, api_key = _pyromind_terminal_exchange()
-
-    assert base == "https://api-portal.pyromind.ai/api/v1"
-    assert cluster == "us-west-2"
-    assert api_key == ""
-
-
-def test_pyromind_terminal_url_carries_command_and_size() -> None:
-    """``docker exec -it <cid> <cmd>`` must reach the PTY as an argv.
-
-    Without this the terminal side would open its login shell and the command
-    the user typed would be silently dropped.
-    """
-    from pyromind_sdk.terminal import build_terminal_websocket_url
-
-    url = build_terminal_websocket_url(
-        "https://api-us-west-2.pyromind.ai/api/v1",
-        "sb-0123456789ab",
-        cols=132,
-        rows=43,
-        command=["bash", "-l"],
-        cwd="/workspace",
-    )
-
-    assert url.startswith(
-        "wss://api-us-west-2.pyromind.ai/api/v1/sandboxes/sb-0123456789ab/terminal?"
-    )
-    assert "cols=132&rows=43" in url
-    assert "command=bash" in url
-
-
-@pytest.mark.asyncio
-async def test_legacy_put_archive_rejects_escaping_members():
-    """老沙箱 cp 上传：tar 里带 ../ 的成员必须在写盘前被拒绝。"""
-    import io
-    import tarfile
-
-    adapter, client = _adapter_with_fake_client()
-
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w") as tar:
-        data = b"pwned"
-        info = tarfile.TarInfo(name="../etc/cron.d/x")
-        info.size = len(data)
-        tar.addfile(info, io.BytesIO(data))
-
-    with pytest.raises(ValueError, match="unsafe path"):
-        await adapter._put_archive_legacy("/tmp/dest", buffer.getvalue())
-    client.write_file.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_rift_not_ready_exec_falls_back_to_middleware(caplog):
-    """rift 未就绪：exec 静默回退 middleware，只留一行 WARNING。"""
-    adapter, client = _adapter_with_fake_client()
+    adapter, _client = _adapter_with_fake_client()
+    adapter.sandbox_type = sandbox_type
     adapter.rift_enabled = True
     adapter.rift_ready = False
-    calls = []
-
-    async def fake_stream(sandbox_id, command, cwd="", timeout=None, tty=False, **kw):
-        calls.append(kw.get("use_rift"))
-        yield SimpleNamespace(type="stdout", data=b"ok\n")
-        yield SimpleNamespace(type="exit", data="", returncode=0)
-
-    client.exec_command_stream = fake_stream
 
     with caplog.at_level(logging.WARNING, logger="docker_rt.test"):
-        chunks = [c async for c in adapter.iter_exec_stream(["echo", "hi"])]
+        with pytest.raises(RiftUnavailable, match="retry shortly"):
+            async for _chunk in adapter.iter_exec_stream(["echo", "hi"]):
+                pass
 
-    assert [c.type for c in chunks] == ["stdout", "exit"]
-    assert calls == [False]
+    assert any("refused middleware fallback" in r.getMessage() for r in caplog.records)
     assert any("rift_not_ready" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.asyncio
-async def test_rift_open_failure_falls_back_to_middleware(caplog):
-    """open 阶段失败（命令一定没跑）时回退 middleware，并记录原因。"""
+@pytest.mark.parametrize("sandbox_type", ["custom", "agent"])
+async def test_rift_open_failure_does_not_fall_back_to_middleware(
+    sandbox_type, caplog
+):
+    """open 阶段失败同样只返回 RiftUnavailable，不回退 middleware。"""
     from pyromind_sdk.rift.errors import RiftUnavailable
 
-    adapter, client = _adapter_with_fake_client()
+    adapter, _client = _adapter_with_fake_client()
+    adapter.sandbox_type = sandbox_type
     adapter.rift_enabled = True
     adapter.rift_ready = True
     adapter._rift_client = SimpleNamespace(
         open_exec=AsyncMock(side_effect=RiftUnavailable("gateway timeout"))
     )
-    seen = {"middleware": 0}
-
-    async def fake_stream(sandbox_id, command, cwd="", timeout=None, tty=False, **kw):
-        seen["middleware"] += 1
-        yield SimpleNamespace(type="exit", data="", returncode=0)
-
-    client.exec_command_stream = fake_stream
 
     with caplog.at_level(logging.WARNING, logger="docker_rt.test"):
-        chunks = [c async for c in adapter.iter_exec_stream(["echo", "hi"])]
+        with pytest.raises(RiftUnavailable, match="gateway timeout"):
+            async for _chunk in adapter.iter_exec_stream(["echo", "hi"]):
+                pass
 
-    assert seen["middleware"] == 1
-    assert chunks[-1].type == "exit"
-    assert any("gateway timeout" in r.getMessage() for r in caplog.records)
+    assert any("refused middleware fallback" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.asyncio
-async def test_rift_stream_failure_after_open_does_not_fall_back():
+async def test_rift_stream_failure_after_open_does_not_fall_back(monkeypatch):
     """open 之后断流只报错：命令可能已经跑过，绝不回退重跑。"""
     from pyromind_sdk.rift.errors import RiftUnavailable
 
@@ -1853,12 +1700,6 @@ async def test_rift_stream_failure_after_open_does_not_fall_back():
     adapter._rift_client = SimpleNamespace(
         open_exec=AsyncMock(return_value=_Session())
     )
-
-    async def fake_stream(*args, **kwargs):
-        raise AssertionError("started exec must never be re-run on middleware")
-        yield  # pragma: no cover
-
-    client.exec_command_stream = fake_stream
 
     with pytest.raises(RiftUnavailable):
         async for _chunk in adapter.iter_exec_stream(["echo", "hi"]):

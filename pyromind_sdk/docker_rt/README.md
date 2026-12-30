@@ -35,7 +35,7 @@ docker-rt exists so that tools written for Docker keep working unchanged. The on
 | Area | Commands | Notes |
 | --- | --- | --- |
 | System | `version`, `info`, `ps`, `inspect` | `inspect` returns the Docker shape by default; `DOCKER_RT_INSPECT_MODE=sandbox` returns the raw sandbox object. |
-| Lifecycle | `run`, `create`, `start`, `stop`, `kill`, `restart`, `rm`, `rename`, `wait` | `run -d` returns once the sandbox is running; foreground mode attaches a terminal (see the attach note below). |
+| Lifecycle | `run`, `create`, `start`, `stop`, `kill`, `restart`, `rm`, `rename`, `wait` | `run -d` returns once the sandbox is running; foreground mode attaches a terminal (see the attach note below). `restart` returns after recreating the workload, not after readiness — wait for `docker ps` to show `Up` before `docker exec`. |
 | Exec and attach | `exec`, `exec -i`, `exec -it`, `attach`, terminal resize | `exec` uses the command stream and reports an exit code; `-it` uses the terminal channel. |
 
 > **Foreground run / attach semantics**: a foreground `docker run` finishes like Docker when the attach session ends — the exit code is returned to the CLI and the **sandbox is stopped** (resumable with `docker start`); `--rm` removes the container. `docker attach` / `docker start -a` target an already-running container and disconnecting does not stop it. `docker run IMG` without a command keeps the container alive with a `sleep infinity` placeholder (like `-d`; run commands via `docker exec`). A foreground run with a command keeps the same placeholder as PID 1 and runs the command once through the attach session's exec, so a short-lived command cannot crash-loop the Pod. True PID1 stdio attach needs a new capability in the rift protocol and is not provided yet.
@@ -43,7 +43,8 @@ docker-rt exists so that tools written for Docker keep working unchanged. The on
 | Images | `images`, `inspect`, `pull`, `rmi`, `build` | `pull` and `rmi` only touch registry bookkeeping; see below. |
 | Auth | `login` | `POST /auth` lets the CLI store the credential in `~/.docker/config.json`; `docker push` reads that file. |
 | Volumes | `volume create`, `ls`, `inspect`, `rm` | Named volume data is persisted in the workspace and survives sandbox removal. |
-| Ports | TCP `-p` / `--publish`, `port` | TCP only. |
+| Ports | TCP `-p` / `--publish`, `port` | TCP only; agent sandboxes reject `-p` / `--publish` / `--publish-all`. |
+| Snapshots (agent) | `checkpoint create`, `checkpoint ls`, `checkpoint rm`, `start --checkpoint` | Docker checkpoint semantics backed by platform snapshots; agent sandboxes only (see "Agent sandboxes and checkpoints"). |
 
 ### Partially supported: works, but not with Docker semantics
 
@@ -78,6 +79,7 @@ These are unimplemented. docker-rt never succeeds silently — the CLI wrapper e
 | `docker logs` | The CLI wrapper intercepts it and points at `docker exec`; the API returns 501 on the default backend. |
 | `docker events` | Intercepted by the CLI wrapper; the API returns 501. |
 | `docker compose` | The CLI wrapper **blocks every subcommand** (including `up`, `ps`, `build`); use plain `docker` commands to manage containers one by one. |
+| Unsupported `docker checkpoint` subcommands | The CLI wrapper only allows `create` / `ls` / `rm` and blocks the rest; a non-empty `--checkpoint-dir` returns 400 (snapshots live in platform OSS). |
 | `docker network` | The CLI wrapper **blocks every subcommand**, pointing at `-p` or Pod IPs. The underlying API remains for direct callers such as docker-py. |
 | `docker buildx` | The CLI wrapper **blocks every subcommand** (including `ls` / `create`); it points at `docker build`. |
 | BuildKit | `docker build` forces `DOCKER_BUILDKIT=0` and uses the classic builder path. |
@@ -90,6 +92,18 @@ Also unavailable: UDP publishing, privileged execution, Docker detach-key handli
 1. **Builds run inside a sandbox in the cluster.** Every step of `docker build` uses the cluster's outbound network. docker-rt runs in JupyterLab, so the daemon and the sandbox share `/workspace`: the context is copied straight there and the final result is archived to `/workspace/docker_images/<image-tag>.tar`. The archive is written whether or not the image is pushed; rebuilding the same destination replaces its archive.
 2. **An archive is not a runnable image.** An archive-only build does not make the image available to `docker run` — the cluster still pulls images from a registry.
 3. **`docker compose`, `docker network` and `docker buildx` are not available.** The CLI wrapper blocks every subcommand of these three; use `docker run` / `exec` / `cp`, and connect workloads with `-p` or Pod IPs.
+
+
+### Agent sandboxes and checkpoints
+
+- The sandbox type is selected by container label `sandbox-type` (`agent`, `custom`, or `osworld`); default is `custom`.
+- Filter containers by type with `docker ps --filter label=sandbox-type=agent` (`custom` / `osworld` also work).
+- Non-agent containers calling `docker checkpoint *` or `docker start --checkpoint` return 400; agent containers created with `-p` / `--publish` / `--publish-all` return 400.
+- `docker checkpoint create [--leave-running] CONTAINER NAME` creates a snapshot: by default (`Exit=true`) the container is stopped locally (`EXITED`) afterwards; with `--leave-running` (`Exit=false`) it resumes and re-verifies the rift channel.
+- `docker checkpoint ls CONTAINER` does **not** filter by container: it lists all snapshots of the current user (recoverable across containers; pipe through `grep` to filter). Per-container listing is not supported; the CONTAINER argument is required by the Docker CLI syntax but only all-user listing semantics are provided.
+- `docker start --checkpoint NAME CONTAINER` boots from a snapshot: a CREATED container is created with `snapshot_tag`, an EXITED container resumes from it, and a RUNNING container returns 409. A CREATED container with create-time `-e` / `-v` / `--entrypoint` / Cmd / port publishing returns 400, because snapshot boot uses the template stored in the tag.
+- `docker checkpoint rm CONTAINER NAME` deletes the snapshot (OSS + volume snapshot).
+- Snapshot operations require the daemon to advertise `Docker-Experimental: true` (`/_ping` and `/version` do).
 
 ## China region cluster (cn-east-1) differences
 
@@ -146,22 +160,22 @@ Credentials come **only** from the Docker CLI config file — `~/.docker/config.
 
 Only plain `auths` entries are read. Credentials stored by a helper (`credsStore` / `credHelpers`, common on Docker Desktop) are not in the file and are not visible to docker-rt.
 
-Short tags are expanded with `DOCKER_RT_BUILD_REGISTRY` or the cluster's configured registry; a fully qualified tag is used as written. For ACR, create the repository first — docker-rt no longer pre-creates it.
+Image tags must be written as full references (registry/namespace/repo:tag); docker-rt no longer prefixes short tags, and publishing is done by an explicit `docker push`. For ACR, create the repository first — docker-rt no longer pre-creates it.
 
 ### Archive-only builds
 
 ```bash
-docker build -t myapp:dev .
+docker build -t registry.example.com/team/myapp:dev .
 ```
 
-The result is `/workspace/docker_images/myapp_dev.tar`, stored in the shared workspace and not downloaded automatically to your machine. Retrieve it through a workspace mount, then load it with a local Docker Engine (`docker load` is not implemented by docker-rt).
+The result is `/workspace/docker_images/registry.example.com_team_myapp_dev.tar`, stored in the shared workspace and not downloaded automatically to your machine. Retrieve it through a workspace mount, then load it with a local Docker Engine (`docker load` is not implemented by docker-rt).
 
 ## Troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
 | Sandbox cannot pull an image | Verify the target cluster can reach the registry and that the image is accessible to the platform. |
-| Build cannot start | Check that the builder image is pullable and has a shell and `sleep`. The sandbox is 16Gi/8cpu by default (`DOCKER_RT_BUILD_SANDBOX_MEMORY` / `_CPU`; the platform requires CPU:memory = 1:2); if it dies before reporting an exit code it is retried once with doubled resources (`build sandbox died before reporting an exit code … Retried with 32Gi`). A **failed** build keeps its sandbox for inspection (`DOCKER_RT_BUILD_SANDBOX_KEEP=true` by default; successful builds are always cleaned up). |
+| Build cannot start | Check that the builder image is pullable and has a shell and `sleep`. The sandbox is 32Gi/4cpu by default (`DOCKER_RT_BUILD_SANDBOX_MEMORY` / `_CPU`; the platform requires CPU:memory = 1:8); if it dies before reporting an exit code it is retried once with doubled resources (`build sandbox died before reporting an exit code … Retried with 64Gi`). A **failed** build keeps its sandbox for inspection (`DOCKER_RT_BUILD_SANDBOX_KEEP=true` by default; successful builds are always cleaned up). |
 | Build hangs while fetching dependencies / DNS failures | The build runs on the cluster's network; every networked address in the Dockerfile must be reachable from the cluster — see "China region cluster differences". |
 | Build completes but push fails | Run `docker login <registry-host>` first; credentials are read from `~/.docker/config.json`. For ACR, make sure the repository exists and the prefix includes a namespace (see "China region cluster differences"). The image archive may still exist in `/workspace/docker_images/`. |
 | `docker exec` fails with `[EXEC_STREAM_LOST]` / `[EXEC_STREAM_RELAY_FAILED]` | The platform reported the reason: the exec stream died before the command announced an exit status. The message carries the diagnosis and how many bytes had been delivered: `0 stdout / 0 stderr` almost certainly means the command never started; delivered bytes mean it ran and only the tail was lost — do **not** re-run blindly, retry only idempotent commands. |
@@ -197,9 +211,7 @@ The daemon protects its API **only** with the transport. There is no token and n
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `DOCKER_RT_BUILD_REGISTRY` | Cluster profile | Registry prefix (with namespace) used to expand short tags. |
 | `DOCKER_RT_BUILD_IMAGE` | Cluster-specific | Builder sandbox image; must include shell and `sleep` (the `-debug` variant). |
-| `DOCKER_RT_REGISTRY_NAMESPACE` | Cluster profile | Namespace for short tags. |
 
 ### Ports
 

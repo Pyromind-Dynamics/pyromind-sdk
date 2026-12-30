@@ -4,18 +4,15 @@ All requests start at the portal: ``POST {portal}/auth/token`` exchanges the
 long-lived key for a short-lived, purpose-scoped JWT **and** the cluster-direct
 ``api_base_url`` that the following requests must use:
 
-  * ``http``        — cached session token for REST calls (refreshed by TTL);
-  * ``ws-terminal`` — first WebSocket auth frame for the terminal endpoint;
-  * ``ws-exec``     — first WebSocket auth frame for exec-stream.
+  * ``http``        — cached session token for REST calls (refreshed by TTL).
 
 A leaked request log or proxy capture therefore yields a token that expires in
-minutes (WS tokens: seconds) instead of a long-lived account credential.
+minutes instead of a long-lived account credential.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import threading
 import time
 from typing import Optional, Tuple
@@ -30,8 +27,6 @@ from .sdk_version import SDK_VERSION_HEADER, get_sdk_version
 TOKEN_PATH = "auth/token"
 
 PURPOSE_HTTP = "http"
-PURPOSE_WS_TERMINAL = "ws-terminal"
-PURPOSE_WS_EXEC = "ws-exec"
 
 REQUEST_TIMEOUT_S = 60
 _EXCHANGE_ATTEMPTS = 3
@@ -465,8 +460,3 @@ class AsyncHttpTokenCache:
     async def invalidate(self) -> None:
         self._token = None
         self._expires_at = 0.0
-
-
-def ws_auth_frame(token: str) -> str:
-    """The first WebSocket text frame every platform WS endpoint expects."""
-    return json.dumps({"type": "auth", "token": token})

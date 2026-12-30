@@ -689,14 +689,12 @@ class SandboxExecRequest(BaseModel):
         cwd: Working directory inside the container (e.g. ``"/workspace"``).
             Defaults to ``""`` which means the container's default workdir.
             Leading/trailing whitespace is stripped by the SDK before sending.
-        timeout: Maximum execution time in seconds (1–600).  When ``None``
-            the server applies its own default (currently 30 s).  If the
-            command exceeds the timeout it is killed and ``exception_info``
-            will contain a timeout message.
+        timeout: Connection/handshake timeout in seconds.  The command
+            itself has no execution timeout.
     """
     command: Union[str, List[str]] = Field(..., description="Shell command to execute")
     cwd: str = Field(default="", description="Working directory for command execution")
-    timeout: Optional[int] = Field(default=None, ge=1, le=600, description="Execution timeout in seconds (max 600)")
+    timeout: Optional[float] = Field(default=None, gt=0, description="Connection/handshake timeout in seconds")
 
 
 class SandboxExecResponse(BaseModel):
@@ -724,17 +722,12 @@ class SandboxExecResponse(BaseModel):
     exception_info: str = Field(default="", description="Infrastructure-level error message (empty on normal exec)")
     extra: Optional[Dict[str, Any]] = Field(default=None, description="Optional server-side metadata")
     channel: Literal["rift", "middleware"] = Field(
-        default="middleware",
-        description=(
-            "数据面通道：rift 表示经 rift-gateway；middleware 表示回退到了"
-            "middleware 的 exec-stream。"
-        ),
+        default="rift",
+        description="数据面通道：当前固定为 rift（不再回退 middleware）。",
     )
     fallback_reason: str = Field(
         default="",
-        description=(
-            "channel=middleware 且确实发生过回退时的脱敏原因；正常路径为空。"
-        ),
+        description="历史兼容字段，当前不再回退 middleware，恒为空。",
     )
 
 

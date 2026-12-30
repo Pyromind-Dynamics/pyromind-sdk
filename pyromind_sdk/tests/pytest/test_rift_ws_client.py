@@ -19,8 +19,9 @@ from pyromind_sdk.rift.config import RiftConfig, load_rift_config
 from pyromind_sdk.rift.errors import (
     RiftMisconfigured,
     RiftUnauthenticated,
+    RiftUnavailable,
 )
-from pyromind_sdk.rift.ws_client import RiftWsClient
+from pyromind_sdk.rift.ws_client import RiftWsClient, RiftWsExecSession
 
 _PASSWORD = "pw-1"
 
@@ -268,6 +269,108 @@ def test_a_reconnect_does_not_cut_a_live_exec_session() -> None:
                     exit_code = frame.exit.code
             assert stdout == b"out:hi"
             assert exit_code == 7
+
+    asyncio.run(main())
+
+
+class _SilentWs:
+    def __init__(self) -> None:
+        self._closed = asyncio.Event()
+        self.sent: list[str] = []
+
+    async def send_str(self, data: str) -> None:
+        self.sent.append(data)
+
+    async def close(self) -> None:
+        self._closed.set()
+
+    async def receive(self):
+        await self._closed.wait()
+        return SimpleNamespace(type=WSMsgType.CLOSED, data=None)
+
+
+def test_exec_session_keepalive_fails_when_pings_go_unanswered() -> None:
+    async def main() -> None:
+        ws = _SilentWs()
+        session = RiftWsExecSession(ws, keepalive_s=0.01)
+        with pytest.raises(RiftUnavailable, match="keepalive"):
+            async for _frame in session.frames():
+                pass
+        assert ws.sent, "keepalive must have sent pings"
+
+    asyncio.run(main())
+
+
+def test_exec_session_keepalive_pings_at_a_fixed_cadence() -> None:
+    async def main() -> None:
+        ws = _SilentWs()
+        times: list[float] = []
+        original_send = ws.send_str
+
+        async def send_str(data: str) -> None:
+            if json.loads(data).get("type") == "ping":
+                times.append(asyncio.get_running_loop().time())
+            await original_send(data)
+
+        ws.send_str = send_str  # type: ignore[method-assign]
+        session = RiftWsExecSession(ws, keepalive_s=0.05)
+        with pytest.raises(RiftUnavailable, match="keepalive"):
+            async for _frame in session.frames():
+                pass
+        assert len(times) >= 2
+        # 等 pong 的超时不能再叠加一个 sleep，否则两次 ping 会隔 2×keepalive。
+        assert times[1] - times[0] < 0.08
+
+    asyncio.run(main())
+
+
+class _PongWs:
+    """回 pong 的假 WS；首次输出后让消费方阻塞一段时间，再继续给 exit。"""
+
+    def __init__(self, messages) -> None:
+        self._queue: asyncio.Queue = asyncio.Queue()
+        for message in messages:
+            self._queue.put_nowait(message)
+        self.sent: list[str] = []
+
+    async def send_str(self, data: str) -> None:
+        self.sent.append(data)
+        if json.loads(data).get("type") == "ping":
+            self._queue.put_nowait(
+                SimpleNamespace(
+                    type=WSMsgType.TEXT, data=json.dumps({"type": "pong"})
+                )
+            )
+
+    async def close(self) -> None:
+        self._queue.put_nowait(
+            SimpleNamespace(type=WSMsgType.CLOSED, data=None)
+        )
+
+    async def receive(self):
+        return await self._queue.get()
+
+
+def test_exec_session_keepalive_does_not_kill_while_consumer_is_paused() -> None:
+    async def main() -> None:
+        ws = _PongWs(
+            [
+                SimpleNamespace(type=WSMsgType.BINARY, data=b"\x01hi"),
+                SimpleNamespace(
+                    type=WSMsgType.TEXT,
+                    data=json.dumps({"type": "exit", "code": 0}),
+                ),
+            ]
+        )
+        session = RiftWsExecSession(ws, keepalive_s=0.02)
+        frames = []
+        async for frame in session.frames():
+            frames.append(frame)
+            if len(frames) == 1:
+                # 超过 2 个 keepalive 周期：pong 还在缓冲里没被拉取
+                await asyncio.sleep(0.1)
+        assert [f.WhichOneof("body") for f in frames] == ["stdout", "exit"]
+        assert ws.sent, "keepalive must have sent pings"
 
     asyncio.run(main())
 

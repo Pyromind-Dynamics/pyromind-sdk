@@ -150,7 +150,7 @@ def payload_error_detail(error_data: Any) -> tuple[str, str]:
 
 # Default log format and level
 DEFAULT_LOG_FORMAT = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-DEFAULT_LOG_LEVEL = "ERROR"
+DEFAULT_LOG_LEVEL = "WARNING"
 
 # Configure logger (always enabled)
 #

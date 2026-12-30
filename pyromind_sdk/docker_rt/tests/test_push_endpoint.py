@@ -46,7 +46,6 @@ async def test_push_without_credentials_returns_a_clear_400(
     message = body.get("message") or body.get("error") or ""
     assert "not logged in to docker.io" in message
     assert "docker login docker.io" in message
-    assert "DOCKER_RT_REGISTRY_USERNAME" not in message
 
 
 @pytest.mark.asyncio

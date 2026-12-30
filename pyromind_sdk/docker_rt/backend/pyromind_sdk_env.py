@@ -8,7 +8,6 @@ docker-rt 建沙箱的**唯一**路径。它把 Docker 语义（create/start/exe
 from __future__ import annotations
 
 import asyncio
-import base64
 import inspect
 import io
 import logging
@@ -38,6 +37,7 @@ from pyromind_sdk.client.models import (
     ResourceConfig,
     SandboxExecStreamChunk,
     SandboxRequest,
+    SandboxStartType,
     SandboxType,
     VolumeMount,
 )
@@ -71,7 +71,7 @@ _cleanup_locks_guard = threading.Lock()
 _SDK_API_ERRORS = (PyroMindAPIError, PyroMindAsyncAPIError)
 
 DEFAULT_CPU = "1"
-DEFAULT_MEMORY = "2Gi"
+DEFAULT_MEMORY = "8Gi"
 _CLEANUP_RUNNING_STATUS = "running"
 _CLEANUP_RETRY_ATTEMPTS = 60
 _CLEANUP_DELETE_RETRY_DELAY_S = 1.0
@@ -359,6 +359,31 @@ class _OneShotWs:
         self._started = True
 
 
+SANDBOX_TYPE_LABEL = "sandbox-type"
+
+
+def normalize_sandbox_type(value: Any, *, default: str = "custom") -> str:
+    """Normalize a sandbox type token.
+
+    Accepts ``agent``, ``custom`` and ``osworld``. Empty values fall back to
+    ``default``.
+    """
+    raw = getattr(value, "value", value)
+    token = str(raw or "").strip().lower()
+    if not token:
+        return default
+    if token in {"agent", "custom", "osworld"}:
+        return token
+    raise ValueError(
+        f"unsupported sandbox type {raw!r}; expected agent, custom or osworld"
+    )
+
+
+def resolve_docker_rt_sandbox_type(labels: dict[str, Any] | None = None) -> str:
+    """Resolve docker-rt sandbox type from the container label (default custom)."""
+    return normalize_sandbox_type((labels or {}).get(SANDBOX_TYPE_LABEL))
+
+
 class PyromindSDK:
     """Docker-rt environment adapter backed by the PyroMind sandbox OpenAPI."""
 
@@ -382,6 +407,7 @@ class PyromindSDK:
         name: str | None = None,
         image: str | None = None,
         sandbox_type: Any = None,
+        snapshot_tag: str | None = None,
         resources: ResourceConfig | None = None,
         status: str | None = None,
         configuration: Any | None = None,
@@ -404,9 +430,8 @@ class PyromindSDK:
         obj.pod_name = sandbox_id
         obj.name = name
         obj.image = image or ""
-        obj.sandbox_type = (
-            getattr(sandbox_type, "value", sandbox_type) or ""
-        )
+        obj.sandbox_type = normalize_sandbox_type(sandbox_type, default="custom")
+        obj.snapshot_tag = snapshot_tag
         obj.namespace = None
         obj.env = {}
         obj.working_dir = "/"
@@ -460,6 +485,8 @@ class PyromindSDK:
         gpu_card: str | None = None,
         ready_timeout: int = 600,
         ready_check_interval: int = 3,
+        sandbox_type: Any = None,
+        snapshot_tag: str | None = None,
         logger: logging.Logger | None = None,
         client: AsyncSandboxClient | None = None,
         **kwargs: Any,
@@ -468,6 +495,8 @@ class PyromindSDK:
         self.image = image
         self.name = name
         self.namespace = namespace
+        self.sandbox_type = normalize_sandbox_type(sandbox_type)
+        self.snapshot_tag = snapshot_tag
         self.env = dict(env or {})
         self.working_dir = working_dir
         self.command = list(command or [])
@@ -531,8 +560,17 @@ class PyromindSDK:
             gpu_card=kwargs.get("gpu_card"),
             command=obj.command,
             entrypoint=obj.entrypoint,
+            snapshot_tag=kwargs.get("snapshot_tag"),
         )
         return obj
+
+    def _sandbox_type_enum(self) -> SandboxType:
+        token = normalize_sandbox_type(getattr(self, "sandbox_type", None))
+        if token == "agent":
+            return SandboxType.AGENT
+        if token == "osworld":
+            return SandboxType.OSWORLD
+        return SandboxType.CUSTOM
 
     # ---- construction helpers -------------------------------------------
 
@@ -580,31 +618,88 @@ class PyromindSDK:
         env: dict[str, str] | None = None,
         command: list[str] | None = None,
         entrypoint: list[str] | None = None,
+        snapshot_tag: str | None = None,
     ) -> None:
-        request = SandboxRequest(
-            sandbox_type=SandboxType.CUSTOM,
-            name=name,
-            image=image,
-            resources=ResourceConfig(
-                cpu=cpu_limit or DEFAULT_CPU,
-                memory=memory_limit or DEFAULT_MEMORY,
-                gpu=gpu,
-                gpu_card=gpu_card,
-            ),
-            volume_mounts=self._to_volume_mounts(binds, mounts),
-            port_mappings=self._to_port_mappings(
-                port_bindings,
-                exposed_ports,
-                publish_all_ports,
-            ),
-            # `docker run -e`：容器环境变量。以前这里没有这个字段 ⇒ docker-rt 的
-            # `docker inspect` 里有 Config.Env、容器里却读不到（`<unset>`）。
-            env=dict(env) if env else None,
-            # `docker run IMG cmd` / `--entrypoint`：平台用它们和镜像 config
-            # 解析出最终 argv，交给 rift-client --supervise 当 PID1 执行。
-            command=list(command) if command else None,
-            entrypoint=list(entrypoint) if entrypoint is not None else None,
-        )
+        sandbox_type = self._sandbox_type_enum()
+        snapshot_tag = str(snapshot_tag or "").strip() or None
+        if sandbox_type is SandboxType.AGENT and not snapshot_tag and not image:
+            raise ValueError("image is required for agent sandboxes")
+        if sandbox_type is not SandboxType.AGENT and snapshot_tag:
+            raise ValueError(
+                "snapshot_tag is only supported for agent sandboxes"
+            )
+        if sandbox_type is SandboxType.AGENT and not snapshot_tag and (
+            port_bindings or exposed_ports or publish_all_ports
+        ):
+            raise ValueError(
+                "agent sandboxes do not support port publishing "
+                "(-p / --publish / --publish-all)"
+            )
+        if sandbox_type is SandboxType.AGENT and snapshot_tag:
+            # 快照启动：Agent 模板/配置以 tag 为准，不能与 command/env/mount 混用。
+            rejected = [
+                flag
+                for flag, value in (
+                    ("-e/--env", env),
+                    ("command", command),
+                    ("--entrypoint", entrypoint),
+                    ("-v/--volume", binds or mounts),
+                    ("-p/--publish", port_bindings or exposed_ports or publish_all_ports),
+                )
+                if value
+            ]
+            if rejected:
+                raise ValueError(
+                    "agent snapshot start cannot be combined with "
+                    + ", ".join(rejected)
+                )
+            request = SandboxRequest(
+                sandbox_type=sandbox_type,
+                start_type=SandboxStartType.SNAPSHOT,
+                snapshot_tag=snapshot_tag,
+                name=name,
+                image=image or None,
+                resources=ResourceConfig(
+                    cpu=cpu_limit or DEFAULT_CPU,
+                    memory=memory_limit or DEFAULT_MEMORY,
+                    gpu=gpu,
+                    gpu_card=gpu_card,
+                ),
+            )
+        else:
+            request = SandboxRequest(
+                sandbox_type=sandbox_type,
+                start_type=(
+                    SandboxStartType.IMAGE
+                    if sandbox_type is SandboxType.AGENT
+                    else None
+                ),
+                name=name,
+                image=image or None,
+                resources=ResourceConfig(
+                    cpu=cpu_limit or DEFAULT_CPU,
+                    memory=memory_limit or DEFAULT_MEMORY,
+                    gpu=gpu,
+                    gpu_card=gpu_card,
+                ),
+                volume_mounts=self._to_volume_mounts(binds, mounts),
+                port_mappings=(
+                    None
+                    if sandbox_type is SandboxType.AGENT
+                    else self._to_port_mappings(
+                        port_bindings,
+                        exposed_ports,
+                        publish_all_ports,
+                    )
+                ),
+                # `docker run -e`：容器环境变量。以前这里没有这个字段 ⇒ docker-rt 的
+                # `docker inspect` 里有 Config.Env、容器里却读不到（`<unset>`）。
+                env=dict(env) if env else None,
+                # `docker run IMG cmd` / `--entrypoint`：平台用它们和镜像 config
+                # 解析出最终 argv，交给 rift-client --supervise 当 PID1 执行。
+                command=list(command) if command else None,
+                entrypoint=list(entrypoint) if entrypoint is not None else None,
+            )
         try:
             response = await self._client.create(request)
         except _SDK_API_ERRORS as exc:
@@ -772,26 +867,6 @@ class PyromindSDK:
             "exception_info": "",
         }
 
-    async def _exec_via_middleware(
-        self,
-        argv: list[str],
-        *,
-        tty: bool,
-        cwd: str,
-        timeout: int | None,
-    ) -> AsyncIterator[SandboxExecStreamChunk]:
-        """middleware exec-stream 通道（docker-rt 已知 rift 不可达时的回退）。"""
-        async for chunk in self._client.exec_command_stream(
-            self.sandbox_id,
-            argv,
-            cwd=cwd or self.working_dir,
-            timeout=timeout,
-            tty=tty,
-            # 明确告诉客户端不要再尝试 rift：这一跳本来就是回退。
-            use_rift=False,
-        ):
-            yield chunk
-
     async def ping_rift_version(self) -> str | None:
         """Build string reported by the injected rift-client (None when down).
 
@@ -809,7 +884,7 @@ class PyromindSDK:
         return bool(await self.ping_rift_version())
 
     def _rift_disabled(self) -> bool:
-        """老沙箱（STS 未注入 rift-client）：exec/cp 走 middleware 旧通道。"""
+        """老沙箱（STS 未注入 rift-client）：exec 不可用；cp 走 middleware 文件 API。"""
         return getattr(self, "rift_enabled", True) is False
 
     def _apply_rift_flags(self, sandbox: Any) -> None:
@@ -823,10 +898,8 @@ class PyromindSDK:
 
         密码是 k8s_middleware 建 Pod 时跟 rift-client 一起注入的 per-sandbox
         Secret。拿不到只有两种可能：引入 rift 之前创建的老沙箱，或凭据丢了 ——
-        两者都说明这个 Pod **没有可用的数据面**。这时回落 middleware 通道
-        （老沙箱本来就走它），而不是把沙箱卡死在 "rift-client is not ready"。
-
-        2026-11-23 用户要求兼容：7 天前创建的沙箱必须还能 exec / 开 terminal。
+        两者都说明这个 Pod **没有可用的数据面**。exec/terminal 只走 rift，
+        直接按 legacy 拒绝；cp 的 legacy 文件路径仍走 middleware 文件 API。
         """
         sandbox = await self._client.get_sandbox(
             self.sandbox_id, timeout=10, retry=False
@@ -837,8 +910,8 @@ class PyromindSDK:
             return password
         self.rift_enabled = False
         self.logger.warning(
-            "sandbox=%s has no rift_password; using the middleware channel "
-            "(resume it to get a per-sandbox credential)",
+            "sandbox=%s has no rift_password; treated as legacy sandbox "
+            "(exec requires rift-client; resume it to get a credential)",
             self.sandbox_id,
         )
         return ""
@@ -890,7 +963,7 @@ class PyromindSDK:
             raise RiftUnavailable("sandbox is not started")
         if self._rift_disabled():
             self.logger.info(
-                "rift not injected for sandbox=%s (legacy); exec/cp use middleware WS",
+                "rift not injected for sandbox=%s (legacy); exec disabled (rift only)",
                 self.sandbox_id,
             )
             return
@@ -908,7 +981,7 @@ class PyromindSDK:
         password = await self._fetch_rift_password()
         if self._rift_disabled():
             self.logger.info(
-                "rift not injected for sandbox=%s (legacy); exec/cp use middleware WS",
+                "rift not injected for sandbox=%s (legacy); exec disabled (rift only)",
                 self.sandbox_id,
             )
             return
@@ -943,10 +1016,10 @@ class PyromindSDK:
         timeout: int | None = None,
         stdin_close: Any | None = None,
     ) -> AsyncIterator[SandboxExecStreamChunk]:
-        """Stream one exec command；默认 rift，请求发出前失败静默回退 middleware。
+        """Stream one exec command；所有 sandbox 类型都只走 rift。
 
-        失败分类是硬约束：``open_exec`` 返回前失败 = 命令一定没跑，可以安全
-        回退；一旦请求发出，后续断流只报错，绝不回退（避免同一条命令双跑）。
+        rift 未就绪或 ``open_exec`` 返回前失败抛可重试的 ``RiftUnavailable``；
+        一旦请求发出，后续断流只报错，绝不重跑。
         """
         if not self.sandbox_id:
             raise RuntimeError("sandbox is not started")
@@ -1032,16 +1105,18 @@ class PyromindSDK:
                         pass
                 return
 
-        # 静默回退：不往输出里塞提示，只留一行脱敏 WARNING。
+        # exec 只走 rift：所有类型（agent / custom / 老沙箱）都不再回退
+        # middleware exec-stream；未就绪或建连失败直接给可重试的 RIFT_UNAVAILABLE。
+        detail = redact_text(reason or "unknown")
         self.logger.warning(
-            "exec fallback to middleware: sandbox=%s reason=%s",
+            "exec refused middleware fallback: sandbox=%s reason=%s",
             self.sandbox_id,
-            redact_text(reason or "unknown"),
+            detail,
         )
-        async for chunk in self._exec_via_middleware(
-            argv, tty=tty, cwd=workdir, timeout=timeout
-        ):
-            yield chunk
+        raise RiftUnavailable(
+            "sandbox exec requires rift-client; retry shortly "
+            f"({detail})"
+        )
 
     def attach_main(
         self,
@@ -1082,6 +1157,9 @@ class PyromindSDK:
             return "Running"
         if status == "notfound":
             return "NotFound"
+        if status == "suspended":
+            # Actor 创建/恢复前会短暂 SUSPENDED 再自动 resume，不是终态。
+            return "Pending"
         if status in {"stopped", "paused"}:
             self._terminal_phase = "Succeeded"
             return "Succeeded"
@@ -1311,7 +1389,7 @@ class PyromindSDK:
         await self._client.pause(self.sandbox_id)
         self.sandbox_status = "Stopped"
 
-    async def resume(self) -> None:
+    async def resume(self, snapshot_tag: str | None = None) -> None:
         if not self.sandbox_id:
             raise RuntimeError("sandbox is not started")
         # resume creates a brand-new Pod: the platform injects rift-client as
@@ -1320,9 +1398,55 @@ class PyromindSDK:
         # let _start_record re-fetch credentials via connect_rift.
         await self._close_rift()
         self.rift_ready = False
-        response = await self._client.resume(self.sandbox_id)
+        # 只有调用方显式传入 snapshot_tag（docker start --checkpoint）才按快照恢复；
+        # 普通 resume / restart 一律冷启动，不沿用 self.snapshot_tag。
+        if snapshot_tag is not None:
+            response = await self._client.resume(
+                self.sandbox_id, snapshot_tag=snapshot_tag
+            )
+        else:
+            response = await self._client.resume(self.sandbox_id)
         self._bind_response(response)
         self._terminal_phase = None
+
+    async def create_snapshot(
+        self,
+        tag_name: str,
+        *,
+        resume_after: bool = True,
+    ):
+        """Create a snapshot for this agent sandbox."""
+        if not self.sandbox_id:
+            raise RuntimeError("sandbox is not started")
+        response = await self._client.create_snapshot(
+            self.sandbox_id,
+            tag_name=tag_name,
+            resume_after=resume_after,
+        )
+        status = getattr(response, "status", None)
+        if status:
+            self.sandbox_status = str(status)
+        resolved_tag = str(
+            getattr(response, "tag_name", None)
+            or getattr(response, "tag", None)
+            or tag_name
+            or ""
+        ).strip()
+        if resolved_tag:
+            self.snapshot_tag = resolved_tag
+        return response
+
+    async def list_snapshots(self, *, sandbox_id: str | None = None):
+        return await self._client.list_snapshots(sandbox_id or self.sandbox_id)
+
+    async def delete_snapshot(self, tag_name: str) -> bool:
+        name = str(tag_name or "").strip()
+        if not name:
+            raise ValueError("tag_name is required")
+        deleted = await self._client.delete_snapshot(name)
+        if deleted and getattr(self, "snapshot_tag", None) == name:
+            self.snapshot_tag = None
+        return deleted
 
     async def archive_path_stat(self, path: str) -> dict[str, Any] | None:
         """Docker-style path stat for k8s-middleware via shell exec."""
@@ -1391,9 +1515,9 @@ class PyromindSDK:
     async def iter_archive_chunks(self, path: str):
         """Yield tar bytes for ``docker cp`` from a k8s-middleware sandbox."""
         if self._rift_disabled():
-            async for chunk in self._iter_archive_chunks_legacy(path):
-                yield chunk
-            return
+            raise RiftUnavailable(
+                "legacy sandbox has no rift-client; refusing platform file API"
+            )
         if not self.rift_ready:
             raise RiftUnavailable(
                 "rift channel is not ready; refusing platform file API"
@@ -1403,38 +1527,6 @@ class PyromindSDK:
         async for chunk in self._rift_client.get_archive(path):
             yield chunk
         return
-
-    async def _iter_archive_chunks_legacy(self, path: str):
-        """老沙箱：目录走 tar 命令（经 execute），单文件用 files/read 打包成 tar。"""
-        target = path if path.startswith("/") else f"/{path}"
-        parent = target.rsplit("/", 1)[0] or "/"
-        base = target.rsplit("/", 1)[-1]
-        stat = await self.archive_path_stat(target)
-        if stat is None:
-            raise FileNotFoundError(target)
-        if stat["mode"] & 0o040000:
-            script = (
-                f"tar -C {shlex.quote(parent)} -cf - {shlex.quote(base)} "
-                "| base64 -w0"
-            )
-            result = await self.execute({"command": script}, cwd="/")
-            code = int(result.get("returncode", 0) or 0)
-            if code != 0:
-                raise RuntimeError(
-                    result.get("exception_info")
-                    or result.get("output")
-                    or f"tar failed for {target}"
-                )
-            yield base64.b64decode(str(result.get("output") or ""))
-            return
-        data = await self._client.read_file(self.sandbox_id, target)
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w") as tar:
-            info = tarfile.TarInfo(name=base or "/")
-            info.size = len(data)
-            info.mode = stat["mode"] & 0o777
-            tar.addfile(info, io.BytesIO(data))
-        yield buf.getvalue()
 
     async def put_archive(
         self, dest_path: str, tar: bytes | AsyncIterator[bytes]
@@ -1456,8 +1548,9 @@ class PyromindSDK:
         otherwise the copy must not look successful.
         """
         if self._rift_disabled():
-            await self._put_archive_legacy(dest_path, tar)
-            return
+            raise RiftUnavailable(
+                "legacy sandbox has no rift-client; refusing platform file API"
+            )
         if not self.rift_ready:
             raise RiftUnavailable(
                 "rift channel is not ready; refusing platform file API"
@@ -1486,42 +1579,6 @@ class PyromindSDK:
                     "docker cp: the upload body was empty, nothing to extract"
                 )
             await self._put_archive_spooled(dest, spool, size)
-
-    async def _put_archive_legacy(self, dest_path: str, tar: Any) -> None:
-        """老沙箱：解析 tar，用 execute 建目录、files/write 写文件。"""
-        if not isinstance(tar, (bytes, bytearray, memoryview)):
-            payload = bytearray()
-            async for chunk in tar:
-                if chunk:
-                    payload += chunk
-            tar = bytes(payload)
-        dest = dest_path or "/"
-        with tarfile.open(fileobj=io.BytesIO(bytes(tar)), mode="r") as archive:
-            for member in archive.getmembers():
-                name = member.name.lstrip("/")
-                # 恢复旧实现的逃逸校验：normpath 后仍是 ".."/"../x" 或绝对路径
-                # 的成员会在 join 后落到 dest 之外，必须拒绝。
-                normalized = posixpath.normpath(name)
-                if (
-                    normalized == ".."
-                    or normalized.startswith("../")
-                    or posixpath.isabs(normalized)
-                ):
-                    raise ValueError(f"unsafe path in tar archive: {member.name!r}")
-                target = posixpath.join(dest, name)
-                if not dest.endswith("/") and name == posixpath.basename(dest):
-                    target = dest
-                if member.isdir():
-                    await self.execute(
-                        {"command": f"mkdir -p {shlex.quote(target)}"},
-                        cwd="/",
-                    )
-                    continue
-                if not member.isfile():
-                    continue
-                content = archive.extractfile(member)
-                data = content.read() if content is not None else b""
-                await self._client.write_file(self.sandbox_id, target, data)
 
     async def _put_archive_spooled(self, dest: str, spool: Any, size: int) -> None:
         spool.seek(0)
@@ -1723,7 +1780,7 @@ class PyromindSDK:
             raise RuntimeError("sandbox is not started")
         sandbox = await self._client.get_sandbox(self.sandbox_id)
         return SandboxRequest(
-            sandbox_type=SandboxType.CUSTOM,
+            sandbox_type=self._sandbox_type_enum(),
             name=sandbox.name or self.name,
             image=sandbox.image or self.image,
             resources=sandbox.resources or self._resources,

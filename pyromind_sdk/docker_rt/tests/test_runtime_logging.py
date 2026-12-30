@@ -48,6 +48,8 @@ async def test_the_sandbox_log_shows_mounts_ports_and_resources(
             port_bindings={"8080/tcp": [{"HostPort": "18080"}]},
             memory_limit="4Gi",
             cpu_limit="2",
+            sandbox_type="agent",
+            snapshot_tag="cp-1",
         )
 
     line = next(
@@ -61,6 +63,8 @@ async def test_the_sandbox_log_shows_mounts_ports_and_resources(
     # Limits *and* requests, because the request is what k8s schedules on.
     assert "memory=4Gi(req -)" in line
     assert "cpu=2(req -)" in line
+    assert "sandbox_type=agent" in line
+    assert "snapshot_tag=cp-1" in line
     # …and the call really got them (the log must not describe something else).
     assert captured["mounts"][0]["Target"] == "/kaniko/docker-rt-stage"
     assert captured["port_bindings"]["8080/tcp"][0]["HostPort"] == "18080"

@@ -70,6 +70,32 @@ async def test_exec_create_inspect_and_oneshot(aiohttp_client, fake_kube: FakeKu
     _ = await start.read()
 
 
+def test_foreground_exec_command_merges_explicit_entrypoint():
+    """前台 run：command 替换 Cmd，显式 entrypoint 与 command 合并。"""
+    from ..aio_server import _foreground_exec_command
+
+    record = SimpleNamespace(cmd=["echo", "hi"], entrypoint=["/entry.sh"])
+    assert _foreground_exec_command(record) == ["/entry.sh", "echo", "hi"]
+
+    record = SimpleNamespace(cmd=["echo", "hi"], entrypoint=None)
+    assert _foreground_exec_command(record) == ["echo", "hi"]
+
+    record = SimpleNamespace(cmd=["echo", "hi"], entrypoint=[])
+    assert _foreground_exec_command(record) == ["echo", "hi"]
+
+
+def test_sandbox_command_follows_native_docker_semantics():
+    """创建/启动：无 Cmd 传 None 让平台按镜像默认解析；前台 run 才用占位进程。"""
+    from ..aio_server import _sandbox_command
+
+    assert _sandbox_command(SimpleNamespace(cmd=["echo", "hi"])) == ["echo", "hi"]
+    assert _sandbox_command(SimpleNamespace(cmd=[])) is None
+    assert _sandbox_command(SimpleNamespace(cmd=[], foreground_attach=True)) == [
+        "sleep",
+        "infinity",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_exec_detach_uses_execute(aiohttp_client, fake_kube: FakeKubeEnv):
     from ..aio_server import create_aio_app
@@ -132,34 +158,66 @@ async def test_exec_detach_uses_execute(aiohttp_client, fake_kube: FakeKubeEnv):
 
 
 @pytest.mark.asyncio
-async def test_running_exec_skips_backend_refresh(
+async def test_running_exec_refreshes_backend_status(
     aiohttp_client, fake_kube: FakeKubeEnv
 ):
+    """本地状态是 RUNNING 时 exec 前也必须刷新平台状态（可能是快照 Suspended）。"""
     from ..aio_server import create_aio_app
     from .. import aio_server as mod
 
     app = create_aio_app(run_reconcile=False)
     mod.start_kube_environment = lambda **kw: fake_kube  # type: ignore
     client = await aiohttp_client(app)
-    cid = await create_started_container(client, name="exec-no-refresh")
+    cid = await create_started_container(client, name="exec-refresh")
 
     fake_kube.refresh_phase = MagicMock(wraps=fake_kube.refresh_phase)
     resp = await client.post(f"/containers/{cid}/exec", json={"Cmd": ["true"]})
     assert resp.status == 200
-    fake_kube.refresh_phase.assert_not_called()
+    assert fake_kube.refresh_phase.call_count == 1
 
     eid = (await resp.json())["Id"]
     start = await client.post(
         f"/exec/{eid}/start", json={"Detach": True, "Tty": False}
     )
     assert start.status == 200
-    fake_kube.refresh_phase.assert_not_called()
+    assert fake_kube.refresh_phase.call_count == 2
 
     for _ in range(100):
         if getattr(fake_kube, "last_execute", None) is not None:
             break
         await asyncio.sleep(0.02)
     assert fake_kube.last_execute["action"]["command"] == ["true"]
+
+
+@pytest.mark.asyncio
+async def test_exec_rejected_when_platform_reports_suspended(
+    aiohttp_client, fake_kube: FakeKubeEnv
+):
+    """快照 Suspended 时本地仍 RUNNING，create_exec / start_exec 都必须 409。"""
+    from ..aio_server import create_aio_app
+    from .. import aio_server as mod
+
+    app = create_aio_app(run_reconcile=False)
+    mod.start_kube_environment = lambda **kw: fake_kube  # type: ignore
+    client = await aiohttp_client(app)
+    cid = await create_started_container(client, name="exec-suspended")
+
+    # 先建一个 exec（平台 Running）
+    created = await client.post(f"/containers/{cid}/exec", json={"Cmd": ["true"]})
+    assert created.status == 200
+    eid = (await created.json())["Id"]
+
+    # 平台进入快照 Suspended（本地 record.state 仍是 RUNNING）
+    fake_kube._phase = "Suspended"
+    fake_kube.sandbox_status = "Suspended"
+    assert (
+        await client.post(f"/containers/{cid}/exec", json={"Cmd": ["true"]})
+    ).status == 409
+    assert (
+        await client.post(f"/exec/{eid}/start", json={"Detach": True, "Tty": False})
+    ).status == 409
+    assert getattr(fake_kube, "last_execute", None) is None
+    assert fake_kube.last_attach_cmd is None
 
 
 @pytest.mark.asyncio
@@ -1466,12 +1524,9 @@ async def test_foreground_run_without_a_command_keeps_the_container() -> None:
 
 
 @pytest.mark.asyncio
-async def test_interactive_without_rift_falls_back_to_middleware_terminal(monkeypatch):
-    """rift 不可用时交互式 exec 静默回退 middleware 终端，并留一行 WARNING。
-
-    平台 terminal 是 docker-rt 的交互回退通道：rift 未就绪时仍把会话交给
-    ``_hijack_pyromind_terminal``，不向调用方输出可见提示。
-    """
+@pytest.mark.parametrize("cmd", [["cat"], None])
+async def test_interactive_without_rift_returns_rif_unavailable(cmd):
+    """交互式 exec / attach 只走 rift；rift 未就绪直接报 RIFT_UNAVAILABLE，不回退 middleware。"""
     from .. import aio_server as mod
     from ..backend.pyromind_sdk_env import PyromindSDK
 
@@ -1501,19 +1556,12 @@ async def test_interactive_without_rift_falls_back_to_middleware_terminal(monkey
     kube_env = PyromindSDK.__new__(PyromindSDK)
     kube_env.sandbox_id = "sb-test"
     kube_env.working_dir = "/"
-
-    calls: dict[str, object] = {}
-
-    async def terminal_hijack(*args, **kwargs):
-        calls["handled"] = True
-        return True
-
-    monkeypatch.setattr(mod, "_hijack_pyromind_terminal", terminal_hijack)
+    kube_env._rift_client = None
 
     protocol = _Protocol()
     resp = _Resp()
     session = SimpleNamespace(
-        id="exec-fallback", running=False, exit_code=None, tty_cols=80, tty_rows=24
+        id="exec-no-rift", running=False, exit_code=None, tty_cols=80, tty_rows=24
     )
 
     await asyncio.wait_for(
@@ -1523,18 +1571,17 @@ async def test_interactive_without_rift_falls_back_to_middleware_terminal(monkey
             protocol,
             session,
             kube_env,
-            ["cat"],
-            False,
+            cmd,
+            True,
             stdin=True,
             cwd="",
         ),
         timeout=2,
     )
 
-    assert calls.get("handled") is True, "rift 不可用时应回退 middleware 终端"
-    assert not any(
-        b"RIFT_UNAVAILABLE" in chunk for chunk in resp.written
-    ), "回退对调用方必须静默"
+    body = b"".join(resp.written)
+    assert b"RIFT_UNAVAILABLE" in body
+    assert session.running is False
 
 
 class _RiftTerminalHarness:

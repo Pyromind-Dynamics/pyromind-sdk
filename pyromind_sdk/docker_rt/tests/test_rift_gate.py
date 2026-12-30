@@ -28,7 +28,7 @@ def _legacy_record() -> ContainerRecord:
 
 @pytest.mark.asyncio
 async def test_exec_create_allowed_while_rift_is_not_ready(aiohttp_client, monkeypatch) -> None:
-    """rift 未就绪时不再在 create 阶段拒绝：exec 走 middleware 回退。"""
+    """create 只登记命令；rift 未就绪由 start_exec 在流上返回可重试错误。"""
     from .. import aio_server as mod
     from ..aio_server import create_aio_app
 

@@ -53,7 +53,7 @@ def test_fetch_token_posts_purpose_sandbox_and_cluster(monkeypatch) -> None:
     token, ttl, api_base_url, rift_gateway = sdk_token.fetch_token(
         "https://api-portal.example/api/v1",
         "long-term-key",
-        purpose=sdk_token.PURPOSE_WS_EXEC,
+        purpose=sdk_token.PURPOSE_HTTP,
         resource_type="sandbox",
         resource_id="sb-1",
         cluster="us-west-2",
@@ -62,7 +62,7 @@ def test_fetch_token_posts_purpose_sandbox_and_cluster(monkeypatch) -> None:
     assert (token, ttl, api_base_url, rift_gateway) == ("t-1", 60, _DIRECT, "")
     assert captured["url"] == "https://api-portal.example/api/v1/auth/token"
     assert captured["json"] == {
-        "purpose": "ws-exec",
+        "purpose": "http",
         "resource_type": "sandbox",
         "resource_id": "sb-1",
         "cluster": "us-west-2",

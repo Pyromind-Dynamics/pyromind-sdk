@@ -38,7 +38,7 @@ def test_sync_exec_command_consumes_stream_and_aggregates_output() -> None:
         sandbox_id="sb-0123456789ab",
         command="echo hello",
         cwd="/workspace",
-        timeout=600,
+        timeout=None,
     )
     client.post.assert_not_called()
 

@@ -131,13 +131,6 @@ def error_event(message: str) -> dict[str, Any]:
     return {"error": message, "errorDetail": {"message": message}}
 
 
-def build_registry() -> str:
-    """Registry prefix short tags are pushed under (per-cluster aware)."""
-    from .registry_push import build_registry as _build_registry
-
-    return _build_registry()
-
-
 def looks_fully_qualified(ref: str) -> bool:
     """True when ``ref`` already names a registry host.
 
@@ -164,7 +157,7 @@ def looks_fully_qualified(ref: str) -> bool:
     return len(host_port) == 2 and host_port[1].isdigit()
 
 
-def normalize_image_ref(tag: str, *, registry: str | None = None) -> tuple[str, str]:
+def normalize_image_ref(tag: str, *, registry: str = "") -> tuple[str, str]:
     """Return ``(short_or_original, pullable_ref)``.
 
     Short tags like ``proj_web`` become ``{registry}/proj_web:latest``.
@@ -179,7 +172,7 @@ def normalize_image_ref(tag: str, *, registry: str | None = None) -> tuple[str, 
     raw = (tag or "").strip()
     if not raw:
         raise ValueError("image tag is required")
-    reg = (registry if registry is not None else build_registry()).strip().rstrip("/")
+    reg = (registry or "").strip().rstrip("/")
     # Add an implicit tag when the last path segment carries none.
     name_part = raw.rsplit("/", 1)[-1]
     if ":" not in name_part:

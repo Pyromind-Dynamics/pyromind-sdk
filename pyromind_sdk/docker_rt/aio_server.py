@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import ipaddress
 import json
 import logging
@@ -89,11 +90,14 @@ from .backend.resources import (  # noqa: E402
     resolve_memory_resources,
 )
 from .backend.pyromind_sdk_env import (  # noqa: E402
+    SANDBOX_TYPE_LABEL,
     PyromindSDK,
     call_environment_method,
     call_maybe_async,
     close_sandbox_client,
     get_sandbox_client,
+    normalize_sandbox_type,
+    resolve_docker_rt_sandbox_type,
 )
 from ..rift.config import load_rift_config  # noqa: E402
 from ..rift.errors import (  # noqa: E402
@@ -140,7 +144,7 @@ BUILD_WRITE_TIMEOUT_S = 60.0
 #: How much of a one-shot exec's output is kept for the result log line.
 #:
 #: Only the *non-interactive* command channel is captured (``docker exec CID
-#: CMD``, the terminal fallback, foreground ``docker run``): those have a
+#: CMD``, interactive PTY, foreground ``docker run``): those have a
 #: beginning, an end and an exit code. An interactive PTY has none of that —
 #: it is one continuous byte stream — so it only ever gets "connected" and
 #: "exited" lines (see ``_hijack_rift_terminal``).
@@ -1018,7 +1022,7 @@ def _iso(ts: float | None) -> str:
 def _json(data: Any, status: int = 200, headers: dict | None = None) -> web.Response:
     hdrs = {
         "Api-Version": API_VERSION,
-        "Docker-Experimental": "false",
+        "Docker-Experimental": "true",
         "Ostype": "linux",
         "Cache-Control": "no-cache",
         "Content-Type": "application/json",
@@ -1037,7 +1041,7 @@ def _empty(status: int = 204) -> web.Response:
         status=status,
         headers={
             "Api-Version": API_VERSION,
-            "Docker-Experimental": "false",
+            "Docker-Experimental": "true",
             "Ostype": "linux",
         },
     )
@@ -1055,7 +1059,7 @@ async def ping(request: web.Request) -> web.Response:
         text="OK",
         headers={
             "Api-Version": API_VERSION,
-            "Docker-Experimental": "false",
+            "Docker-Experimental": "true",
             "Content-Type": "text/plain",
         },
     )
@@ -1067,7 +1071,7 @@ async def ping_head(request: web.Request) -> web.Response:
         status=200,
         headers={
             "Api-Version": API_VERSION,
-            "Docker-Experimental": "false",
+            "Docker-Experimental": "true",
             "Content-Type": "text/plain",
             "Content-Length": "2",
         },
@@ -1090,6 +1094,7 @@ async def version(_request: web.Request) -> web.Response:
                         "GoVersion": "go1.20",
                         "MinAPIVersion": MIN_API_VERSION,
                         "Os": "linux",
+                        "Experimental": "true",
                     },
                 }
             ],
@@ -1215,7 +1220,7 @@ def _display_status(c: Any) -> str:
         return "running"
     if s in {"stopped", "paused", "exited", "succeeded", "success", "terminated", "notfound"}:
         return "stopped"
-    if s in {"pending", "created", "unknown", "starting"}:
+    if s in {"pending", "created", "unknown", "starting", "suspended"}:
         return "pending"
     if c.state == ContainerState.DEAD:
         return "failed"
@@ -1250,8 +1255,8 @@ def _docker_state(c: Any) -> str:
 def _rift_not_ready(c: Any) -> bool:
     """True when the sandbox exists but cp cannot reach rift-client yet.
 
-    exec 不再用它做门禁：rift 不可达时 exec 回退 middleware；cp 仍只有 rift
-    一条数据通道，保持 409 拒绝。
+    exec 也只走 rift（不再回退 middleware）：rift 未就绪时由 start_exec
+    在流上返回可重试的 RIFT_UNAVAILABLE；cp 在请求入口保持 409 拒绝。
     """
     kube_env = getattr(c, "kube_env", None)
     return (
@@ -1516,7 +1521,7 @@ def _to_list_item(c: Any) -> dict[str, Any]:
     published = getattr(c, "published_ports", None) or {}
     sandbox_id, sandbox_status = _sandbox_identity(c)
     labels: dict[str, Any] = {"com.docker-rt.pod": c.pod_name or ""}
-    labels["docker-rt.type"] = _container_type(c)
+    labels[SANDBOX_TYPE_LABEL] = _container_type(c)
     labels["docker-rt.created"] = str(_created_epoch(c))
     if sandbox_id:
         labels["docker-rt.sandbox-id"] = sandbox_id
@@ -1575,12 +1580,25 @@ def _to_list_item(c: Any) -> dict[str, Any]:
     return result
 
 
-def _container_type(c: Any) -> str:
+def _record_sandbox_type(c: Any) -> str:
+    """Resolve the sandbox type for a record (adapter > record > label)."""
     kube_env = getattr(c, "kube_env", None)
-    sandbox_type = getattr(kube_env, "sandbox_type", None)
-    if sandbox_type:
-        return str(sandbox_type).lower()
-    return "custom"
+    raw = getattr(kube_env, "sandbox_type", None) or getattr(c, "sandbox_type", None)
+    if raw is None or not str(raw).strip():
+        labels = getattr(c, "labels", None) or {}
+        raw = labels.get(SANDBOX_TYPE_LABEL)
+    try:
+        return normalize_sandbox_type(raw)
+    except ValueError:
+        return str(raw or "").strip().lower() or "custom"
+
+
+def _is_agent_record(c: Any) -> bool:
+    return _record_sandbox_type(c) == "agent"
+
+
+def _container_type(c: Any) -> str:
+    return _record_sandbox_type(c)
 
 
 def _parse_filters(filters: str | None) -> dict[str, list[str]]:
@@ -1608,7 +1626,7 @@ def _has_type_filter(filters: dict[str, list[str]]) -> bool:
         if key == "label":
             for item in values:
                 label_key, _, _ = item.partition("=")
-                if label_key in ("docker-rt.type", "type"):
+                if label_key == SANDBOX_TYPE_LABEL:
                     return True
     return False
 
@@ -1624,9 +1642,16 @@ def _matches_filters(c: Any, filters: dict[str, list[str]]) -> bool:
     def type_matches(values: list[str]) -> bool:
         container_type = _container_type(c).lower()
         for value in values:
-            alts = [alt.lower() for alt in value.split("/")]
-            if "all" in alts or container_type in alts:
-                return True
+            for alt in value.split("/"):
+                token = alt.strip().lower()
+                if token == "all":
+                    return True
+                try:
+                    token = normalize_sandbox_type(token)
+                except ValueError:
+                    pass
+                if token == container_type:
+                    return True
         return False
 
     for key, values in filters.items():
@@ -1655,7 +1680,7 @@ def _matches_filters(c: Any, filters: dict[str, list[str]]) -> bool:
                 if not sep:
                     if label_key not in labels:
                         return False
-                elif label_key in ("docker-rt.type", "type"):
+                elif label_key == SANDBOX_TYPE_LABEL:
                     if not type_matches([label_value]):
                         return False
                 elif labels.get(label_key) != label_value:
@@ -1793,6 +1818,8 @@ def _to_inspect(c: Any, *, pod_ip: str | None = None) -> dict[str, Any]:
     published = getattr(c, "published_ports", None) or {}
     labels = dict(getattr(c, "labels", None) or {})
     labels.setdefault("com.docker-rt.pod", c.pod_name or "")
+    # 与 docker ps 的 Labels 口径一致：未显式打 label 的容器也带上解析出的类型。
+    labels[SANDBOX_TYPE_LABEL] = _container_type(c)
     if sandbox_id:
         labels.setdefault("docker-rt.sandbox-id", sandbox_id)
     hostname = resolve_service_name(labels=labels, container_name=c.name)
@@ -2102,6 +2129,16 @@ async def create_container(request: web.Request) -> web.Response:
         pod_timeout = str(cmd[1])
 
     try:
+        try:
+            sandbox_type = resolve_docker_rt_sandbox_type(labels)
+        except ValueError:
+            # 未知取值（可能是用户自打的同名 label）按 custom 处理，不让创建失败。
+            sandbox_type = "custom"
+        if sandbox_type == "agent" and (port_bindings or publish_all_ports):
+            raise ValueError(
+                "agent sandboxes do not support port publishing "
+                "(-p / --publish / --publish-all)"
+            )
         # Validate publish spec early so create fails fast.
         parse_publish_spec(
             port_bindings=port_bindings,
@@ -2167,6 +2204,7 @@ async def create_container(request: web.Request) -> web.Response:
             extra_hosts=extra_hosts,
             gpu=gpu_count,
             gpu_card=gpu_card,
+            sandbox_type=sandbox_type,
         )
     except ValueError as exc:
         return _err(400, format_exception_message(exc))
@@ -2240,7 +2278,20 @@ async def start_container(request: web.Request) -> web.Response:
     record = store.get(cid)
     if record is None:
         return _err(404, f"No such container: {cid}")
-    return await _start_record(request, store, record)
+    dir_error = _reject_custom_checkpoint_dir_query(request)
+    if dir_error is not None:
+        return dir_error
+    checkpoint = request.rel_url.query.get("checkpoint")
+    if checkpoint is not None:
+        checkpoint = checkpoint.strip()
+        if not checkpoint:
+            return _err(400, "checkpoint name is empty")
+        if not _is_agent_record(record):
+            return _err(
+                400,
+                "docker start --checkpoint is only supported for agent sandboxes",
+            )
+    return await _start_record(request, store, record, checkpoint=checkpoint)
 
 
 async def _auto_remove_container(app: Any, record: Any) -> None:
@@ -2391,15 +2442,86 @@ async def _rift_health_loop(app: web.Application) -> None:
             retry_at.pop(stale, None)
 
 
+def _snapshot_start_conflicts(record: Any) -> list[str]:
+    """返回快照启动与容器创建配置冲突的选项（与适配层校验同一口径）。"""
+    conflicts: list[str] = []
+    if getattr(record, "env", None):
+        conflicts.append("-e/--env")
+    if list(getattr(record, "cmd", None) or []):
+        conflicts.append("command")
+    if getattr(record, "entrypoint", None):
+        conflicts.append("--entrypoint")
+    if getattr(record, "binds", None) or getattr(record, "mounts", None):
+        conflicts.append("-v/--volume")
+    if (
+        getattr(record, "port_bindings", None)
+        or getattr(record, "exposed_ports", None)
+        or getattr(record, "publish_all_ports", False)
+    ):
+        conflicts.append("-p/--publish")
+    return conflicts
+
+
+def _forget_backend_sandbox(record: Any) -> None:
+    """清掉已删除的 sandbox 引用，保留 record 供 inspect/rm。"""
+    record.kube_env = None
+    record.sandbox_id = None
+    record.sandbox_status = None
+    record.pod_name = None
+
+
+def _sandbox_start_options(record: Any, *, snapshot_start: bool) -> dict[str, Any]:
+    """组装 start_kube_environment 的创建选项。
+
+    快照启动以 tag 内模板为准，不传容器创建时的 Cmd/env/挂载/端口，避免
+    适配层把 snapshot_tag 与这些选项判成冲突。
+    """
+    if snapshot_start:
+        return {
+            "env": {},
+            "binds": [],
+            "mounts": [],
+            "tmpfs": {},
+            "command": None,
+            "entrypoint": None,
+            "port_bindings": {},
+            "exposed_ports": {},
+            "publish_all_ports": False,
+        }
+    return {
+        "env": getattr(record, "env", None) or {},
+        "binds": getattr(record, "binds", None) or [],
+        "mounts": getattr(record, "mounts", None) or [],
+        "tmpfs": getattr(record, "tmpfs", None) or {},
+        "command": _sandbox_command(record),
+        "entrypoint": getattr(record, "entrypoint", None),
+        "port_bindings": getattr(record, "port_bindings", None) or {},
+        "exposed_ports": getattr(record, "exposed_ports", None) or {},
+        "publish_all_ports": bool(getattr(record, "publish_all_ports", False)),
+    }
+
+
 async def _start_record(
     request: web.Request,
     store: ContainerStore,
     record: Any,
+    *,
+    checkpoint: str | None = None,
 ) -> web.Response:
     """启动 sandbox 并等它 Running（create 与 start 共用）。"""
     await _refresh_record_state(record, store)
     async with record.lock:
+        if checkpoint is not None and not _is_agent_record(record):
+            return _err(
+                400,
+                "docker start --checkpoint is only supported for agent sandboxes",
+            )
+        # 只有显式 docker start --checkpoint <tag> 才从快照恢复；
+        # 普通 docker start 一律冷启动，不读取 record.snapshot_tag。
+        effective_checkpoint = checkpoint
         if record.state == ContainerState.RUNNING:
+            if checkpoint is not None:
+                return _err(409, f"Container {record.name} is already running")
             kube_env = getattr(record, "kube_env", None)
             if isinstance(kube_env, PyromindSDK) and not getattr(
                 kube_env, "rift_ready", False
@@ -2410,9 +2532,53 @@ async def _start_record(
                 if rift_error is not None:
                     return rift_error
             return _empty(304)
+        if (
+            effective_checkpoint is not None
+            and record.kube_env is None
+            and record.sandbox_id
+            and record.state in {ContainerState.EXITED, ContainerState.DEAD}
+        ):
+            # 适配层丢失后要 resume 既有 sandbox：先确认它仍存在，避免对
+            # 已被 kill/清理删除的 sandbox 反复 resume 失败。
+            old_sandbox_id = record.sandbox_id
+            client = None
+            exists = True
+            try:
+                client = get_sandbox_client()
+                await call_maybe_async(client.get_sandbox, old_sandbox_id)
+            except Exception as exc:  # noqa: BLE001 - 校验失败不阻断旧路径
+                if getattr(exc, "status_code", None) == 404:
+                    exists = False
+                    logger.warning(
+                        "sandbox %s for container %s is gone; starting from snapshot",
+                        old_sandbox_id,
+                        record.name,
+                    )
+                else:
+                    logger.debug(
+                        "could not verify sandbox %s before resume: %s",
+                        old_sandbox_id,
+                        exc,
+                    )
+            if exists:
+                record.kube_env = PyromindSDK.attach_existing(
+                    old_sandbox_id,
+                    name=record.name,
+                    image=record.image,
+                    sandbox_type=_record_sandbox_type(record),
+                    snapshot_tag=effective_checkpoint,
+                    client=client or get_sandbox_client(),
+                )
+            else:
+                _forget_backend_sandbox(record)
         if record.kube_env is not None and hasattr(record.kube_env, "resume"):
             try:
-                await call_environment_method(record.kube_env, "resume")
+                if effective_checkpoint is not None:
+                    await call_environment_method(
+                        record.kube_env, "resume", snapshot_tag=effective_checkpoint
+                    )
+                else:
+                    await call_environment_method(record.kube_env, "resume")
             except Exception as exc:
                 record.error = format_exception_message(exc)
                 await store.set_state(record, ContainerState.DEAD)
@@ -2424,6 +2590,8 @@ async def _start_record(
             record.started_at = time.time()
             record.pod_name = getattr(record.kube_env, "sandbox_id", None)
             record.sandbox_id = getattr(record.kube_env, "sandbox_id", None)
+            if effective_checkpoint is not None:
+                record.snapshot_tag = effective_checkpoint
             record.sandbox_status = getattr(
                 record.kube_env, "sandbox_status", "Running"
             )
@@ -2470,8 +2638,7 @@ async def _start_record(
                     await call_environment_method(record.kube_env, "cleanup")
                 except Exception:
                     logger.exception("resume cleanup failed")
-                record.kube_env = None
-                record.pod_name = None
+                _forget_backend_sandbox(record)
                 record.error = format_exception_message(exc)
                 await store.set_state(record, ContainerState.DEAD)
                 logger.exception("port publish failed")
@@ -2487,8 +2654,7 @@ async def _start_record(
                     await call_environment_method(record.kube_env, "cleanup")
                 except Exception:
                     logger.exception("resume cleanup failed")
-                record.kube_env = None
-                record.pod_name = None
+                _forget_backend_sandbox(record)
                 record.finished_at = time.time()
                 await store.set_state(record, ContainerState.DEAD)
                 return rift_error
@@ -2501,12 +2667,23 @@ async def _start_record(
             labels=getattr(record, "labels", None) or {},
             container_name=record.name,
         )
+        if checkpoint is not None and effective_checkpoint is not None:
+            conflicts = _snapshot_start_conflicts(record)
+            if conflicts:
+                return _err(
+                    400,
+                    "docker start --checkpoint cannot be combined with "
+                    + ", ".join(conflicts)
+                    + " configured on this container",
+                )
+        start_options = _sandbox_start_options(
+            record, snapshot_start=effective_checkpoint is not None
+        )
         try:
             kube_env = await call_maybe_async(
                 start_kube_environment,
                 image=pull_image,
                 namespace=record.namespace,
-                env=record.env,
                 working_dir=record.working_dir,
                 ready_timeout=record.ready_timeout,
                 pod_timeout=record.pod_timeout,
@@ -2515,31 +2692,22 @@ async def _start_record(
                 kube_context=record.kube_context,
                 container_id=record.id,
                 container_name=record.name,
-                binds=getattr(record, "binds", None) or [],
-                mounts=getattr(record, "mounts", None) or [],
-                tmpfs=getattr(record, "tmpfs", None) or {},
                 volume_store=request.app.get("volumes"),
                 hostname=hostname,
-                # docker run IMG（未给命令）若直接跑镜像 CMD，PID1 在无 tty 下会
-                # 立即退出、被 STS 反复拉起（可写层重置 → docker cp 的文件消失）。
-                # 用长驻占位保住容器语义；要跑命令用 docker exec（前台 run 结束会
-                # 停沙箱，见 attach_container）。
-                command=_sandbox_command(record),
-                entrypoint=getattr(record, "entrypoint", None),
                 tty=bool(getattr(record, "tty", False)),
                 stdin=bool(
                     getattr(record, "open_stdin", False)
                     or getattr(record, "attach_stdin", False)
                 ),
-                port_bindings=getattr(record, "port_bindings", None) or {},
-                exposed_ports=getattr(record, "exposed_ports", None) or {},
-                publish_all_ports=bool(getattr(record, "publish_all_ports", False)),
                 memory_limit=getattr(record, "memory_limit", None),
                 memory_request=getattr(record, "memory_request", None),
                 cpu_limit=getattr(record, "cpu_limit", None),
                 cpu_request=getattr(record, "cpu_request", None),
                 gpu=getattr(record, "gpu", None),
                 gpu_card=getattr(record, "gpu_card", None),
+                sandbox_type=_record_sandbox_type(record),
+                snapshot_tag=effective_checkpoint,
+                **start_options,
             )
         except Exception as exc:
             record.error = format_exception_message(exc)
@@ -2559,6 +2727,8 @@ async def _start_record(
         record.pod_name = kube_env.pod_name
         record.started_at = time.time()
         record.error = None
+        if effective_checkpoint is not None:
+            record.snapshot_tag = effective_checkpoint
         if getattr(kube_env, "is_terminal", False):
             record.exit_code = int(getattr(kube_env, "exit_code", 0) or 0)
             record.finished_at = time.time()
@@ -2610,8 +2780,7 @@ async def _start_record(
                         await call_environment_method(kube_env, "cleanup")
                     except Exception:
                         pass
-                    record.kube_env = None
-                    record.pod_name = None
+                    _forget_backend_sandbox(record)
                     record.error = format_exception_message(exc)
                     await store.set_state(record, ContainerState.DEAD)
                     logger.exception("port publish failed")
@@ -2667,8 +2836,7 @@ async def _start_record(
                         await call_environment_method(kube_env, "cleanup")
                     except Exception:
                         logger.exception("start cleanup failed")
-                    record.kube_env = None
-                    record.pod_name = None
+                    _forget_backend_sandbox(record)
                     record.finished_at = time.time()
                     await store.set_state(record, ContainerState.DEAD)
                     return rift_error
@@ -2765,6 +2933,398 @@ def _spawn_pod_watch(app: web.Application, cid: str) -> None:
     task.add_done_callback(_done)
 
 
+def _parse_checkpoint_exit(body: dict[str, Any]) -> bool:
+    """Parse Docker's CheckpointCreate ``Exit`` flag (default: keep running)."""
+    raw = body.get("Exit", body.get("exit", False))
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    text = str(raw).strip().lower()
+    if text in {"0", "false", "no", "off", ""}:
+        return False
+    return True
+
+
+def _checkpoint_client(record: Any) -> Any:
+    env = getattr(record, "kube_env", None)
+    client = getattr(env, "_client", None)
+    if client is not None:
+        return client
+    return get_sandbox_client()
+
+
+async def _checkpoint_snapshot_exists(
+    record: Any, checkpoint_id: str | None
+) -> bool:
+    """平台快照列表里能否查到该 tag（停机式返回前必须确认）。"""
+    if not checkpoint_id:
+        return True
+    env = getattr(record, "kube_env", None)
+    sandbox_id = (
+        getattr(env, "sandbox_id", None)
+        or getattr(record, "sandbox_id", None)
+        or getattr(record, "pod_name", None)
+        or ""
+    )
+    if not sandbox_id:
+        return False
+    client = _checkpoint_client(record)
+    try:
+        snapshots = await client.list_snapshots(sandbox_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 不可查视为尚未就绪
+        logger.debug(
+            "checkpoint availability poll failed id=%s name=%s: %s",
+            str(getattr(record, "id", ""))[:12],
+            checkpoint_id,
+            format_exception_message(exc),
+        )
+        return False
+    for item in snapshots or []:
+        if isinstance(item, dict):
+            name = item.get("name") or (item.get("metadata") or {}).get("name")
+        else:
+            name = getattr(item, "name", None)
+        if str(name or "").strip() == checkpoint_id:
+            return True
+    return False
+
+
+async def _wait_checkpoint_transition(
+    record: Any,
+    *,
+    resume_after: bool,
+    checkpoint_id: str | None = None,
+    timeout: float | None = None,
+) -> str:
+    """Wait until the snapshot transition reaches its final state.
+
+    ``resume_after=True`` → waits for platform Running; Stopped/Failed fails
+    immediately (快照失败后平台落 Stopped，不能空等 600s).
+    ``resume_after=False`` → waits for platform Stopped **且** 快照在列表可查；
+    suspended/paused 是打包中间态，不算完成。
+    """
+    ready_timeout = timeout
+    if ready_timeout is None:
+        ready_timeout = float(getattr(record, "ready_timeout", 600) or 600)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, float(ready_timeout))
+    interval = 1.0
+    env = getattr(record, "kube_env", None)
+    refresh = getattr(env, "refresh_phase", None)
+    accepts_force = False
+    if callable(refresh):
+        try:
+            params = inspect.signature(refresh).parameters
+            accepts_force = "force" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_force = False
+    last_poll_error = ""
+    while True:
+        phase = "Unknown"
+        refreshed_ok = False
+        if callable(refresh):
+            try:
+                if accepts_force:
+                    phase = await call_environment_method(
+                        env, "refresh_phase", force=True
+                    )
+                else:
+                    phase = await call_environment_method(env, "refresh_phase")
+                refreshed_ok = True
+                last_poll_error = ""
+            except Exception as exc:  # noqa: BLE001 - transient poll failure
+                phase = "Unknown"
+                err_text = f"{type(exc).__name__}: {exc}"
+                if err_text != last_poll_error:
+                    logger.warning(
+                        "checkpoint phase refresh failed id=%s: %s",
+                        str(getattr(record, "id", ""))[:12],
+                        err_text,
+                    )
+                    last_poll_error = err_text
+                else:
+                    logger.debug(
+                        "checkpoint phase refresh still failing id=%s: %s",
+                        str(getattr(record, "id", ""))[:12],
+                        err_text,
+                    )
+        phase = str(phase or "Unknown")
+        raw_status = ""
+        if refreshed_ok:
+            raw_status = str(
+                getattr(env, "sandbox_status", "") or ""
+            ).strip().lower()
+        fail_reason = str(getattr(env, "fail_reason", "") or "").strip()
+        if resume_after:
+            # 成功只认 Running **且** 快照已在列表可查；Stopped/Failed 是失败，
+            # 必须立刻返回，不能等 600s。
+            if raw_status in {"running", "up", "ready"} or (
+                not raw_status and phase == "Running"
+            ):
+                if await _checkpoint_snapshot_exists(record, checkpoint_id):
+                    return "running"
+            if raw_status in {"stopped", "exited"} or phase in {"Failed", "NotFound"}:
+                return "failed"
+            if raw_status in {"failed", "error", "dead", "notfound"}:
+                return "failed"
+        else:
+            if raw_status in {"failed", "error", "dead", "notfound"} or phase in {
+                "Failed",
+                "NotFound",
+            }:
+                return "failed"
+            stopped = raw_status in {"stopped", "exited"}
+            if stopped:
+                if fail_reason:
+                    return "failed"
+                if await _checkpoint_snapshot_exists(record, checkpoint_id):
+                    return "stopped"
+                # 平台已 Stopped，但快照列表尚未刷新出来：继续等到超时。
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return "timeout"
+        await asyncio.sleep(min(interval, remaining))
+
+
+_CHECKPOINT_DIR_UNSUPPORTED = (
+    "docker-rt stores snapshots on the platform OSS; a custom "
+    "CheckpointDir is not supported"
+)
+_CHECKPOINT_DIR_QUERY_KEYS = (
+    "checkpoint-dir",
+    "checkpoint_dir",
+    "CheckpointDir",
+    "dir",
+)
+
+
+def _reject_custom_checkpoint_dir(*values: Any) -> web.Response | None:
+    """带非空目录参数的 checkpoint 请求一律 400：快照只在平台侧。"""
+    for value in values:
+        if value is not None and str(value).strip():
+            return _err(400, _CHECKPOINT_DIR_UNSUPPORTED)
+    return None
+
+
+def _reject_custom_checkpoint_dir_query(request: web.Request) -> web.Response | None:
+    """检查 start / ls / rm 查询串里的目录参数。"""
+    query = request.rel_url.query
+    return _reject_custom_checkpoint_dir(
+        *(query.get(key) for key in _CHECKPOINT_DIR_QUERY_KEYS)
+    )
+
+
+async def create_container_checkpoint(request: web.Request) -> web.Response:
+    """POST /containers/{id}/checkpoints — docker checkpoint create."""
+    store: ContainerStore = request.app["store"]
+    cid = request.match_info["id"]
+    record = store.get(cid)
+    if record is None:
+        return _err(404, f"No such container: {cid}")
+    if not _is_agent_record(record):
+        return _err(
+            400,
+            "docker checkpoint is only supported for agent sandboxes",
+        )
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    if not isinstance(body, dict):
+        return _err(400, "invalid checkpoint request body")
+    dir_error = _reject_custom_checkpoint_dir(
+        body.get("CheckpointDir"),
+        body.get("checkpoint-dir"),
+        body.get("checkpoint_dir"),
+        body.get("dir"),
+    )
+    if dir_error is not None:
+        return dir_error
+    checkpoint_id = str(
+        body.get("CheckpointID")
+        or body.get("CheckpointId")
+        or body.get("checkpoint_id")
+        or ""
+    ).strip()
+    if not checkpoint_id:
+        return _err(400, "CheckpointID is required")
+
+    await _refresh_record_state(record, store)
+    async with record.lock:
+        if record.state != ContainerState.RUNNING:
+            return _err(409, f"Container {cid} is not running")
+        exit_flag = _parse_checkpoint_exit(body)
+        resume_after = not exit_flag
+        sandbox_id, _ = _sandbox_identity(record)
+        if not sandbox_id:
+            return _err(500, "sandbox id is missing for this container")
+    # 网络调用与轮询放到锁外：慢快照不能把同容器的 docker stop/start 一起挂住。
+    client = _checkpoint_client(record)
+    env = getattr(record, "kube_env", None)
+    if env is not None and hasattr(env, "fail_reason"):
+        # 新一轮快照不能继承上一轮遗留的失败原因。
+        env.fail_reason = ""
+    try:
+        await client.create_snapshot(
+            sandbox_id,
+            tag_name=checkpoint_id,
+            resume_after=resume_after,
+        )
+    except Exception as exc:  # noqa: BLE001
+        record.error = format_exception_message(exc)
+        logger.error(
+            "checkpoint create failed id=%s name=%s: %s",
+            cid[:12],
+            checkpoint_id,
+            record.error,
+        )
+        return _err(500, format_exception_message(exc))
+
+    outcome = await _wait_checkpoint_transition(
+        record,
+        resume_after=resume_after,
+        checkpoint_id=checkpoint_id,
+    )
+    if outcome == "failed" or outcome == "timeout":
+        env = getattr(record, "kube_env", None)
+        reason = str(getattr(env, "fail_reason", "") or "").strip()
+        detail = f"{outcome}: {reason}" if reason else outcome
+        record.error = (
+            f"snapshot {checkpoint_id!r} "
+            f"{'did not resume' if resume_after else 'did not stop'} "
+            f"({detail})"
+        )
+        logger.error(
+            "checkpoint transition failed id=%s name=%s outcome=%s",
+            cid[:12],
+            checkpoint_id,
+            outcome,
+        )
+        return _err(500, record.error)
+
+    if resume_after:
+        rift_error = await _ensure_rift_for_record(record)
+        if rift_error is not None:
+            return rift_error
+        async with record.lock:
+            record.sandbox_status = "Running"
+            record.error = None
+            record.snapshot_tag = checkpoint_id
+            await store.set_state(record, ContainerState.RUNNING)
+        return _json({"Id": checkpoint_id}, status=201)
+
+    # Exit=true: sandbox stopped after checkpoint; close data plane locally.
+    await _stop_port_forward(record)
+    env = getattr(record, "kube_env", None)
+    close_rift = getattr(env, "_close_rift", None)
+    if callable(close_rift):
+        try:
+            await call_environment_method(env, "_close_rift")
+        except Exception:  # noqa: BLE001 - best effort
+            logger.debug("close rift failed id=%s", cid[:12], exc_info=True)
+    async with record.lock:
+        record.sandbox_status = "Stopped"
+        record.finished_at = time.time()
+        record.exit_code = 0
+        record.error = None
+        # 记录最近一次成功 checkpoint（普通 docker start 不再自动恢复）。
+        record.snapshot_tag = checkpoint_id
+        await store.set_state(record, ContainerState.EXITED)
+
+    await _release_service(record, request.app)
+    await _emit(request, action="die", record=record)
+    return _json({"Id": checkpoint_id}, status=201)
+
+
+async def list_container_checkpoints(request: web.Request) -> web.Response:
+    """GET /containers/{id}/checkpoints — docker checkpoint ls."""
+    store: ContainerStore = request.app["store"]
+    cid = request.match_info["id"]
+    record = store.get(cid)
+    if record is None:
+        return _err(404, f"No such container: {cid}")
+    if not _is_agent_record(record):
+        return _err(
+            400,
+            "docker checkpoint is only supported for agent sandboxes",
+        )
+    dir_error = _reject_custom_checkpoint_dir_query(request)
+    if dir_error is not None:
+        return dir_error
+    sandbox_id, _ = _sandbox_identity(record)
+    if not sandbox_id:
+        return _err(500, "sandbox id is missing for this container")
+    client = _checkpoint_client(record)
+    try:
+        snapshots = await client.list_snapshots(sandbox_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "checkpoint list failed id=%s: %s",
+            cid[:12],
+            format_exception_message(exc),
+        )
+        return _err(500, format_exception_message(exc))
+    result: list[dict[str, Any]] = []
+    for item in snapshots or []:
+        if isinstance(item, dict):
+            name = item.get("name") or (item.get("metadata") or {}).get("name")
+        else:
+            name = getattr(item, "name", None)
+        if name:
+            result.append({"Name": str(name)})
+    return _json(result, status=200)
+
+
+async def delete_container_checkpoint(request: web.Request) -> web.Response:
+    """DELETE /containers/{id}/checkpoints/{checkpoint} — docker checkpoint rm."""
+    store: ContainerStore = request.app["store"]
+    cid = request.match_info["id"]
+    record = store.get(cid)
+    if record is None:
+        return _err(404, f"No such container: {cid}")
+    if not _is_agent_record(record):
+        return _err(
+            400,
+            "docker checkpoint is only supported for agent sandboxes",
+        )
+    dir_error = _reject_custom_checkpoint_dir_query(request)
+    if dir_error is not None:
+        return dir_error
+    checkpoint = str(request.match_info.get("checkpoint") or "").strip()
+    if not checkpoint:
+        return _err(400, "checkpoint name is required")
+    client = _checkpoint_client(record)
+    try:
+        deleted = await client.delete_snapshot(checkpoint)
+    except Exception as exc:  # noqa: BLE001
+        status_code = getattr(exc, "status_code", None)
+        message = format_exception_message(exc)
+        if status_code == 404 or "not found" in message.lower():
+            return _err(404, f"No such checkpoint: {checkpoint}")
+        logger.error(
+            "checkpoint delete failed id=%s name=%s: %s",
+            cid[:12],
+            checkpoint,
+            message,
+        )
+        return _err(500, message)
+    if deleted is False:
+        return _err(404, f"No such checkpoint: {checkpoint}")
+    async with record.lock:
+        if getattr(record, "snapshot_tag", None) == checkpoint:
+            # 快照已删除：清掉恢复点，否则后续普通 docker start 会拿它去 resume。
+            record.snapshot_tag = None
+        env = getattr(record, "kube_env", None)
+        if getattr(env, "snapshot_tag", None) == checkpoint:
+            env.snapshot_tag = None
+    return _empty(204)
+
+
 async def stop_container(request: web.Request) -> web.Response:
     store: ContainerStore = request.app["store"]
     cid = request.match_info["id"]
@@ -2781,11 +3341,15 @@ async def stop_container(request: web.Request) -> web.Response:
             stop = getattr(record.kube_env, "stop", None)
             if callable(stop):
                 await call_environment_method(record.kube_env, "stop")
+                record.sandbox_status = getattr(
+                    record.kube_env, "sandbox_status", "Stopped"
+                )
             else:
+                old_sandbox_id = record.sandbox_id
                 await call_environment_method(record.kube_env, "cleanup")
-            record.sandbox_status = getattr(
-                record.kube_env, "sandbox_status", "Stopped"
-            )
+                record.sandbox_id = None
+                record.sandbox_status = None
+                remove_mapping(record.id, old_sandbox_id)
         record.pod_name = (
             getattr(record.kube_env, "sandbox_id", None)
             if record.kube_env is not None
@@ -2822,12 +3386,14 @@ async def kill_container(request: web.Request) -> web.Response:
             return _err(409, f"Container {cid} is not running")
         await _stop_port_forward(record)
         if record.kube_env is not None:
+            old_sandbox_id = record.sandbox_id
             try:
                 await call_environment_method(record.kube_env, "cleanup")
             except Exception as exc:
                 record.error = format_exception_message(exc)
                 return _err(500, format_exception_message(exc))
-            record.kube_env = None
+            _forget_backend_sandbox(record)
+            remove_mapping(record.id, old_sandbox_id)
         record.pod_name = None
         # Conventional exit codes: 128 + signal number (SIGKILL=9 -> 137)
         record.exit_code = 137 if "KILL" in sig_name else 143 if "TERM" in sig_name else 1
@@ -2849,17 +3415,92 @@ async def restart_container(request: web.Request) -> web.Response:
         return _err(404, f"No such container: {cid}")
 
     await _refresh_record_state(record, store)
+    # restart 没有 --checkpoint 参数：一律冷启动，不沿用上次快照 tag。
     if record.kube_env is not None and hasattr(record.kube_env, "restart"):
-        try:
-            await call_environment_method(record.kube_env, "restart")
-        except Exception as exc:
-            return _err(
-                500,
-                f"restart backend failed: {format_exception_message(exc)}",
-            )
-        await store.set_state(record, ContainerState.RUNNING)
-        record.error = None
-        record.finished_at = None
+        kube_env = record.kube_env
+        async with record.lock:
+            await _stop_port_forward(record)
+            try:
+                await call_environment_method(kube_env, "restart")
+            except Exception as exc:
+                record.error = format_exception_message(exc)
+                await store.set_state(record, ContainerState.DEAD)
+                logger.error("restart failed: %s", record.error)
+                logger.debug("restart failed detail", exc_info=True)
+                return _err(
+                    500,
+                    f"restart backend failed: {format_exception_message(exc)}",
+                )
+            record.error = None
+            record.finished_at = None
+            record.started_at = time.time()
+            record.exit_code = 0
+            record.sandbox_id = getattr(kube_env, "sandbox_id", None)
+            record.sandbox_status = getattr(kube_env, "sandbox_status", None)
+            record.pod_name = getattr(kube_env, "pod_name", None) or record.pod_name
+            if record.sandbox_id:
+                set_mapping(record.id, record.sandbox_id)
+            ready_timeout = float(getattr(record, "ready_timeout", 600) or 600)
+            try:
+                ready_status = await _wait_container_ready(
+                    record, timeout=ready_timeout
+                )
+            except Exception as exc:
+                record.error = format_exception_message(exc)
+                await store.set_state(record, ContainerState.DEAD)
+                logger.error(
+                    "restart readiness wait failed; keeping sandbox %s for "
+                    "inspection (`docker rm` to delete): %s",
+                    record.sandbox_id or record.id[:12],
+                    record.error,
+                )
+                logger.debug("restart readiness detail", exc_info=True)
+                return _err(500, format_exception_message(exc))
+            if ready_status == "failed":
+                record.error = _sandbox_start_failure(kube_env)
+                await store.set_state(record, ContainerState.DEAD)
+                logger.error(
+                    "sandbox failed to restart; keeping sandbox %s for inspection "
+                    "(`docker rm` to delete): %s",
+                    record.sandbox_id or record.id[:12],
+                    record.error,
+                )
+                return _err(500, record.error)
+            if ready_status == "stopped":
+                record.finished_at = time.time()
+                await store.set_state(record, ContainerState.EXITED)
+            else:
+                try:
+                    await _start_port_forward(record)
+                except Exception as exc:
+                    try:
+                        await call_environment_method(kube_env, "cleanup")
+                    except Exception:
+                        logger.exception("restart cleanup failed")
+                    _forget_backend_sandbox(record)
+                    record.error = format_exception_message(exc)
+                    await store.set_state(record, ContainerState.DEAD)
+                    logger.exception("port publish failed on restart")
+                    return _err(500, format_exception_message(exc))
+                rift_error = await _ensure_rift_for_record(record)
+                if rift_error is not None:
+                    try:
+                        await _stop_port_forward(record)
+                    except Exception:
+                        logger.debug(
+                            "stop port forward after restart rift failure failed",
+                            exc_info=True,
+                        )
+                    try:
+                        await call_environment_method(kube_env, "cleanup")
+                    except Exception:
+                        logger.exception("restart cleanup failed")
+                    _forget_backend_sandbox(record)
+                    record.finished_at = time.time()
+                    await store.set_state(record, ContainerState.DEAD)
+                    return rift_error
+                await store.set_state(record, ContainerState.RUNNING)
+                _spawn_pod_watch(request.app, record.id)
         await _emit(request, action="restart", record=record)
         return _empty(204)
 
@@ -2868,8 +3509,9 @@ async def restart_container(request: web.Request) -> web.Response:
         if record.state == ContainerState.RUNNING and record.kube_env is not None:
             await _stop_port_forward(record)
             await call_environment_method(record.kube_env, "cleanup")
-            record.kube_env = None
-            record.pod_name = None
+            old_sandbox_id = record.sandbox_id
+            _forget_backend_sandbox(record)
+            remove_mapping(record.id, old_sandbox_id)
             record.exit_code = 0
             record.finished_at = time.time()
             await store.set_state(record, ContainerState.EXITED)
@@ -2882,6 +3524,7 @@ async def restart_container(request: web.Request) -> web.Response:
         labels=getattr(record, "labels", None) or {},
         container_name=record.name,
     )
+    start_options = _sandbox_start_options(record, snapshot_start=False)
     async with record.lock:
         # restart 不是前台 run：没有 attach 在执行 Cmd，PID1 恢复跑用户命令。
         record.foreground_attach = False
@@ -2890,7 +3533,6 @@ async def restart_container(request: web.Request) -> web.Response:
                 start_kube_environment,
                 image=pull_image,
                 namespace=record.namespace,
-                env=record.env,
                 working_dir=record.working_dir,
                 ready_timeout=record.ready_timeout,
                 pod_timeout=record.pod_timeout,
@@ -2899,31 +3541,22 @@ async def restart_container(request: web.Request) -> web.Response:
                 kube_context=record.kube_context,
                 container_id=record.id,
                 container_name=record.name,
-                binds=getattr(record, "binds", None) or [],
-                mounts=getattr(record, "mounts", None) or [],
-                tmpfs=getattr(record, "tmpfs", None) or {},
                 volume_store=request.app.get("volumes"),
                 hostname=hostname,
-                # docker run IMG（未给命令）若直接跑镜像 CMD，PID1 在无 tty 下会
-                # 立即退出、被 STS 反复拉起（可写层重置 → docker cp 的文件消失）。
-                # 用长驻占位保住容器语义；要跑命令用 docker exec（前台 run 结束会
-                # 停沙箱，见 attach_container）。
-                command=_sandbox_command(record),
-                entrypoint=getattr(record, "entrypoint", None),
                 tty=bool(getattr(record, "tty", False)),
                 stdin=bool(
                     getattr(record, "open_stdin", False)
                     or getattr(record, "attach_stdin", False)
                 ),
-                port_bindings=getattr(record, "port_bindings", None) or {},
-                exposed_ports=getattr(record, "exposed_ports", None) or {},
-                publish_all_ports=bool(getattr(record, "publish_all_ports", False)),
                 memory_limit=getattr(record, "memory_limit", None),
                 memory_request=getattr(record, "memory_request", None),
                 cpu_limit=getattr(record, "cpu_limit", None),
                 cpu_request=getattr(record, "cpu_request", None),
                 gpu=getattr(record, "gpu", None),
                 gpu_card=getattr(record, "gpu_card", None),
+                sandbox_type=_record_sandbox_type(record),
+                snapshot_tag=None,
+                **start_options,
             )
         except Exception as exc:
             record.error = format_exception_message(exc)
@@ -2932,7 +3565,11 @@ async def restart_container(request: web.Request) -> web.Response:
             logger.debug("restart failed detail", exc_info=True)
             return _err(500, format_exception_message(exc))
         record.kube_env = kube_env
+        record.sandbox_id = getattr(kube_env, "sandbox_id", None)
+        record.sandbox_status = getattr(kube_env, "sandbox_status", None)
         record.pod_name = kube_env.pod_name
+        if record.sandbox_id:
+            set_mapping(record.id, record.sandbox_id)
         record.started_at = time.time()
         record.error = None
         if getattr(kube_env, "is_terminal", False):
@@ -2947,8 +3584,7 @@ async def restart_container(request: web.Request) -> web.Response:
                     await call_environment_method(kube_env, "cleanup")
                 except Exception:
                     pass
-                record.kube_env = None
-                record.pod_name = None
+                _forget_backend_sandbox(record)
                 record.error = format_exception_message(exc)
                 await store.set_state(record, ContainerState.DEAD)
                 logger.exception("port publish failed on restart")
@@ -3078,7 +3714,7 @@ async def wait_container(request: web.Request) -> web.StreamResponse:
         status=200,
         headers={
             "Api-Version": API_VERSION,
-            "Docker-Experimental": "false",
+            "Docker-Experimental": "true",
             "Ostype": "linux",
             "Cache-Control": "no-cache",
             "Content-Type": "application/json",
@@ -4228,6 +4864,9 @@ async def head_container_archive(request: web.Request) -> web.Response:
     record = store.get(cid)
     if record is None:
         return _err(404, f"No such container: {cid}")
+    # 与 GET/PUT 一致先刷新平台状态；否则 Suspended 时仅凭本地 RUNNING
+    # 就会把 HEAD stat 打到实例，触发自动 resume 并打断快照。
+    await _refresh_record_state(record, store)
     if record.kube_env is None or record.state != ContainerState.RUNNING:
         return _err(409, "Container is not running")
     if _rift_not_ready(record):
@@ -4420,15 +5059,14 @@ async def create_exec(request: web.Request) -> web.Response:
     except ValueError:
         return _err(400, "Invalid JSON body")
 
-    # Container watches keep the local state current. Avoid a remote status
-    # lookup for every exec in the normal running path.
+    # exec 前必须刷新平台状态：快照 Suspended 期间本地 record.state 仍可能
+    # 是 RUNNING（pod watch 只处理终态），只信本地状态会放行并打断挂起。
+    await _refresh_record_state(record, store)
     if record.state != ContainerState.RUNNING or record.kube_env is None:
-        await _refresh_record_state(record, store)
-        if record.state != ContainerState.RUNNING or record.kube_env is None:
-            return _err(409, "Container is not running")
+        return _err(409, "Container is not running")
 
-    # exec 默认走 rift；rift 不可达时由 start_exec 回退 middleware 终端，
-    # 不在 create 阶段拒绝（否则 CLI 连回退的机会都没有）。
+    # exec 只走 rift：create 阶段只登记命令，rift 不可用时由 start_exec
+    # 在流上返回可重试的 RIFT_UNAVAILABLE。
 
     cmd = body.get("Cmd") or []
     if isinstance(cmd, str):
@@ -4524,10 +5162,9 @@ async def start_exec(request: web.Request) -> web.StreamResponse | web.Response:
     except Exception:
         body = {}
 
+    await _refresh_record_state(container, store)
     if container.state != ContainerState.RUNNING:
-        await _refresh_record_state(container, store)
-        if container.state != ContainerState.RUNNING:
-            return _err(409, "Container is not running")
+        return _err(409, "Container is not running")
 
     detach = bool(body.get("Detach", False))
     tty = bool(body.get("Tty", exec_rec.tty))
@@ -4928,15 +5565,23 @@ def _is_foreground_attach(
     return bool(list(getattr(record, "cmd", None) or []))
 
 
-def _sandbox_command(record: Any) -> list[str]:
-    """沙箱 Pod 的 PID1 argv：前台 run 用占位进程，其余场景才跑用户 Cmd。
+def _foreground_exec_command(record: Any) -> list[str] | None:
+    """前台 run 实际 exec 的 argv：command 替换 Cmd，显式 entrypoint 与 command 合并。"""
+    command = list(getattr(record, "cmd", None) or [])
+    entrypoint = getattr(record, "entrypoint", None)
+    argv = (list(entrypoint) if entrypoint else []) + command
+    return argv or None
 
-    占位进程保证沙箱不会因为一条短命命令退出而被 STS 反复拉起；前台 run 的
-    Cmd 由 attach 会话里的 exec 执行一次（见 :func:`_is_foreground_attach`）。
+
+def _sandbox_command(record: Any) -> list[str] | None:
+    """沙箱 Pod 的 PID1 argv：前台 run 用占位进程，其余按原生 Docker 语义传 Cmd。
+
+    未给 Cmd 时返回 None，由平台按镜像 Entrypoint/Cmd 解析（与 docker run 一致）；
+    前台 run 的 Cmd 由 attach 会话里的 exec 执行一次（见 :func:`_is_foreground_attach`）。
     """
     if getattr(record, "foreground_attach", False):
         return ["sleep", "infinity"]
-    return list(getattr(record, "cmd", None) or []) or ["sleep", "infinity"]
+    return list(getattr(record, "cmd", None) or []) or None
 
 
 async def _stop_foreground_run_sandbox(
@@ -5161,7 +5806,7 @@ async def attach_container(request: web.Request) -> web.StreamResponse | web.Res
         # record（供 /wait 回给 CLI），`--rm` 则删容器。
         foreground_cmd = None
         if not stdin and not tty and list(getattr(record, "cmd", None) or []):
-            foreground_cmd = list(getattr(record, "cmd", None) or [])
+            foreground_cmd = _foreground_exec_command(record)
         try:
             resp_out = await _hijack_session(
                 request,
@@ -5333,46 +5978,20 @@ async def _hijack_session(
             _force_close_hijack(request, resp)
         return resp
 
-    # Interactive ``docker exec`` (-i/-t) 默认走 rift 的 bidi Exec 流（网关里的
-    # 真 PTY）；仅在 rift 尚未就绪或未注入时回退 middleware 终端，并留一行
-    # 脱敏 WARNING —— 对调用方静默，不往会话里写提示。
+    # Interactive docker exec (-i/-t) 只走 rift 的 bidi Exec 流；不再回退
+    # middleware 终端。rift 未就绪时由 _hijack_rift_terminal 在流上返回
+    # 可重试的 RIFT_UNAVAILABLE。
     if isinstance(kube_env, PyromindSDK) and cmd is not None:
-        channel = _pyromind_terminal_channel(kube_env)
-        if channel in {"legacy", "unavailable"}:
-            logger.warning(
-                "interactive exec fallback to middleware terminal: reason=%s id=%s",
-                "legacy_sandbox" if channel == "legacy" else "rift_not_ready",
-                (getattr(session, "id", "") or "")[:12],
-            )
-            # 这个函数返回的是「有没有接管会话」（bool），不是 HTTP 响应：
-            # 直接 return 会把 True 交给 aiohttp，中间件读 .status 就 500
-            # （2026-11-24 实测：老沙箱 exec -it 进去就断、且不报错）。
-            handled = await _hijack_pyromind_terminal(
-                request, resp, protocol, session, kube_env, tty,
-                cmd=cmd, cwd=cwd,
-            )
-            if not handled:
-                session.running = False
-                await _write_exec_error(
-                    resp,
-                    "[RIFT_UNAVAILABLE] cannot open an interactive session for "
-                    f"{kube_env.sandbox_id}: both rift and the platform terminal "
-                    "are unreachable",
-                    tty=tty,
-                )
-                _force_close_hijack(request, resp)
-            return resp
-        if channel == "rift":
-            return await _hijack_rift_terminal(
-                request,
-                resp,
-                protocol,
-                session,
-                kube_env,
-                tty,
-                cmd=cmd,
-                cwd=cwd,
-            )
+        return await _hijack_rift_terminal(
+            request,
+            resp,
+            protocol,
+            session,
+            kube_env,
+            tty,
+            cmd=cmd,
+            cwd=cwd,
+        )
 
     # 前台 run 的收尾（退出码回写 record、`--rm` 清理）**不在这里做**：这一层
         # 拿不到 ``record`` / ``store`` / ``networks`` —— 它们属于 attach 那条路径
@@ -5436,27 +6055,15 @@ async def _hijack_session(
             session.exit_code = 0
             _force_close_hijack(request, resp)
             return resp
-        # Attach has no command channel to fall back to: the terminal is the
-        # only way in, so a failure is reported on the stream itself.
-        attach_channel = _pyromind_terminal_channel(kube_env)
-        if attach_channel in {"legacy", "unavailable"}:
-            logger.warning(
-                "attach fallback to middleware terminal: reason=%s id=%s",
-                "legacy_sandbox" if attach_channel == "legacy" else "rift_not_ready",
-                (getattr(session, "id", "") or "")[:12],
-            )
-            return await _hijack_pyromind_terminal(
-                request, resp, protocol, session, kube_env, tty,
-            )
-        if attach_channel == "rift":
-            return await _hijack_rift_terminal(
-                request,
-                resp,
-                protocol,
-                session,
-                kube_env,
-                tty,
-            )
+        # Attach/interactive 同样只走 rift，不再回退 middleware 终端。
+        return await _hijack_rift_terminal(
+            request,
+            resp,
+            protocol,
+            session,
+            kube_env,
+            tty,
+        )
 
     try:
         if cmd is None:
@@ -5678,8 +6285,8 @@ def _ws_close_note(ws: Any, msg: Any) -> str:
       （1001 走了、1011 keepalive ping 超时）。
 
     ⚠️ **最该找的那一行**：本文件连平台用的是 aiohttp 客户端
-    （``client.ws_connect(url, heartbeat=30)``，见 :func:`_hijack_pyromind_terminal`；
-    ``pyromind_sdk/terminal.py`` / ``exec_stream.py`` 也是 30），它的客户端心跳是
+    （``client.ws_connect(url, heartbeat=30)``，见 :func:`_hijack_rift_terminal`；
+    旧 middleware WS 客户端已移除），它的客户端心跳是
     **ping 每 30s、等 PONG 只等 ``heartbeat/2 = 15s``**；等不到就
     ``_handle_ping_pong_exception`` → ``_close_code = ABNORMAL_CLOSURE(1006)``，
     并且往 reader 里喂一条 ``WSMessage(ERROR, ServerTimeoutError(...))``
@@ -5746,572 +6353,6 @@ def _terminal_close_notice(
         # uvicorn 收到 SIGTERM 时对每条已握手 WS 发的 code = Service Restart。
         return "\r\ndocker-rt: session closed because k8s_middleware restarted\r\n"
     return ""
-
-def _pyromind_terminal_channel(kube_env: Any) -> str:
-    """交互 exec 的通道选择：``legacy`` / ``rift`` / ``unavailable``。
-
-    * ``legacy``：老沙箱（未注入 rift-client），走 middleware 终端 WS；
-    * ``rift``：平台注入的 rift-client 就绪，走网关 Exec PTY；
-    * ``unavailable``：新沙箱但 rift 未就绪 —— exec 回退 middleware 终端，
-      并打一行 WARNING（对调用方静默）。
-
-    调用点都用 ``isinstance(kube_env, PyromindSDK)`` 守卫；非 PyromindSDK
-    适配器走下面的 attach 路径，到不了这里。
-    """
-    if getattr(kube_env, "rift_enabled", True) is False:
-        return "legacy"
-    if getattr(kube_env, "rift_ready", False):
-        return "rift"
-    return "unavailable"
-
-
-def _pyromind_terminal_exchange() -> tuple[str, str, str]:
-    """Return ``(portal_base, cluster, api_key)`` for the terminal exchange.
-
-    The key is kept out of the URL and is only sent to the portal; the token
-    minted there goes in the WebSocket's first auth frame.
-    """
-    from pyromind_sdk.client.base import (
-        ENV_API_KEY,
-        ENV_BASE_URL,
-        ENV_CLUSTER,
-    )
-    from pyromind_sdk.common.utils import api_base_url_for_cluster
-
-    api_key = (os.getenv(ENV_API_KEY) or "").strip()
-    cluster = (os.getenv(ENV_CLUSTER) or "").strip()
-    if not cluster:
-        raise RuntimeError(
-            "PYROMIND_CLUSTER is not set; docker-rt must select a cluster "
-            "from the portal's available clusters before opening a terminal."
-        )
-    base = api_base_url_for_cluster(cluster, os.getenv(ENV_BASE_URL))
-    return base.rstrip("/"), cluster, api_key
-
-async def _hijack_pyromind_terminal(
-    request: web.Request,
-    resp: web.StreamResponse,
-    protocol: Any,
-    session: Any,
-    kube_env: PyromindSDK,
-    tty: bool,
-    *,
-    cmd: list[str] | None = None,
-    cwd: str = "",
-    marker: str = "",
-    ack_path: str = "",
-) -> bool:
-    """Bridge a Docker TCP upgrade to the platform terminal WebSocket (a PTY).
-
-    Returns ``True`` once the session has been attempted. ``False`` means the
-    terminal could not be reached *and nothing was written to the hijacked
-    stream*, so the caller may still fall back to the exec-stream channel.
-    """
-    import aiohttp
-
-    cols = int(getattr(session, "tty_cols", 0) or 0) or 80
-    rows = int(getattr(session, "tty_rows", 0) or 0) or 24
-    exchange_base, cluster, api_key = _pyromind_terminal_exchange()
-    session.running = True
-    logger.info(
-        "pyromind terminal hijack start id=%s sandbox=%s %dx%d cmd=%s",
-        getattr(session, "id", "")[:12],
-        kube_env.sandbox_id,
-        cols,
-        rows,
-        redact(cmd) if cmd else "(login shell)",
-    )
-    # 收尾摘要用的观测点（2026-10-16 补日志）：
-    #   * ``stop``  —— 这条会话**为什么结束**（=`_ws_close_note` 的一句话）；
-    #   * ``stats`` —— 两个方向各搬了多少字节 / 多少帧。
-    # 放在 ``try`` **外面**，这样最外层 ``finally`` 也能读到它们并打一行摘要 ——
-    # 用户要的是"谁先断"，而这件事只能靠"结束原因 + 收尾时客户端连接状态"一起看。
-    started_at = time.monotonic()
-    stop: list[str] = [""]
-    #: 关帧的结构化信息（``_ws_close_note`` 是给别人看的字符串，这里留原始值给
-    #: "该不该给用户打一行说明"的判断用）。
-    stop_info: dict[str, Any] = {"close_code": None, "close_reason": ""}
-    #: ``last_traffic`` 用来判断"是不是闲了很久才被平台关的"（见
-    #: :func:`_terminal_close_notice`）。
-    stats = {
-        "pty_to_cli": 0,
-        "cli_to_pty": 0,
-        "frames_out": 0,
-        "last_traffic": started_at,
-    }
-    try:
-        async with aiohttp.ClientSession() as client:
-            from pyromind_sdk.terminal import (
-                TerminalAuthExpired,
-                TerminalError,
-                async_fetch_terminal_token,
-                build_terminal_websocket_url,
-            )
-
-            async def _open_terminal():
-                """换票 + 连接 + 鉴权握手上报，返回已 ``auth_ok`` 的 ws。
-
-                等 ``auth_ok`` 再返回，这样 token 过期/被拒能在开始泵数据之前
-                识别出来并重试一次，而不是让用户看到一次莫名的断开。
-                """
-                token, api_base_url = await async_fetch_terminal_token(
-                    exchange_base,
-                    kube_env.sandbox_id or "",
-                    api_key,
-                    cluster,
-                )
-                url = build_terminal_websocket_url(
-                    api_base_url,
-                    kube_env.sandbox_id or "",
-                    cols=cols,
-                    rows=rows,
-                    command=list(cmd) if cmd else None,
-                    cwd=cwd or None,
-                )
-                try:
-                    ws_local = await client.ws_connect(
-                        url,
-                        heartbeat=30,
-                        headers={TRACE_ID_HEADER: ensure_trace_id()},
-                    )
-                except aiohttp.WSServerHandshakeError as exc:
-                    if exc.status == 401:
-                        raise TerminalAuthExpired(
-                            "terminal handshake rejected (HTTP 401)"
-                        ) from exc
-                    raise
-                # Short-lived token in the first frame; nothing secret in the
-                # handshake URL or headers.
-                await ws_local.send_str(
-                    json.dumps({"type": "auth", "token": token})
-                )
-                try:
-                    first = await asyncio.wait_for(
-                        ws_local.receive(),
-                        timeout=_TERMINAL_AUTH_TIMEOUT_S,
-                    )
-                except asyncio.TimeoutError as exc:
-                    await ws_local.close()
-                    raise TerminalError(
-                        "terminal auth handshake timed out"
-                    ) from exc
-
-                if first.type == aiohttp.WSMsgType.TEXT:
-                    try:
-                        obj = json.loads(first.data)
-                    except (json.JSONDecodeError, TypeError):
-                        obj = {}
-                    if isinstance(obj, dict) and obj.get("type") == "auth_ok":
-                        return ws_local
-                    await ws_local.close()
-                    raise TerminalError(
-                        f"terminal auth handshake returned {first.data!r}"
-                    )
-                if first.type in (
-                    aiohttp.WSMsgType.CLOSE,
-                    aiohttp.WSMsgType.CLOSED,
-                    aiohttp.WSMsgType.ERROR,
-                ):
-                    close_code = ws_local.close_code or (
-                        first.data if first.type == aiohttp.WSMsgType.CLOSE else None
-                    )
-                    await ws_local.close()
-                    if close_code == 4001:
-                        raise TerminalAuthExpired(
-                            "terminal auth token rejected (close code 4001)"
-                        )
-                    raise TerminalError(
-                        f"terminal closed during auth (code={close_code})"
-                    )
-                await ws_local.close()
-                raise TerminalError(
-                    "terminal auth handshake returned an unexpected frame"
-                )
-
-            try:
-                try:
-                    ws = await _open_terminal()
-                except TerminalAuthExpired:
-                    # 60s WS token 在慢链路上可能已过期；只重换一次。
-                    logger.warning(
-                        "terminal auth token rejected, retrying once id=%s",
-                        getattr(session, "id", "")[:12],
-                    )
-                    ws = await _open_terminal()
-                logger.info(
-                    "terminal connected id=%s", getattr(session, "id", "")[:12]
-                )
-            except (
-                aiohttp.ClientError,
-                OSError,
-                TokenError,
-                TerminalError,
-            ) as exc:
-                session.running = False
-                if cmd is not None:
-                    # Interactive exec: the caller can still use the command
-                    # channel, so leave the stream untouched.
-                    logger.warning(
-                        "terminal connection failed for id=%s (%s: %s)",
-                        getattr(session, "id", "")[:12],
-                        type(exc).__name__,
-                        exc,
-                    )
-                    return False
-                # Attach: there is no alternative transport. Say so on the
-                # stream instead of leaving an empty terminal behind.
-                await _write_exec_error(
-                    resp,
-                    f"docker-rt: cannot open an interactive session for "
-                    f"{kube_env.sandbox_id}: {redact_text(str(exc))}",
-                    tty=tty,
-                )
-                return True
-
-            session_over = asyncio.Event()
-
-            async def push_resize(width: int, height: int) -> None:
-                await ws.send_str(
-                    json.dumps(
-                        {"type": "resize", "cols": width, "rows": height}
-                    )
-                )
-
-            # ``docker exec -t`` sends its geometry *before* start, but a user
-            # dragging the window afterwards lands here through
-            # ``POST /exec/{id}/resize``.
-            session.resize_hook = push_resize
-
-            async def pump_out() -> None:
-                # 结束标记的滚动缓冲（PTY 是合并流，没有 stderr 通道可分辨）：
-                # 标记可能被拆在两次读取里，所以尾巴要留一截不急着发。
-                #
-                # ⚠️ 这一截必须由 :func:`_marker_holdback` 算（只留"真的可能是标记
-                # 前缀"的字节）。原来无条件留 ``len(marker)+1`` = 47 字节，于是
-                # 交互式 shell 的提示符 ``# ``（2 字节）**一个字节都发不出去** ——
-                # 用户 ``docker exec -it c sh`` 看到的是**全黑屏**，像卡在建连；
-                # 之后每个字符的回显都落后 47 字节，用户猛敲 Enter/Ctrl-C 只会
-                # 看到一串迟到的 ``#`` 涌出来（2026-10-15 用户实测症状）。
-                marker_bytes = marker.encode() if marker else b""
-                filter_buf = bytearray()
-                ack_fired = False
-
-                def _strip_marker(raw: bytes) -> bytes:
-                    """把结束标记摘掉；看到标记立刻落回执（生产者随后才退出）。"""
-                    nonlocal ack_fired
-                    if not marker_bytes:
-                        return raw
-                    filter_buf.extend(raw)
-                    idx = bytes(filter_buf).find(marker_bytes)
-                    if idx >= 0:
-                        if not ack_fired:
-                            ack_fired = True
-                            if ack_path:
-                                asyncio.create_task(kube_env.write_ack(ack_path))
-                        payload = bytes(filter_buf[:idx])
-                        del filter_buf[: idx + len(marker_bytes)]
-                        payload += bytes(filter_buf).lstrip(b"\r\n")
-                        filter_buf.clear()
-                        return payload
-                    hold = _marker_holdback(filter_buf, marker_bytes)
-                    if len(filter_buf) <= hold:
-                        return b""
-                    payload = bytes(filter_buf[: len(filter_buf) - hold])
-                    del filter_buf[: len(filter_buf) - hold]
-                    return payload
-
-                # ⚠️ 显式 ``receive()``，**不要** ``async for``：aiohttp 的
-                # ``__anext__`` 在 CLOSE/CLOSING/CLOSED 上直接 StopAsyncIteration，
-                # 循环体看不到它们 ⇒ 关帧会被静默吞掉（见 :func:`_ws_close_note`）。
-                # 这里每个出口都往 ``stop`` 里写一句"为什么结束"，收尾日志才有的看。
-                while True:
-                    try:
-                        msg = await ws.receive()
-                    except Exception as exc:  # noqa: BLE001 — 记录类型就够了
-                        stop[0] = f"receive-raised {type(exc).__name__}: {exc}"
-                        session_over.set()
-                        break
-                    if session_over.is_set():
-                        # 别的任务先结束了（stdin 侧出错 / 客户端断开被发现）。
-                        stop[0] = stop[0] or "stopped-by-peer-task"
-                        break
-                    if msg.type in _WS_END_TYPES:
-                        stop_info["close_code"] = getattr(ws, "close_code", None)
-                        stop_info["close_reason"] = (
-                            getattr(ws, "close_reason", None) or ""
-                        )
-                        stop[0] = _ws_close_note(ws, msg)
-                        session_over.set()
-                        break
-                    if msg.type == aiohttp.WSMsgType.BINARY:
-                        try:
-                            # 有没有 -t 决定客户端怎么解析：帧头的有无必须跟着它走
-                            # （见 _pty_output_for_client）。
-                            payload = _strip_marker(msg.data)
-                            if not payload:
-                                continue
-                            stats["pty_to_cli"] += len(payload)
-                            stats["last_traffic"] = time.monotonic()
-                            stats["frames_out"] += 1
-                            await resp.write(
-                                _pty_output_for_client(payload, tty=tty)
-                            )
-                            await resp.drain()
-                        except (
-                            ConnectionResetError,
-                            RuntimeError,
-                            ConnectionError,
-                        ) as exc:
-                            # 写不进去 = **docker CLI 那边先没了**（终端被关、
-                            # 进程被杀、本机网络断）。原来这里是静默 break，
-                            # 于是"CLI 先断"和"平台先断"在日志里分不出来。
-                            stop[0] = (
-                                f"docker-client-write-failed "
-                                f"{type(exc).__name__}: {exc}"
-                            )
-                            session_over.set()
-                            break
-                    elif msg.type == aiohttp.WSMsgType.TEXT:
-                        try:
-                            obj = json.loads(msg.data)
-                            # Control frames (keep-alive pong / handshake auth_ok)
-                            # must never be rendered into the user's terminal.
-                            if isinstance(obj, dict) and obj.get("type") in (
-                                "pong",
-                                "auth_ok",
-                            ):
-                                continue
-                        except (json.JSONDecodeError, TypeError):
-                            pass
-                        try:
-                            payload = msg.data.encode("utf-8", errors="replace")
-                            stats["pty_to_cli"] += len(payload)
-                            stats["last_traffic"] = time.monotonic()
-                            stats["frames_out"] += 1
-                            await resp.write(
-                                payload
-                                if tty
-                                else _pty_output_for_client(payload, tty=False)
-                            )
-                            await resp.drain()
-                        except (
-                            ConnectionResetError,
-                            RuntimeError,
-                            ConnectionError,
-                        ) as exc:
-                            stop[0] = (
-                                f"docker-client-write-failed "
-                                f"{type(exc).__name__}: {exc}"
-                            )
-                            session_over.set()
-                            break
-
-                # 流结束了：把为"标记可能被拆帧"而暂存的尾巴**刷出去**。
-                # 不刷的话最后 ≤len(marker)+1 字节会被永远压在缓冲里丢掉 —— 短输出
-                # （比如 `echo hi`）会整体消失（2026-10-14 本地复现暴露的就是这个）。
-                if marker_bytes and filter_buf:
-                    pending = bytes(filter_buf)
-                    filter_buf.clear()
-                    if pending:
-                        if not ack_fired:
-                            logger.warning(
-                                "pyromind terminal stream ended without the end marker; "
-                                "output may be truncated id=%s (flushing %d buffered bytes)",
-                                getattr(session, "id", "")[:12],
-                                len(pending),
-                            )
-                        try:
-                            await resp.write(
-                                _pty_output_for_client(pending, tty=tty)
-                            )
-                            await resp.drain()
-                        except (
-                            ConnectionResetError,
-                            RuntimeError,
-                            ConnectionError,
-                        ):
-                            session_over.set()
-
-            async def pump_in() -> None:
-                """客户端 stdin → PTY。
-
-                ⚠️ stdin **只**能从 ``protocol._message_tail`` 取（见
-                :func:`_take_client_stdin`）。旧实现在没有 tail 时读
-                ``request.content.readany()`` 并把它的 ``b""`` 当"客户端 stdin 关了"
-                —— 而 upgrade 之后 payload 早已 EOF，``readany()`` 每次都立刻返回
-                ``b""``（2026-10-15 本地实测）：于是**每条 ``docker exec -it`` 一进
-                shell 就给 PTY 发 Ctrl-D**，提示符刚打出来进程就没了 —— 用户报的
-                "进去就退/根本敲不了字"就是这个（keystrokes 全部堆在
-                ``_message_tail``，一个字节都没被搬走）。
-
-                **stdin 半关闭（EOF）≠ 会话结束** —— Docker 的 ``-i`` 语义是
-                「stdin 关了，命令继续跑到自然结束」。真的半关闭由
-                :func:`_keep_transport_after_client_eof` 记成事件；PTY 传不了真 EOF，
-                用 **Ctrl-D（0x04）** 近似（交互 shell 的行规程里它就是 EOF；对一次性
-                命令是多余的无害字节），之后**继续泵输出**，直到 terminal WS 关闭。
-                客户端真正断开由 ``pump_out`` 的 write 失败兜底。
-                """
-                eof_sent = False
-                try:
-                    while not session_over.is_set():
-                        data = _take_client_stdin(protocol)
-                        if data:
-                            stats["cli_to_pty"] += len(data)
-                            stats["last_traffic"] = time.monotonic()
-                            await ws.send_bytes(data)
-                            continue
-                        if not eof_sent and _client_stdin_eof(protocol):
-                            eof_sent = True
-                            try:
-                                await ws.send_bytes(b"\x04")
-                                logger.debug(
-                                    "pyromind terminal stdin EOF -> EOT, draining "
-                                    "output until the command ends"
-                                )
-                            except Exception:
-                                pass
-                            continue
-                        await asyncio.sleep(0.02)
-                except Exception as exc:
-                    logger.debug("pyromind terminal stdin end: %s", exc)
-                    session_over.set()
-
-            async def send_pings() -> None:
-                """每 60 秒发一个应用层 ``{"type":"ping"}``（不是 WS 协议层 PING）。
-
-                ⚠️ 失败**必须记一笔**（2026-10-16 补日志）：原来是
-                ``except Exception: pass``，把"这条 WS 已经写不进去了"整个吞掉，
-                而且它**从不** ``session_over.set()`` —— keepalive 因此完全失去
-                "探活"作用，连接死了只能等内核 TCP 重传超时（Linux 默认
-                ``tcp_retries2=15`` ≈ 924s ≈ 15.4 分钟）才发现。2026-10-15 那次
-                "中间件 19:41:12 判定客户端 WS 已断、docker-rt 19:57:53 才收场"
-                正好就是这个量级。只记**第一次**，避免每分钟刷屏。
-                """
-                logged = False
-                while not session_over.is_set():
-                    try:
-                        await asyncio.sleep(60)
-                        if session_over.is_set():
-                            break
-                        await ws.send_str(json.dumps({"type": "ping"}))
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:  # noqa: BLE001
-                        if not logged:
-                            logged = True
-                            logger.warning(
-                                "pyromind terminal keepalive ping failed id=%s "
-                                "(%s: %s); the platform WS is already gone",
-                                getattr(session, "id", "")[:12],
-                                type(exc).__name__,
-                                exc,
-                            )
-
-            out_task = asyncio.create_task(pump_out())
-            in_task = asyncio.create_task(pump_in())
-            ping_task = asyncio.create_task(send_pings())
-            try:
-                # **只等 pump_out**：会话的终点是"命令输出结束"（terminal WS 关闭）。
-                # 之前是 FIRST_COMPLETED —— stdin 一 EOF（``</dev/null``、或 harness
-                # 提前关 stdin）pump_in 就返回，等待立刻结束，pump_out 连同还没来得及
-                # 传的输出一起被取消 ⇒ ``docker exec -i`` 输出为空。
-                # 客户端真断开时 pump_out 的 write 会失败并 set session_over ✓。
-                await asyncio.wait((out_task,))
-                # asyncio.wait 不消费任务异常：pump_out 挂掉时这里以前完全静默，
-                # 摘要只剩 reason=unknown、pty->cli=0B，看起来像"平台没回数据"。
-                out_error = out_task.exception()
-                if out_error is not None:
-                    stop[0] = stop[0] or (
-                        f"pump-out-failed {type(out_error).__name__}: {out_error}"
-                    )
-                    logger.error(
-                        "pyromind terminal pump_out failed id=%s",
-                        getattr(session, "id", "")[:12],
-                        exc_info=out_error,
-                    )
-            finally:
-                session_over.set()
-                for task in (out_task, in_task, ping_task):
-                    task.cancel()
-                await asyncio.gather(
-                    out_task,
-                    in_task,
-                    ping_task,
-                    return_exceptions=True,
-                )
-                try:
-                    await ws.close()
-                except Exception:
-                    pass
-    except Exception:
-        # The 101 is already on the wire, so there is no status code left to
-        # report with — and re-raising would tear the server down. Report and
-        # close; never ask the caller to fall back here, the command may
-        # already have run.
-        logger.exception("pyromind terminal hijack failed")
-    finally:
-        session.running = False
-        session.resize_hook = None
-        if session.exit_code is None:
-            # The terminal API has no exit status to relay (the PTY is closed
-            # when the shell ends), so report success rather than a bogus
-            # failure code — ``docker exec -it`` then exits 0, like a shell
-            # that the user quit with ``exit``/Ctrl-D.
-            session.exit_code = 0
-        # 会话结束原因；前台 run 是否停沙箱由 attach 入口时的容器状态判定
-        # （见 ``_is_foreground_run``），这里只做记录。
-        session.stop_reason = stop[0] or "unknown"
-        # 给 **tty** 会话留一句人话（见 :func:`_terminal_close_notice`）。平台侧
-        # 主动关门（空闲看门狗 / pod 重启）时客户端看到的是**干净的 EOF**，屏幕上
-        # 一个字都没有 —— 用户只会觉得"莫名其妙自己断了"。必须在
-        # ``_force_close_hijack`` **之前**写，之后就写不出去了。
-        # 非 tty 会话不写：那边 stdout 是要被管道消费的，掺字会污染数据。
-        if getattr(session, "tty", False):
-            notice = _terminal_close_notice(
-                close_code=stop_info.get("close_code"),
-                close_reason=str(stop_info.get("close_reason") or ""),
-                last_traffic=stats["last_traffic"],
-                now=time.monotonic(),
-            )
-            if notice:
-                try:
-                    await resp.write(notice.encode("utf-8"))
-                    await resp.drain()
-                    logger.info(
-                        "pyromind terminal hijack notice id=%s text=%r",
-                        getattr(session, "id", "")[:12],
-                        notice.strip(),
-                    )
-                except Exception as exc:  # noqa: BLE001 — 客户端可能已经走了
-                    logger.debug("terminal close notice not delivered: %s", exc)
-        # ⚠️ ``client-conn`` **必须在这里取样**，不能放到下面 ``_force_close_hijack``
-        # 之后：`_force_close_hijack` 会 ``protocol.force_close()`` + ``transport.close()``，
-        # 采样点一挪，这个字段就恒为 "closing"/"gone"，**永远失去判别能力** ——
-        # 2026-10-16 首版就踩了（线上两条摘要都印 gone，等于没记）。
-        client_link = _client_link_state(protocol)
-        _force_close_hijack(request, resp)
-        # ⭐ 一行说清"这次会话怎么结束的"（2026-10-16 补）。
-        # ``reason`` 与 ``client-conn`` 必须**一起**看，才分得出"谁先断"：
-        #   reason=transport-closed-without-close-frame + client-conn=open
-        #       ⇒ 平台那条 WS 先没的（网络/中间设备），CLI 侧毫发无损；
-        #   reason=docker-client-write-failed + client-conn=gone
-        #       ⇒ docker CLI 先没的（终端关了/进程被杀/本机网络断）。
-        #   reason=peer-close-frame (code=1012) ⇒ **中间件在重启**（见 _ws_close_note）。
-        # 那条 16 分钟悬案就是缺了这一行：只有事后的 ``No such exec``，无因可查。
-        logger.info(
-            "pyromind terminal hijack summary id=%s reason=%s "
-            "elapsed=%.1fs pty->cli=%dB cli->pty=%dB frames=%d client-conn=%s",
-            getattr(session, "id", "")[:12],
-            stop[0] or "unknown",
-            time.monotonic() - started_at,
-            stats["pty_to_cli"],
-            stats["cli_to_pty"],
-            stats["frames_out"],
-            client_link,
-        )
-    logger.info("pyromind terminal hijack end id=%s", getattr(session, "id", "")[:12])
-    return True
-
 
 async def _hijack_rift_terminal(
     request: web.Request,
@@ -6820,6 +6861,14 @@ def _add_routes(app: web.Application) -> None:
     _add_route(app, "POST", "/containers/{id}/stop", stop_container)
     _add_route(app, "POST", "/containers/{id}/kill", kill_container)
     _add_route(app, "POST", "/containers/{id}/restart", restart_container)
+    _add_route(app, "POST", "/containers/{id}/checkpoints", create_container_checkpoint)
+    _add_route(app, "GET", "/containers/{id}/checkpoints", list_container_checkpoints)
+    _add_route(
+        app,
+        "DELETE",
+        "/containers/{id}/checkpoints/{checkpoint}",
+        delete_container_checkpoint,
+    )
     _add_route(app, "POST", "/containers/{id}/rename", rename_container)
     _add_route(app, "POST", "/containers/{id}/wait", wait_container)
     _add_route(app, "POST", "/containers/{id}/resize", resize_container)
