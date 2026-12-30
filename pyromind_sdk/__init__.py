@@ -69,6 +69,8 @@ from .client import (
     EvaluationJobCreateRequest,
     EvaluationRunTimeout,
     ProfileClient,
+    SubAccountClient,
+    SubAccountAssignmentClient,
     StorageAPIClient,
     # Async clients
     PyroMindAsyncClient,
@@ -180,6 +182,8 @@ __all__ = [
     "EvaluationJobCreateRequest",
     "EvaluationRunTimeout",
     "ProfileClient",
+    "SubAccountClient",
+    "SubAccountAssignmentClient",
     "StorageAPIClient",
     # Async clients
     "PyroMindAsyncClient",
