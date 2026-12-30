@@ -256,6 +256,39 @@ async def test_archive_head_missing_and_exists(aiohttp_client, fake_kube: FakeKu
 
 
 @pytest.mark.asyncio
+async def test_archive_head_refreshes_status_and_rejects_suspended(
+    aiohttp_client, fake_kube: FakeKubeEnv
+):
+    """docker cp 的 HEAD 探测也必须先刷新平台状态，Suspended 时 409 且不打实例。"""
+    from ..aio_server import create_aio_app
+    from .. import aio_server as mod
+
+    app = create_aio_app(run_reconcile=False)
+    mod.start_kube_environment = lambda **kw: fake_kube  # type: ignore
+    client = await aiohttp_client(app)
+    cid = await create_started_container(client, name="cp-head-suspended")
+
+    called: list[tuple[object, str]] = []
+
+    def _stat(env: object, path: str):
+        called.append((env, path))
+        return {
+            "name": "probe.txt",
+            "size": 1,
+            "mode": 0o644,
+            "mtime": "1970-01-01T00:00:00Z",
+            "linkTarget": "",
+        }
+
+    mod.path_stat = _stat  # type: ignore
+    fake_kube._phase = "Suspended"
+    fake_kube.sandbox_status = "Suspended"
+    resp = await client.head(f"/containers/{cid}/archive?path=/tmp/probe.txt")
+    assert resp.status == 409
+    assert called == []
+
+
+@pytest.mark.asyncio
 async def test_archive_errors(aiohttp_client, fake_kube: FakeKubeEnv):
     from ..aio_server import create_aio_app
     from .. import aio_server as mod

@@ -484,6 +484,8 @@ class SandboxClient(PyroMindClient):
             SandboxResponse object
         """
         response = self.post(f"/sandboxes/{sandbox_id}/pause")
+        # 暂停后状态/凭据已变化：作废缓存，下一次数据面操作必须重新校验 Running。
+        self._rift_detail_cache.pop(sandbox_id, None)
         # API returns {success: True, data: {...}} format
         data = self._extract_data(response)
         
@@ -558,9 +560,9 @@ class SandboxClient(PyroMindClient):
             json_data=payload,
             retry=False,
         )
-        if resume_after:
-            # 服务端会 suspend→resume 轮换 per-sandbox 密码；先作废缓存兜底。
-            self._rift_detail_cache.pop(sandbox_id, None)
+        # 快照会 suspend/变更实例状态，无论 resume_after 都要作废缓存，
+        # 避免下一次文件/数据面操作复用旧的 Running detail。
+        self._rift_detail_cache.pop(sandbox_id, None)
         data = self._extract_data(response)
         if isinstance(data, dict):
             data = self._convert_sandbox_data(data, sandbox_id)
@@ -783,7 +785,7 @@ class SandboxClient(PyroMindClient):
             gateway = self.fetch_rift_gateway()
         except Exception as exc:  # noqa: BLE001
             raise RiftExecUnavailable(str(exc)) from exc
-        target, reason = self._rift_exec_target(sandbox_id, gateway)
+        target, reason = self._rift_exec_target(sandbox_id, gateway, refresh=True)
         if target is None:
             raise RiftExecUnavailable(
                 describe_rift_target_failure(reason, operation="file operation")

@@ -783,6 +783,44 @@ async def test_wait_transition_leave_running_stopped_fails_immediately():
 
 
 @pytest.mark.asyncio
+async def test_wait_transition_leave_running_requires_snapshot_visible():
+    """--leave-running：平台 Running 但快照不在列表时不能提前返回成功。"""
+    from .. import aio_server as mod
+
+    snapshots: list[SimpleNamespace] = []
+
+    async def fake_list(sandbox_id):
+        return list(snapshots)
+
+    env = SimpleNamespace(
+        refresh_phase=lambda **kwargs: "Running",
+        sandbox_status="running",
+        fail_reason="",
+        sandbox_id="sb-agent-lr-snap",
+        _client=SimpleNamespace(list_snapshots=fake_list),
+    )
+    record = SimpleNamespace(
+        id="d" * 64,
+        kube_env=env,
+        sandbox_id="sb-agent-lr-snap",
+        ready_timeout=0.05,
+    )
+    assert (
+        await mod._wait_checkpoint_transition(
+            record, resume_after=True, checkpoint_id="cp-1"
+        )
+        == "timeout"
+    )
+    snapshots.append(SimpleNamespace(name="cp-1"))
+    assert (
+        await mod._wait_checkpoint_transition(
+            record, resume_after=True, checkpoint_id="cp-1"
+        )
+        == "running"
+    )
+
+
+@pytest.mark.asyncio
 async def test_failed_checkpoint_does_not_store_snapshot_tag(
     aiohttp_client, monkeypatch
 ):

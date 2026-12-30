@@ -158,34 +158,66 @@ async def test_exec_detach_uses_execute(aiohttp_client, fake_kube: FakeKubeEnv):
 
 
 @pytest.mark.asyncio
-async def test_running_exec_skips_backend_refresh(
+async def test_running_exec_refreshes_backend_status(
     aiohttp_client, fake_kube: FakeKubeEnv
 ):
+    """本地状态是 RUNNING 时 exec 前也必须刷新平台状态（可能是快照 Suspended）。"""
     from ..aio_server import create_aio_app
     from .. import aio_server as mod
 
     app = create_aio_app(run_reconcile=False)
     mod.start_kube_environment = lambda **kw: fake_kube  # type: ignore
     client = await aiohttp_client(app)
-    cid = await create_started_container(client, name="exec-no-refresh")
+    cid = await create_started_container(client, name="exec-refresh")
 
     fake_kube.refresh_phase = MagicMock(wraps=fake_kube.refresh_phase)
     resp = await client.post(f"/containers/{cid}/exec", json={"Cmd": ["true"]})
     assert resp.status == 200
-    fake_kube.refresh_phase.assert_not_called()
+    assert fake_kube.refresh_phase.call_count == 1
 
     eid = (await resp.json())["Id"]
     start = await client.post(
         f"/exec/{eid}/start", json={"Detach": True, "Tty": False}
     )
     assert start.status == 200
-    fake_kube.refresh_phase.assert_not_called()
+    assert fake_kube.refresh_phase.call_count == 2
 
     for _ in range(100):
         if getattr(fake_kube, "last_execute", None) is not None:
             break
         await asyncio.sleep(0.02)
     assert fake_kube.last_execute["action"]["command"] == ["true"]
+
+
+@pytest.mark.asyncio
+async def test_exec_rejected_when_platform_reports_suspended(
+    aiohttp_client, fake_kube: FakeKubeEnv
+):
+    """快照 Suspended 时本地仍 RUNNING，create_exec / start_exec 都必须 409。"""
+    from ..aio_server import create_aio_app
+    from .. import aio_server as mod
+
+    app = create_aio_app(run_reconcile=False)
+    mod.start_kube_environment = lambda **kw: fake_kube  # type: ignore
+    client = await aiohttp_client(app)
+    cid = await create_started_container(client, name="exec-suspended")
+
+    # 先建一个 exec（平台 Running）
+    created = await client.post(f"/containers/{cid}/exec", json={"Cmd": ["true"]})
+    assert created.status == 200
+    eid = (await created.json())["Id"]
+
+    # 平台进入快照 Suspended（本地 record.state 仍是 RUNNING）
+    fake_kube._phase = "Suspended"
+    fake_kube.sandbox_status = "Suspended"
+    assert (
+        await client.post(f"/containers/{cid}/exec", json={"Cmd": ["true"]})
+    ).status == 409
+    assert (
+        await client.post(f"/exec/{eid}/start", json={"Detach": True, "Tty": False})
+    ).status == 409
+    assert getattr(fake_kube, "last_execute", None) is None
+    assert fake_kube.last_attach_cmd is None
 
 
 @pytest.mark.asyncio

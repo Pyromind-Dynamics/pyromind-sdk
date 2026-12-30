@@ -152,6 +152,7 @@ async def _noop_async(_seconds):
 
 def test_sync_create_snapshot_sends_tag_scope_and_resume_after():
     client = SandboxClient.__new__(SandboxClient)
+    client._rift_detail_cache = {}
     captured = {}
 
     def fake_post(endpoint, **kwargs):

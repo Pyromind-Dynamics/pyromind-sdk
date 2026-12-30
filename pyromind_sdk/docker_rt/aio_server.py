@@ -3061,11 +3061,13 @@ async def _wait_checkpoint_transition(
             ).strip().lower()
         fail_reason = str(getattr(env, "fail_reason", "") or "").strip()
         if resume_after:
-            # 成功只认 Running；Stopped/Failed 是失败，必须立刻返回，不能等 600s。
+            # 成功只认 Running **且** 快照已在列表可查；Stopped/Failed 是失败，
+            # 必须立刻返回，不能等 600s。
             if raw_status in {"running", "up", "ready"} or (
                 not raw_status and phase == "Running"
             ):
-                return "running"
+                if await _checkpoint_snapshot_exists(record, checkpoint_id):
+                    return "running"
             if raw_status in {"stopped", "exited"} or phase in {"Failed", "NotFound"}:
                 return "failed"
             if raw_status in {"failed", "error", "dead", "notfound"}:
@@ -4862,6 +4864,9 @@ async def head_container_archive(request: web.Request) -> web.Response:
     record = store.get(cid)
     if record is None:
         return _err(404, f"No such container: {cid}")
+    # 与 GET/PUT 一致先刷新平台状态；否则 Suspended 时仅凭本地 RUNNING
+    # 就会把 HEAD stat 打到实例，触发自动 resume 并打断快照。
+    await _refresh_record_state(record, store)
     if record.kube_env is None or record.state != ContainerState.RUNNING:
         return _err(409, "Container is not running")
     if _rift_not_ready(record):
@@ -5054,12 +5059,11 @@ async def create_exec(request: web.Request) -> web.Response:
     except ValueError:
         return _err(400, "Invalid JSON body")
 
-    # Container watches keep the local state current. Avoid a remote status
-    # lookup for every exec in the normal running path.
+    # exec 前必须刷新平台状态：快照 Suspended 期间本地 record.state 仍可能
+    # 是 RUNNING（pod watch 只处理终态），只信本地状态会放行并打断挂起。
+    await _refresh_record_state(record, store)
     if record.state != ContainerState.RUNNING or record.kube_env is None:
-        await _refresh_record_state(record, store)
-        if record.state != ContainerState.RUNNING or record.kube_env is None:
-            return _err(409, "Container is not running")
+        return _err(409, "Container is not running")
 
     # exec 只走 rift：create 阶段只登记命令，rift 不可用时由 start_exec
     # 在流上返回可重试的 RIFT_UNAVAILABLE。
@@ -5158,10 +5162,9 @@ async def start_exec(request: web.Request) -> web.StreamResponse | web.Response:
     except Exception:
         body = {}
 
+    await _refresh_record_state(container, store)
     if container.state != ContainerState.RUNNING:
-        await _refresh_record_state(container, store)
-        if container.state != ContainerState.RUNNING:
-            return _err(409, "Container is not running")
+        return _err(409, "Container is not running")
 
     detach = bool(body.get("Detach", False))
     tty = bool(body.get("Tty", exec_rec.tty))
